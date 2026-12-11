@@ -93,6 +93,8 @@ pub enum LinkEvent {
     /// The friend moved the shared border: `edge` is the edge of *their*
     /// desktop that leads to me.
     FriendEdge { edge: Edge },
+    /// A visiting message from the friend (see [`Message::Enter`] and on).
+    Visit(Message),
     /// The connection to the friend went away.
     Disconnected,
 }
@@ -120,11 +122,13 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 /// Keeps a connection to `friend` alive until aborted or until `events` is
-/// closed. Changes to `local` are sent to the friend.
+/// closed. Changes to `local` and messages from `outgoing` are sent to the
+/// friend; messages queued while disconnected are dropped.
 pub async fn run(
     endpoint: Endpoint,
     friend: FriendTarget,
     mut local: watch::Receiver<Local>,
+    mut out_queue: mpsc::Receiver<Message>,
     events: mpsc::Sender<LinkEvent>,
 ) {
     let (incoming_tx, mut incoming) = mpsc::channel(4);
@@ -163,7 +167,7 @@ pub async fn run(
         backoff = MIN_BACKOFF;
 
         tokio::select! {
-            result = session(&conn, outgoing, &mut local, &events) => match result {
+            result = session(&conn, outgoing, &mut local, &mut out_queue, &events) => match result {
                 Ok(()) => info!("friend disconnected"),
                 Err(e) => info!("connection to friend ended: {e:#}"),
             },
@@ -215,8 +219,12 @@ async fn session(
     conn: &Connection,
     outgoing: bool,
     local: &mut watch::Receiver<Local>,
+    out_queue: &mut mpsc::Receiver<Message>,
     events: &mpsc::Sender<LinkEvent>,
 ) -> Result<()> {
+    // Stale input from before this connection must not replay.
+    while out_queue.try_recv().is_ok() {}
+
     let (mut send, recv) = if outgoing {
         conn.open_bi().await?
     } else {
@@ -285,6 +293,9 @@ async fn session(
                 }
                 sent = now;
             }
+            Some(message) = out_queue.recv() => {
+                write_message(&mut send, &message).await?;
+            }
             message = messages.recv() => match message {
                 None => return Ok(()),
                 Some(message) => {
@@ -293,6 +304,7 @@ async fn session(
                         Message::Profile { name, color } => LinkEvent::FriendProfile { name, color },
                         Message::Edge { edge } => LinkEvent::FriendEdge { edge },
                         hello @ Message::Hello { .. } => bail!("unexpected {hello:?}"),
+                        visit => LinkEvent::Visit(visit),
                     };
                     events.send(event).await?;
                 }

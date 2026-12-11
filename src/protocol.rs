@@ -34,6 +34,41 @@ pub enum Message {
     /// The sender moved the shared border: `edge` is the edge of the
     /// sender's desktop that leads to the receiver.
     Edge { edge: Edge },
+
+    // Visiting. The visitor is the side whose cursor crossed over; the owner
+    // is the side whose screen it is on.
+    /// Visitor → owner: my cursor crossed onto your screen, at fraction
+    /// `along` (0..1) of your edge that leads to me.
+    Enter { along: f64 },
+    /// Visitor → owner: input to apply on your computer.
+    Input(Input),
+    /// Visitor → owner: I went home (eject key).
+    Leave,
+    /// Owner → visitor: go home.
+    SendHome { reason: HomeReason },
+}
+
+/// Input forwarded from the visitor. Keys and buttons are Linux evdev codes
+/// on every platform.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Input {
+    Motion { dx: f64, dy: f64 },
+    Button { button: u32, pressed: bool },
+    /// Smooth scrolling (touchpads); `axis` 0 is vertical, 1 horizontal.
+    Scroll { axis: u8, value: f64 },
+    /// Wheel scrolling; 120 is one notch.
+    ScrollDiscrete { axis: u8, value: i32 },
+    Key { key: u32, pressed: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HomeReason {
+    /// The visitor's cursor crossed back over the edge.
+    CrossedBack,
+    /// The owner closed their door.
+    DoorClosed,
+    /// The owner flicked the visitor out.
+    Flicked,
 }
 
 pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, message: &Message) -> Result<()> {
@@ -85,6 +120,13 @@ mod tests {
                 color: Color::DEFAULT,
             },
             Message::Edge { edge: Edge::Top },
+            Message::Enter { along: 0.25 },
+            Message::Input(Input::Motion { dx: 1.5, dy: -2.0 }),
+            Message::Input(Input::Key { key: 16, pressed: true }),
+            Message::Leave,
+            Message::SendHome {
+                reason: HomeReason::Flicked,
+            },
         ];
         for m in &messages {
             write_message(&mut a, m).await.unwrap();

@@ -1,0 +1,339 @@
+//! The local desktop: its bounds, and where the real pointer is.
+//!
+//! Hyprland is reached through its IPC socket; Windows through Win32. The
+//! fake desktop backs `--fake-friend`, so the simulated friend never touches
+//! the real pointer.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::Edge;
+
+/// A rectangle in desktop (logical pixel) coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    pub fn right(&self) -> f64 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f64 {
+        self.y + self.h
+    }
+
+    /// The smallest rectangle containing `self` and `other`.
+    pub fn union(&self, other: &Rect) -> Rect {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Rect {
+            x,
+            y,
+            w: self.right().max(other.right()) - x,
+            h: self.bottom().max(other.bottom()) - y,
+        }
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
+    /// How far along `edge` the point is, from 0 (top or left) to 1.
+    pub fn along(&self, edge: Edge, x: f64, y: f64) -> f64 {
+        let t = match edge {
+            Edge::Left | Edge::Right => (y - self.y) / self.h,
+            Edge::Top | Edge::Bottom => (x - self.x) / self.w,
+        };
+        t.clamp(0.0, 1.0)
+    }
+
+    /// The point just inside `edge` at fraction `along`.
+    pub fn point_on(&self, edge: Edge, along: f64) -> (f64, f64) {
+        let along = along.clamp(0.0, 1.0);
+        match edge {
+            Edge::Left => (self.x + 1.0, self.y + along * (self.h - 1.0)),
+            Edge::Right => (self.right() - 2.0, self.y + along * (self.h - 1.0)),
+            Edge::Top => (self.x + along * (self.w - 1.0), self.y + 1.0),
+            Edge::Bottom => (self.x + along * (self.w - 1.0), self.bottom() - 2.0),
+        }
+    }
+
+    /// Whether the point has gone past `edge` (out of the desktop on that side).
+    pub fn is_past(&self, edge: Edge, x: f64, y: f64) -> bool {
+        match edge {
+            Edge::Left => x < self.x,
+            Edge::Right => x >= self.right(),
+            Edge::Top => y < self.y,
+            Edge::Bottom => y >= self.bottom(),
+        }
+    }
+
+    /// Clamps the point into the desktop.
+    pub fn clamp(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            x.clamp(self.x, self.right() - 1.0),
+            y.clamp(self.y, self.bottom() - 1.0),
+        )
+    }
+}
+
+/// Access to the local desktop.
+pub trait Desktop: Send + Sync {
+    /// Bounding box of all monitors.
+    fn bounds(&self) -> Result<Rect>;
+    /// The real pointer position.
+    fn cursor(&self) -> Result<(f64, f64)>;
+    /// Moves the real pointer.
+    fn warp(&self, x: f64, y: f64) -> Result<()>;
+}
+
+/// The desktop of this computer.
+pub fn native() -> Result<Arc<dyn Desktop>> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Arc::new(hyprland::Hyprland::connect()?))
+    }
+    #[cfg(windows)]
+    {
+        Ok(Arc::new(windows::Windows))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        bail!("cursor sharing is not supported on this system yet")
+    }
+}
+
+/// An imaginary 1920×1080 desktop, for the simulated friend.
+#[derive(Debug)]
+pub struct FakeDesktop {
+    cursor: Mutex<(f64, f64)>,
+}
+
+impl FakeDesktop {
+    pub const BOUNDS: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1920.0,
+        h: 1080.0,
+    };
+}
+
+impl Default for FakeDesktop {
+    fn default() -> Self {
+        FakeDesktop {
+            cursor: Mutex::new((960.0, 540.0)),
+        }
+    }
+}
+
+impl Desktop for FakeDesktop {
+    fn bounds(&self) -> Result<Rect> {
+        Ok(Self::BOUNDS)
+    }
+
+    fn cursor(&self) -> Result<(f64, f64)> {
+        Ok(*self.cursor.lock().expect("fake cursor"))
+    }
+
+    fn warp(&self, x: f64, y: f64) -> Result<()> {
+        *self.cursor.lock().expect("fake cursor") = (x, y);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod hyprland {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        path::PathBuf,
+    };
+
+    use super::*;
+
+    /// Hyprland's IPC socket (`hyprctl` speaks the same protocol).
+    pub struct Hyprland {
+        socket: PathBuf,
+    }
+
+    impl Hyprland {
+        pub fn connect() -> Result<Self> {
+            let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+                .context("cursor sharing on Linux needs Hyprland for now")?;
+            let runtime = std::env::var("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+            let socket = PathBuf::from(runtime)
+                .join("hypr")
+                .join(signature)
+                .join(".socket.sock");
+            let hyprland = Hyprland { socket };
+            hyprland.request("j/version")?;
+            Ok(hyprland)
+        }
+
+        fn request(&self, command: &str) -> Result<String> {
+            let mut stream = UnixStream::connect(&self.socket)
+                .with_context(|| format!("connecting to Hyprland at {}", self.socket.display()))?;
+            stream.write_all(command.as_bytes())?;
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply)?;
+            Ok(reply)
+        }
+
+        fn json(&self, command: &str) -> Result<serde_json::Value> {
+            let reply = self.request(command)?;
+            serde_json::from_str(&reply).with_context(|| format!("unexpected reply to {command}: {reply}"))
+        }
+    }
+
+    fn number(value: &serde_json::Value, key: &str) -> Result<f64> {
+        value[key]
+            .as_f64()
+            .with_context(|| format!("missing {key} in Hyprland reply"))
+    }
+
+    impl Desktop for Hyprland {
+        fn bounds(&self) -> Result<Rect> {
+            let monitors = self.json("j/monitors")?;
+            let mut bounds: Option<Rect> = None;
+            for monitor in monitors.as_array().context("monitors is not a list")? {
+                let scale = number(monitor, "scale")?.max(0.1);
+                let (mut w, mut h) = (number(monitor, "width")? / scale, number(monitor, "height")? / scale);
+                if monitor["transform"].as_i64().unwrap_or(0) % 2 == 1 {
+                    std::mem::swap(&mut w, &mut h);
+                }
+                let rect = Rect {
+                    x: number(monitor, "x")?,
+                    y: number(monitor, "y")?,
+                    w,
+                    h,
+                };
+                bounds = Some(bounds.map_or(rect, |b| b.union(&rect)));
+            }
+            bounds.context("Hyprland reports no monitors")
+        }
+
+        fn cursor(&self) -> Result<(f64, f64)> {
+            let pos = self.json("j/cursorpos")?;
+            Ok((number(&pos, "x")?, number(&pos, "y")?))
+        }
+
+        fn warp(&self, x: f64, y: f64) -> Result<()> {
+            let reply = self.request(&format!("dispatch movecursor {} {}", x.round() as i64, y.round() as i64))?;
+            if reply.trim() != "ok" {
+                bail!("Hyprland refused to move the cursor: {reply}");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        UI::WindowsAndMessaging::{
+            GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, SetCursorPos,
+        },
+    };
+
+    use super::*;
+
+    pub struct Windows;
+
+    impl Desktop for Windows {
+        fn bounds(&self) -> Result<Rect> {
+            // SAFETY: plain Win32 queries without pointers.
+            let (x, y, w, h) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            if w <= 0 || h <= 0 {
+                bail!("could not read the screen size");
+            }
+            Ok(Rect {
+                x: x as f64,
+                y: y as f64,
+                w: w as f64,
+                h: h as f64,
+            })
+        }
+
+        fn cursor(&self) -> Result<(f64, f64)> {
+            let mut point = POINT { x: 0, y: 0 };
+            // SAFETY: `point` is a valid out pointer for the call.
+            if unsafe { GetCursorPos(&mut point) } == 0 {
+                bail!("could not read the cursor position");
+            }
+            Ok((point.x as f64, point.y as f64))
+        }
+
+        fn warp(&self, x: f64, y: f64) -> Result<()> {
+            // SAFETY: plain Win32 call without pointers.
+            if unsafe { SetCursorPos(x.round() as i32, y.round() as i32) } == 0 {
+                bail!("could not move the cursor");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREEN: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1000.0,
+        h: 500.0,
+    };
+
+    #[test]
+    fn landing_is_proportional_along_the_edge() {
+        assert_eq!(SCREEN.along(Edge::Right, 999.0, 250.0), 0.5);
+        let (x, y) = FakeDesktop::BOUNDS.point_on(Edge::Left, 0.5);
+        assert_eq!(x, 1.0);
+        assert!((y - 539.5).abs() < 1e-9);
+        assert!(FakeDesktop::BOUNDS.contains(x, y));
+    }
+
+    #[test]
+    fn crossing_back_is_detected_only_on_that_edge() {
+        assert!(SCREEN.is_past(Edge::Left, -1.0, 10.0));
+        assert!(!SCREEN.is_past(Edge::Left, 1001.0, 10.0));
+        assert!(SCREEN.is_past(Edge::Right, 1000.0, 10.0));
+        assert!(SCREEN.is_past(Edge::Top, 10.0, -0.5));
+        assert!(SCREEN.is_past(Edge::Bottom, 10.0, 500.0));
+        assert_eq!(SCREEN.clamp(-5.0, 900.0), (0.0, 499.0));
+    }
+
+    #[test]
+    fn union_covers_both_monitors() {
+        let right = Rect {
+            x: 1000.0,
+            y: -100.0,
+            w: 800.0,
+            h: 600.0,
+        };
+        assert_eq!(
+            SCREEN.union(&right),
+            Rect {
+                x: 0.0,
+                y: -100.0,
+                w: 1800.0,
+                h: 600.0
+            }
+        );
+    }
+}

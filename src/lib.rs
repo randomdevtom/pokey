@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod config;
+pub mod desktop;
 pub mod fake_friend;
 pub mod link;
 pub mod pairing;
@@ -11,3 +12,4 @@ pub mod protocol;
 #[cfg(target_os = "linux")]
 pub mod tray;
 pub mod ui;
+pub mod visit;
