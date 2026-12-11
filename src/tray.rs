@@ -28,7 +28,10 @@ impl PokeyTray {
             Some(f) if self.state.visiting => {
                 format!("Visiting {} (Ctrl+Alt+Q to come back)", f.name)
             }
-            Some(f) if self.state.visitor_here => format!("{} is on your screen", f.name),
+            Some(f) if self.state.flicked => format!("{} flicked you out", f.name),
+            Some(f) if self.state.visitor_here => {
+                format!("{} is on your screen (Ctrl+Alt+Q flicks)", f.name)
+            }
             Some(f) if !f.connected => format!("{}: offline", f.name),
             Some(f) => format!(
                 "{}: connected, their door {}",

@@ -42,6 +42,8 @@ pub struct AppState {
     pub visiting: bool,
     /// My friend's cursor is on my screen.
     pub visitor_here: bool,
+    /// My friend flicked me out; I can't visit for a few seconds.
+    pub flicked: bool,
 }
 
 /// How this app visits and hosts.
@@ -152,6 +154,8 @@ pub enum Command {
     },
     CancelPairing,
     ForgetFriend,
+    /// The eject key at home: flick the visitor off my screen.
+    Flick,
     Quit,
 }
 
@@ -200,6 +204,7 @@ pub async fn run(
     let (permit, permit_rx) = watch::channel::<Option<Edge>>(None);
     let (visitor_here_tx, mut visitor_here) = watch::channel(false);
     let (visiting_tx, mut visiting_now) = watch::channel(false);
+    let (flicked_tx, mut flicked) = watch::channel(false);
     let overlay = if visiting.overlay {
         Overlay::spawn()
             .inspect_err(|e| warn!("cannot draw your friend's cursor: {e:#}"))
@@ -235,6 +240,7 @@ pub async fn run(
                 colors: colors_rx,
                 out: out_tx.clone(),
                 visiting: visiting_tx,
+                flicked: flicked_tx,
             };
             let span = tracing::Span::current();
             std::thread::Builder::new()
@@ -262,7 +268,7 @@ pub async fn run(
                 .in_current_span(),
             );
         }
-        GuestKind::Off => drop((permit_rx, guest_rx, visiting_tx, guest_done_tx)),
+        GuestKind::Off => drop((permit_rx, guest_rx, visiting_tx, flicked_tx, guest_done_tx)),
     }
     drop(out_tx);
     let mut poll = tokio::time::interval(CONFIG_POLL);
@@ -292,6 +298,7 @@ pub async fn run(
             pairing: pairing.clone(),
             visiting: *visiting_now.borrow(),
             visitor_here: *visitor_here.borrow(),
+            flicked: *flicked.borrow(),
         });
 
         tokio::select! {
@@ -335,6 +342,9 @@ pub async fn run(
                     pairing_task = None;
                     pairing = Pairing::Idle;
                 }
+                Some(Command::Flick) => {
+                    let _ = host_tx.send(HostEvent::Flick).await;
+                }
                 Some(Command::ForgetFriend) => {
                     info!("forgetting friend");
                     save(&store, &mut config, Config::forget_friend);
@@ -370,6 +380,7 @@ pub async fn run(
             }
             Ok(()) = visitor_here.changed() => {}
             Ok(()) = visiting_now.changed() => {}
+            Ok(()) = flicked.changed() => {}
             Some(event) = events.recv() => {
                 match &event {
                     LinkEvent::Visit(Message::SendHome { reason }) => {

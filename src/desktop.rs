@@ -166,7 +166,7 @@ impl Desktop for FakeDesktop {
 }
 
 #[cfg(target_os = "linux")]
-mod hyprland {
+pub mod hyprland {
     use std::{
         io::{Read, Write},
         os::unix::net::UnixStream,
@@ -205,11 +205,62 @@ mod hyprland {
             Ok(reply)
         }
 
+        /// Binds `keys` (like `CTRL ALT`, `Q`) to run `command`, replacing an
+        /// earlier bind with the same `description`. Works with the Lua
+        /// config (0.57+) and the older hyprlang one; lasts until Hyprland
+        /// reloads its config.
+        pub fn bind(&self, keys: (&str, &str), description: &str, command: &str) -> Result<()> {
+            let binds = self.json("j/binds")?;
+            let ours = binds
+                .as_array()
+                .is_some_and(|b| b.iter().any(|b| b["description"] == description));
+            if ours {
+                self.unbind(keys)?;
+            }
+            let (mods, key) = keys;
+            let lua_keys = format!("{} + {key}", mods.replace(' ', " + "));
+            let lua = format!(
+                "hl.bind({}, hl.dsp.exec_cmd({}), {{ description = {} }})",
+                lua_string(&lua_keys),
+                lua_string(command),
+                lua_string(description),
+            );
+            let reply = self.request(&format!("eval {lua}"))?;
+            if reply.trim() == "ok" {
+                return Ok(());
+            }
+            let reply = self.request(&format!(
+                "keyword bindd {mods}, {key}, {description}, exec, {command}"
+            ))?;
+            if reply.trim() != "ok" {
+                bail!("Hyprland refused the key binding: {reply}");
+            }
+            Ok(())
+        }
+
+        /// Removes the bind on `keys`.
+        pub fn unbind(&self, (mods, key): (&str, &str)) -> Result<()> {
+            let lua_keys = format!("{} + {key}", mods.replace(' ', " + "));
+            let reply = self.request(&format!("eval hl.unbind({})", lua_string(&lua_keys)))?;
+            if reply.trim() == "ok" {
+                return Ok(());
+            }
+            let reply = self.request(&format!("keyword unbind {mods}, {key}"))?;
+            if reply.trim() != "ok" {
+                bail!("Hyprland refused to remove the key binding: {reply}");
+            }
+            Ok(())
+        }
+
         fn json(&self, command: &str) -> Result<serde_json::Value> {
             let reply = self.request(command)?;
             serde_json::from_str(&reply)
                 .with_context(|| format!("unexpected reply to {command}: {reply}"))
         }
+    }
+
+    fn lua_string(text: &str) -> String {
+        format!("{:?}", text)
     }
 
     fn number(value: &serde_json::Value, key: &str) -> Result<f64> {

@@ -5,6 +5,7 @@
 pub mod app;
 pub mod config;
 pub mod desktop;
+pub mod eject;
 pub mod fake_friend;
 pub mod link;
 pub mod pairing;

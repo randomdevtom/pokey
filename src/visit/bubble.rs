@@ -72,9 +72,10 @@ impl Streamer {
     }
 
     pub fn acknowledged(&self) {
-        let _ = self
-            .in_flight
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        // Only this side lowers the count, so check-then-subtract is safe.
+        if self.in_flight.load(Ordering::Relaxed) > 0 {
+            self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 

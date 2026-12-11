@@ -248,7 +248,7 @@ mod linux {
                 };
                 let start = (source * info.stride) as usize;
                 let line = &canvas[start..start + (info.width * 4) as usize];
-                for px in line.chunks_exact(4) {
+                for px in line.as_chunks::<4>().0 {
                     // Little-endian: [A|X]RGB8888 is B,G,R,A in memory and
                     // [A|X]BGR8888 is R,G,B,A.
                     match format {
@@ -414,7 +414,9 @@ mod windows {
                 bail!("could not copy the screen");
             }
             let rgb = bgra
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|p| [p[2], p[1], p[0]])
                 .collect();
             Ok(Image {

@@ -12,7 +12,7 @@ use input_event::{Event, KeyboardEvent, PointerEvent, scancode::Linux};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use super::{bubble, overlay::Overlay};
+use super::{bubble, host::FLICK_COOLDOWN, overlay::Overlay};
 use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
@@ -21,6 +21,9 @@ use crate::{
 
 /// Gap between the bubble and the edge of the screen.
 const BUBBLE_MARGIN: f64 = 16.0;
+/// A crossing this soon after the edge starts watching is a cursor that was
+/// already resting there, not one moving into it: ignored.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 const CAPTURE_ID: u64 = 0;
 
@@ -81,6 +84,8 @@ pub struct Guest {
     pub colors: watch::Receiver<Colors>,
     pub out: mpsc::Sender<Message>,
     pub visiting: watch::Sender<bool>,
+    /// True for a while after the friend flicked me out.
+    pub flicked: watch::Sender<bool>,
 }
 
 /// Where the bubble goes on my desktop: against `edge`, centered on how far
@@ -143,10 +148,14 @@ pub async fn run(
 ) {
     let mut capture: Option<InputCapture> = None;
     let mut armed: Option<Edge> = None;
+    let mut armed_at = std::time::Instant::now();
     let mut failed = false;
+    // After a flick, the edge stays closed until then.
+    let mut cooldown: Option<tokio::time::Instant> = None;
 
     loop {
-        let wanted = *permit.borrow_and_update();
+        let permitted = *permit.borrow_and_update();
+        let wanted = if cooldown.is_some() { None } else { permitted };
         if wanted != armed {
             if *guest.visiting.borrow() {
                 release(&mut capture, &guest).await;
@@ -170,6 +179,7 @@ pub async fn run(
                         Ok(()) => {
                             debug!(%edge, "edge armed");
                             armed = Some(edge);
+                            armed_at = std::time::Instant::now();
                         }
                         Err(e) => warn!("could not watch the {edge} edge: {e}"),
                     }
@@ -184,11 +194,22 @@ pub async fn run(
             }
         };
 
+        let cooled_down = async {
+            match cooldown {
+                Some(until) => tokio::time::sleep_until(until).await,
+                None => std::future::pending().await,
+            }
+        };
+
         tokio::select! {
             changed = permit.changed() => {
                 if changed.is_err() {
                     break;
                 }
+            }
+            () = cooled_down => {
+                cooldown = None;
+                guest.flicked.send_replace(false);
             }
             event = events.recv() => match event {
                 None => break,
@@ -196,6 +217,11 @@ pub async fn run(
                     if *guest.visiting.borrow() {
                         info!(?reason, "back home");
                         release(&mut capture, &guest).await;
+                    }
+                    if reason == HomeReason::Flicked {
+                        info!("flicked out: you can visit again in {} s", FLICK_COOLDOWN.as_secs());
+                        cooldown = Some(tokio::time::Instant::now() + FLICK_COOLDOWN);
+                        guest.flicked.send_replace(true);
                     }
                 }
                 Some(GuestEvent::Bubble { along, cursor, jpeg }) => {
@@ -228,6 +254,11 @@ pub async fn run(
                 }
                 Some(Ok((_, CaptureEvent::Begin))) => {
                     let Some(edge) = armed else { continue };
+                    if armed_at.elapsed() < SETTLE {
+                        debug!("cursor was already at the edge; move into it to visit");
+                        release(&mut capture, &guest).await;
+                        continue;
+                    }
                     let along = match (guest.desktop.bounds(), guest.desktop.cursor()) {
                         (Ok(bounds), Ok((x, y))) => bounds.along(edge, x, y),
                         _ => 0.5,

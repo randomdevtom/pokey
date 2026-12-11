@@ -32,6 +32,10 @@ use crate::{
 const STUCK_BUTTON_TIMEOUT: Duration = Duration::from_secs(2);
 /// Minimum time between pointer warps while dragging.
 const DRAG_WARP_INTERVAL: Duration = Duration::from_millis(8);
+/// A flicked visitor can't come back for this long.
+pub const FLICK_COOLDOWN: Duration = Duration::from_secs(10);
+/// One frame of the flick animation.
+const FLICK_FRAME: Duration = Duration::from_millis(16);
 
 /// What the owner side needs to know, kept current by the app.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +52,8 @@ pub enum HostEvent {
     /// `Enter`, `Input` or `Leave` from the friend.
     Message(Message),
     Disconnected,
+    /// The owner pressed the eject key.
+    Flick,
 }
 
 struct Visit {
@@ -70,6 +76,7 @@ pub struct Host {
     visitor_here: watch::Sender<bool>,
     bubble: Option<Streamer>,
     visit: Option<Visit>,
+    flicked_until: Option<Instant>,
 }
 
 impl Host {
@@ -91,6 +98,7 @@ impl Host {
             visitor_here,
             bubble,
             visit: None,
+            flicked_until: None,
         }
     }
 
@@ -114,6 +122,7 @@ impl Host {
                     None => break,
                     Some(HostEvent::Message(message)) => self.on_message(message).await,
                     Some(HostEvent::Disconnected) => self.end_visit().await,
+                    Some(HostEvent::Flick) => self.flick().await,
                 },
                 changed = self.settings.changed() => {
                     if changed.is_err() {
@@ -154,6 +163,19 @@ impl Host {
     }
 
     async fn on_enter(&mut self, along: f64) {
+        if self
+            .flicked_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            debug!("flicked visitor came back too soon");
+            let _ = self
+                .out
+                .send(Message::SendHome {
+                    reason: HomeReason::Flicked,
+                })
+                .await;
+            return;
+        }
         let settings = self.settings.borrow().clone();
         if !settings.door_open {
             debug!("visitor knocked on a closed door");
@@ -267,6 +289,29 @@ impl Host {
         Ok(())
     }
 
+    /// Flicks the visitor out: a finger flicks their cursor over the edge
+    /// and they can't come back for [`FLICK_COOLDOWN`].
+    async fn flick(&mut self) {
+        let Some(visit) = self.visit.as_ref() else {
+            debug!("eject key, but nobody is visiting");
+            return;
+        };
+        let (from, bounds) = (visit.pos, visit.bounds);
+        let settings = self.settings.borrow().clone();
+        info!("flicking {} out", settings.friend_name);
+        self.flicked_until = Some(Instant::now() + FLICK_COOLDOWN);
+        let _ = self
+            .out
+            .send(Message::SendHome {
+                reason: HomeReason::Flicked,
+            })
+            .await;
+        self.finish_visit(false).await;
+        if let Some(overlay) = self.overlay.clone() {
+            tokio::spawn(animate_flick(overlay, from, settings.edge, bounds));
+        }
+    }
+
     async fn send_home(&mut self, reason: HomeReason) {
         debug!(?reason, "sending visitor home");
         let _ = self.out.send(Message::SendHome { reason }).await;
@@ -275,6 +320,10 @@ impl Host {
 
     /// Releases everything the visitor holds and hides their cursor.
     async fn end_visit(&mut self) {
+        self.finish_visit(true).await;
+    }
+
+    async fn finish_visit(&mut self, hide_cursor: bool) {
         let Some(visit) = self.visit.take() else {
             return;
         };
@@ -299,7 +348,7 @@ impl Host {
         if let Some((x, y)) = visit.owner_pointer {
             let _ = self.desktop.warp(x, y);
         }
-        if let Some(overlay) = &self.overlay {
+        if hide_cursor && let Some(overlay) = &self.overlay {
             overlay.hide_cursor();
         }
         self.follow();
@@ -329,4 +378,53 @@ impl Host {
             let _ = self.desktop.warp(x, y);
         }
     }
+}
+
+/// The finger slides in from inside the screen, taps the visitor's cursor,
+/// and the cursor flies out over `edge`.
+async fn animate_flick(overlay: Overlay, from: (f64, f64), edge: Edge, bounds: Rect) {
+    let toward = match edge {
+        Edge::Left => (-1.0, 0.0),
+        Edge::Right => (1.0, 0.0),
+        Edge::Top => (0.0, -1.0),
+        Edge::Bottom => (0.0, 1.0),
+    };
+    // How far the cursor flies: past the edge and a bit more.
+    let distance = match edge {
+        Edge::Left => from.0 - bounds.x,
+        Edge::Right => bounds.right() - from.0,
+        Edge::Top => from.1 - bounds.y,
+        Edge::Bottom => bounds.bottom() - from.1,
+    } + 80.0;
+    let at = |d: f64| (from.0 + toward.0 * d, from.1 + toward.1 * d);
+    let mut frame = tokio::time::interval(FLICK_FRAME);
+
+    // Wind up: the fingertip comes in from behind the cursor.
+    const APPROACH: u32 = 12;
+    for i in 0..=APPROACH {
+        frame.tick().await;
+        let t = i as f64 / APPROACH as f64;
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let (x, y) = at(-90.0 + 84.0 * ease);
+        overlay.show_finger(x, y, (i == 0).then_some(edge), edge);
+    }
+    for _ in 0..3 {
+        frame.tick().await;
+    }
+    // Flick: the cursor shoots off, the finger follows through and goes.
+    const FLY: u32 = 24;
+    for i in 1..=FLY {
+        frame.tick().await;
+        let t = i as f64 / FLY as f64;
+        let (cx, cy) = at(distance * t * t);
+        overlay.move_cursor(cx, cy);
+        if i <= FLY / 2 {
+            let (x, y) = at(-6.0 + 26.0 * (t * 2.0).min(1.0));
+            overlay.show_finger(x, y, None, edge);
+        } else if i == FLY / 2 + 1 {
+            overlay.hide_finger();
+        }
+    }
+    overlay.hide_cursor();
+    overlay.hide_finger();
 }

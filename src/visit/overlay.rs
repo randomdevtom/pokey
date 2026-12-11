@@ -7,7 +7,10 @@
 
 use std::sync::Arc;
 
-use crate::{config::Color, visit::screen::Image};
+use crate::{
+    config::{Color, Edge},
+    visit::screen::Image,
+};
 
 /// Handle to the overlay thread. Clones share it; the overlays close when
 /// the last one is dropped.
@@ -39,17 +42,19 @@ enum Command {
 enum SpriteKind {
     Cursor,
     Bubble,
+    Finger,
 }
 
 impl SpriteKind {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    const ALL: [SpriteKind; 2] = [SpriteKind::Cursor, SpriteKind::Bubble];
+    const ALL: [SpriteKind; 3] = [SpriteKind::Cursor, SpriteKind::Bubble, SpriteKind::Finger];
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn size(self) -> (i32, i32) {
         match self {
             SpriteKind::Cursor => (SPRITE_W, SPRITE_H),
             SpriteKind::Bubble => (BUBBLE_W, BUBBLE_H),
+            SpriteKind::Finger => (FINGER, FINGER),
         }
     }
 
@@ -59,6 +64,7 @@ impl SpriteKind {
         match self {
             SpriteKind::Cursor => HOTSPOT,
             SpriteKind::Bubble => (BUBBLE_W as f64 / 2.0, BUBBLE_H as f64 / 2.0),
+            SpriteKind::Finger => (FINGER as f64 / 2.0, FINGER as f64 / 2.0),
         }
     }
 }
@@ -120,6 +126,24 @@ impl Overlay {
         });
     }
 
+    /// Shows the flicking finger with its fingertip at `x`,`y`, pointing
+    /// toward `edge`. `None` moves it without redrawing.
+    pub fn show_finger(&self, x: f64, y: f64, pointing: Option<Edge>, toward: Edge) {
+        let (tx, ty) = finger_tip(toward);
+        self.send(Command::Show {
+            sprite: SpriteKind::Finger,
+            x: x - tx,
+            y: y - ty,
+            pixels: pointing.map(|edge| Arc::new(finger_sprite(edge))),
+        });
+    }
+
+    pub fn hide_finger(&self) {
+        self.send(Command::Hide {
+            sprite: SpriteKind::Finger,
+        });
+    }
+
     fn send(&self, command: Command) {
         #[cfg(target_os = "linux")]
         {
@@ -142,6 +166,90 @@ pub const BUBBLE_BORDER: i32 = 4;
 pub const BUBBLE_W: i32 = 480 + 2 * BUBBLE_BORDER;
 pub const BUBBLE_H: i32 = 300 + 2 * BUBBLE_BORDER;
 const BUBBLE_RADIUS: f64 = 14.0;
+
+/// Finger sprite size.
+const FINGER: i32 = 64;
+
+/// Maps a finger-sprite pixel to the drawing of a finger pointing right.
+fn finger_base(edge: Edge, sx: f64, sy: f64) -> (f64, f64) {
+    let last = FINGER as f64;
+    match edge {
+        Edge::Right => (sx, sy),
+        Edge::Left => (last - sx, sy),
+        Edge::Bottom => (sy, last - sx),
+        Edge::Top => (last - sy, sx),
+    }
+}
+
+/// Where the fingertip is in the sprite.
+fn finger_tip(edge: Edge) -> (f64, f64) {
+    let last = FINGER as f64;
+    match edge {
+        Edge::Right => (61.0, 30.0),
+        Edge::Left => (last - 61.0, 30.0),
+        Edge::Bottom => (last - 30.0, 61.0),
+        Edge::Top => (30.0, last - 61.0),
+    }
+}
+
+/// A cartoon fist with its index finger out, pointing toward `edge`.
+/// Premultiplied ARGB8888, little-endian.
+pub fn finger_sprite(edge: Edge) -> Vec<u8> {
+    fn capsule(x: f64, y: f64, a: (f64, f64), b: (f64, f64), r: f64) -> f64 {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        ((x - a.0 - t * dx).powi(2) + (y - a.1 - t * dy).powi(2)).sqrt() - r
+    }
+    fn rounded_box(x: f64, y: f64, min: (f64, f64), max: (f64, f64), r: f64) -> f64 {
+        let cx = x.clamp(min.0 + r, max.0 - r);
+        let cy = y.clamp(min.1 + r, max.1 - r);
+        ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r
+    }
+    const SKIN: [f64; 3] = [242.0, 194.0, 155.0];
+    const NAIL: [f64; 3] = [252.0, 222.0, 214.0];
+    const LINE: [f64; 3] = [110.0, 66.0, 40.0];
+    let mut pixels = Vec::with_capacity((FINGER * FINGER * 4) as usize);
+    for py in 0..FINGER {
+        for px in 0..FINGER {
+            let (mut rgb, mut alpha) = ([0.0f64; 3], 0.0f64);
+            for sy in 0..3 {
+                for sx in 0..3 {
+                    let (x, y) = finger_base(
+                        edge,
+                        px as f64 + (sx as f64 + 0.5) / 3.0,
+                        py as f64 + (sy as f64 + 0.5) / 3.0,
+                    );
+                    let finger = capsule(x, y, (22.0, 30.0), (54.0, 30.0), 7.0);
+                    let fist = rounded_box(x, y, (3.0, 22.0), (30.0, 54.0), 9.0);
+                    let knuckle = capsule(x, y, (14.0, 44.0), (28.0, 44.0), 0.0) - 0.6;
+                    let nail = capsule(x, y, (47.0, 27.5), (54.5, 27.5), 2.6);
+                    let shape = finger.min(fist);
+                    let color = if shape > -1.6 || knuckle.abs() < 0.8 {
+                        LINE
+                    } else if nail < 0.0 {
+                        NAIL
+                    } else {
+                        SKIN
+                    };
+                    if shape < 0.0 {
+                        for c in 0..3 {
+                            rgb[c] += color[c] / 9.0;
+                        }
+                        alpha += 1.0 / 9.0;
+                    }
+                }
+            }
+            // Already premultiplied: rgb sums only the covered samples.
+            pixels.extend_from_slice(&[
+                rgb[2].round() as u8,
+                rgb[1].round() as u8,
+                rgb[0].round() as u8,
+                (alpha * 255.0).round() as u8,
+            ]);
+        }
+    }
+    pixels
+}
 
 /// The classic arrow, in sprite pixels.
 const ARROW: [(f64, f64); 7] = [
@@ -412,7 +520,7 @@ mod linux {
         layer_shell: LayerShell,
         shm: Shm,
         pool: SlotPool,
-        sprites: [Sprite; 2],
+        sprites: [Sprite; 3],
     }
 
     impl State {
@@ -535,6 +643,7 @@ mod linux {
                 let name = match sprite.kind {
                     SpriteKind::Cursor => "pokey-cursor",
                     SpriteKind::Bubble => "pokey-bubble",
+                    SpriteKind::Finger => "pokey-finger",
                 };
                 let layer = self.layer_shell.create_layer_surface(
                     qh,
@@ -703,6 +812,35 @@ mod tests {
         let inside = pixel(&sprite, SPRITE_W, 5, 12);
         assert_eq!(inside[3], 255, "inside the arrow is opaque");
         assert_eq!(inside[2], Color::DEFAULT.r, "and filled with the color");
+    }
+
+    #[test]
+    fn finger_points_toward_the_edge() {
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let sprite = finger_sprite(edge);
+            let (tx, ty) = finger_tip(edge);
+            // Just behind the tip (toward the fist) is finger; just past it is not.
+            let (dx, dy) = match edge {
+                Edge::Right => (1.0, 0.0),
+                Edge::Left => (-1.0, 0.0),
+                Edge::Bottom => (0.0, 1.0),
+                Edge::Top => (0.0, -1.0),
+            };
+            let behind = pixel(
+                &sprite,
+                FINGER,
+                (tx - dx * 6.0) as i32,
+                (ty - dy * 6.0) as i32,
+            );
+            let past = pixel(
+                &sprite,
+                FINGER,
+                (tx + dx * 2.0) as i32,
+                (ty + dy * 2.0) as i32,
+            );
+            assert!(behind[3] > 200, "{edge}: finger behind the tip");
+            assert_eq!(past[3], 0, "{edge}: nothing past the tip");
+        }
     }
 
     #[test]

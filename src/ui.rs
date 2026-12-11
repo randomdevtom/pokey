@@ -365,7 +365,12 @@ impl Ui {
         } else {
             pill("Offline", MUTED)
         };
-        let detail = if self.state.visiting {
+        let detail = if self.state.flicked {
+            format!(
+                "{} flicked you out! You can visit again in a few seconds.",
+                friend.name
+            )
+        } else if self.state.visiting {
             format!(
                 "You're on {}'s screen. Ctrl+Alt+Q brings you back.",
                 friend.name
@@ -383,9 +388,12 @@ impl Ui {
         let visitor: Element<'_, Message> = if self.state.visitor_here {
             row![
                 dot(to_iced(friend.color), 10.0),
-                text(format!("{} is on your screen", friend.name))
-                    .size(14)
-                    .color(to_iced(friend.color)),
+                text(format!(
+                    "{} is on your screen. Ctrl+Alt+Q flicks them out.",
+                    friend.name
+                ))
+                .size(14)
+                .color(to_iced(friend.color)),
             ]
             .spacing(8)
             .align_y(Alignment::Center)

@@ -60,6 +60,8 @@ enum Cmd {
     Status,
     /// Forget the paired friend.
     Forget,
+    /// Flick your visitor off your screen (what Ctrl+Alt+Q runs).
+    Flick,
 }
 
 #[derive(clap::Args)]
@@ -91,6 +93,7 @@ fn main() -> Result<()> {
         Some(Cmd::Pair { edge, profile }) => runtime.block_on(pair(edge, profile)),
         Some(Cmd::Join { code, profile }) => runtime.block_on(join(&code, profile)),
         Some(Cmd::Status) => status(),
+        Some(Cmd::Flick) => pokey::eject::send_flick(),
         Some(Cmd::Forget) => {
             Store::default_location()?.update(|c| c.forget_friend())?;
             println!("Friend forgotten.");
@@ -108,6 +111,8 @@ struct Core {
     task: JoinHandle<Result<()>>,
     /// Held while running so a second Pokey refuses to start.
     _lock: Option<File>,
+    /// Keeps Ctrl+Alt+Q flicking visitors out.
+    _eject: Option<pokey::eject::Guard>,
 }
 
 async fn start_core(fake: bool, tray: bool) -> Result<Core> {
@@ -131,6 +136,7 @@ async fn start_core(fake: bool, tray: bool) -> Result<Core> {
     let (commands, commands_rx) = mpsc::unbounded_channel();
     let (state_tx, state) = watch::channel(AppState::default());
     let (open_tx, open_window) = mpsc::unbounded_channel();
+    let eject = pokey::eject::install(commands.clone());
 
     #[cfg(target_os = "linux")]
     let has_tray = tray
@@ -180,6 +186,7 @@ async fn start_core(fake: bool, tray: bool) -> Result<Core> {
         has_tray,
         task,
         _lock: lock,
+        _eject: eject,
     })
 }
 
@@ -203,6 +210,7 @@ fn run_window(runtime: &Runtime, fake: bool, hidden: bool) -> Result<()> {
         has_tray,
         task,
         _lock,
+        _eject,
     } = runtime.block_on(start_core(fake, true))?;
 
     let shown = ui::run(ui::Handles {

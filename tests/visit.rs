@@ -143,3 +143,21 @@ async fn a_click_borrows_the_pointer_and_gives_it_back() {
     h.wait_here(false).await;
     assert!(h.out.try_recv().is_err(), "leaving needs no reply");
 }
+
+#[tokio::test]
+async fn a_flicked_visitor_cannot_come_straight_back() {
+    let mut h = host(true);
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    h.events.send(HostEvent::Flick).await.unwrap();
+    assert_eq!(h.sent_home().await, HomeReason::Flicked);
+    h.wait_here(false).await;
+
+    h.send(Message::Enter { along: 0.5 }).await;
+    assert_eq!(
+        h.sent_home().await,
+        HomeReason::Flicked,
+        "still cooling down"
+    );
+    assert!(!*h.here.borrow());
+}
