@@ -1,3 +1,7 @@
+// Release builds on Windows are GUI apps (no console window); see
+// `attach_parent_console` for output when started from a terminal.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::{fs::File, time::Duration};
 
 use anyhow::{Context, Result, bail};
@@ -69,6 +73,9 @@ struct ProfileArgs {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    attach_parent_console();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("pokey=info")),
@@ -313,4 +320,16 @@ fn status() -> Result<()> {
         }
     );
     Ok(())
+}
+
+/// A Windows GUI app has no console; when started from a terminal, write
+/// logs and command output to that terminal instead.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: plain Win32 call with a constant argument; failure (no parent
+    // console, e.g. started from the Start menu) is fine to ignore.
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
 }

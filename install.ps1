@@ -1,0 +1,66 @@
+# Installs or updates Pokey on Windows (PowerShell):
+#
+#   irm https://raw.githubusercontent.com/randomdevtom/pokey/main/install.ps1 | iex
+#
+# Puts pokey.exe in %LOCALAPPDATA%\Programs\Pokey, adds it to your PATH and
+# to the Start menu. Nothing needs administrator rights.
+
+& {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+
+    $repo = 'randomdevtom/pokey'
+    $asset = 'pokey-windows-x86_64.exe'
+    $url = "https://github.com/$repo/releases/latest/download/$asset"
+    $dir = Join-Path $env:LOCALAPPDATA 'Programs\Pokey'
+    $exe = Join-Path $dir 'pokey.exe'
+
+    if (-not [Environment]::Is64BitOperatingSystem) {
+        throw 'Pokey needs 64-bit Windows.'
+    }
+
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('pokey-' + [guid]::NewGuid())
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    try {
+        Write-Host "Downloading $asset..."
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile "$tmp\pokey.exe"
+        Invoke-WebRequest -UseBasicParsing -Uri "$url.sha256" -OutFile "$tmp\pokey.sha256"
+        $expected = ((Get-Content "$tmp\pokey.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+        $actual = (Get-FileHash "$tmp\pokey.exe" -Algorithm SHA256).Hash.ToLower()
+        if ($expected -ne $actual) {
+            throw 'Checksum mismatch, not installing.'
+        }
+
+        $running = Get-Process -Name pokey -ErrorAction SilentlyContinue
+        if ($running) {
+            Write-Host 'Stopping the running Pokey to update it...'
+            $running | Stop-Process -Force
+            Start-Sleep -Milliseconds 500
+        }
+
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Move-Item -Force -Path "$tmp\pokey.exe" -Destination $exe
+    }
+    finally {
+        Remove-Item -Recurse -Force -Path $tmp -ErrorAction SilentlyContinue
+    }
+
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (-not $userPath) { $userPath = '' }
+    if (-not (($userPath -split ';') -contains $dir)) {
+        $newPath = (($userPath.TrimEnd(';'), $dir) | Where-Object { $_ }) -join ';'
+        [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+        $env:Path = "$env:Path;$dir"
+    }
+
+    $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Pokey.lnk'
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($shortcut)
+    $link.TargetPath = $exe
+    $link.WorkingDirectory = $dir
+    $link.Description = 'Two friends, two computers, one shared desktop'
+    $link.Save()
+
+    Write-Host "Installed Pokey to $exe"
+    Write-Host 'Start it from the Start menu, or run: pokey'
+}

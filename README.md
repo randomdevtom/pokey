@@ -8,16 +8,33 @@ Pokey links your computer with a friend's over the internet so each machine acts
 
 **Platforms:** Linux (Wayland, Hyprland first) and Windows. macOS later.
 
+## Install
+
+**Linux** (x86_64 or ARM64):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/randomdevtom/pokey/main/install.sh | sh
+```
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/randomdevtom/pokey/main/install.ps1 | iex
+```
+
+Both download the latest release, check its SHA-256 checksum and install for your user only, with no admin rights. Pokey goes into your app launcher or Start menu and onto your `PATH`. Run the same command again to update.
+
+To uninstall:
+- Linux: `rm ~/.local/bin/pokey ~/.local/share/applications/pokey.desktop`
+- Windows: `Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\Pokey", "$([Environment]::GetFolderPath('Programs'))\Pokey.lnk"`
+
+Your settings stay in `~/.config/pokey` or `%APPDATA%\pokey`.
+
 ## Try it
 
 Pokey is in early development: today it pairs two computers and keeps them connected, with a door each. Nothing crosses yet.
 
-```sh
-cargo build --release
-./target/release/pokey
-```
-
-The Pokey window opens. One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open the door whenever you want visits. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
+Run `pokey` (or open it from your launcher) and the Pokey window opens. One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open the door whenever you want visits. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
 
 No friend around? `pokey --fake-friend` runs against a simulated one.
 
@@ -75,13 +92,22 @@ Pokey gives another person access to your computer, so control stays with the ow
 ## Roadmap
 
 - [x] Public GitHub repository
-- [ ] Pairing, connection and door
+- [x] Pairing, connection and door
 - [ ] Cursor crossing, remote clicks and typing, preview bubble
 - [ ] Flick hotkey and finger animation
 - [ ] Lending windows between computers, with highlight border
-- [ ] Windows `.exe` build
-- [ ] Easy one-step install script
+- [x] Windows `.exe` build
+- [x] Easy one-step install script
 - [ ] Logo
+
+## Building from source
+
+```sh
+cargo build --release
+./target/release/pokey
+```
+
+Releases are built by CI when a `v*` tag is pushed (`.github/workflows/release.yml`).
 
 ## Contributing
 
