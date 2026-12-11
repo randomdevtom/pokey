@@ -46,7 +46,7 @@ The connection is peer-to-peer and end-to-end encrypted.
 Pokey gives another person access to your computer, so control stays with the owner:
 
 - Nothing connects without a pairing code both of you agree on.
-- The door is closed every time Pokey starts. No visits until you open it.
+- The door is closed every time Pokey starts, so no visits until you open it. If you'd rather stay always connected, turn on **Keep door open** and the door stays as you left it.
 - The owner can flick a visitor out at any moment with one key.
 - Lent windows are always highlighted, so they can't pass for your own.
 

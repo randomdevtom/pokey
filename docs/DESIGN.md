@@ -8,7 +8,7 @@ This document records the decisions made before development started (December 20
 | --- | --- |
 | **Owner** | The person whose computer it is. |
 | **Friend** | The one paired peer. v1 supports a single friend. |
-| **Door** | Whether the owner currently allows visits and lent windows. Closed on every launch. |
+| **Door** | Whether the owner currently allows visits and lent windows. Closed on every launch unless **Keep door open** is on. |
 | **Visitor** | The friend's cursor while it is on the owner's computer. Drawn as a colored overlay. |
 | **Bubble** | The live preview, shown on your own screen, of the area around your visitor on the friend's computer. |
 | **Eject key** | `Ctrl+Alt+Q`. Brings your visitor home, or flicks a visitor off your computer. |
@@ -41,7 +41,8 @@ This document records the decisions made before development started (December 20
 
 ### Door
 
-- The door is **closed on every launch**. The owner opens it from the tray.
+- By default the door is **closed on every launch**. The owner opens it from the tray.
+- **Keep door open** (setting, off by default): the door remembers its last state across launches, so a door left open stays open after a restart. Combined with the remembered pairing, both computers stay paired, connected and open to each other whenever Pokey runs. The settings window warns that the friend can then use the computer while the owner is away.
 - While it is closed, no visitor can enter and no window can be lent to this computer.
 - Closing the door ejects any visitor and sends every lent window home.
 
@@ -131,7 +132,7 @@ Before phase 4, build a throwaway spike on both platforms: capture and control a
 ## UI
 
 - A **tray icon** (StatusNotifierItem on Linux; shown by waybar) with: open/close the door, pair, bring windows back, settings, quit.
-- A small settings window opened from the tray: color, edge, hotkeys, forget friend.
+- A small settings window opened from the tray: color, edge, hotkeys, keep door open, forget friend.
 - Everything else is overlays:
   - On Hyprland, layer-shell surfaces via `smithay-client-toolkit`, click-through using an empty input region.
   - On Windows, layered, transparent, topmost, no-activate windows.
