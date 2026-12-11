@@ -96,9 +96,11 @@ The two peers are **symmetric**: each app is both host and guest, and both peopl
   - Pressed again with no visitor present, it sends all lent windows on your computer home.
 - Registering the key:
   - On Windows, `RegisterHotKey`.
-  - On Hyprland, the GlobalShortcuts portal. The user adds `bind = CTRL ALT, Q, global, pokey:eject` to `hyprland.conf`, and Pokey prints that line on first run.
-- **Flick animation:** a cartoon finger flicks the visitor cursor, which flies off to the edge. It plays on the owner's screen; the visitor sees it through their bubble.
-- **Cooldown:** after a flick, the edge stays closed to that visitor for **10 seconds**, with a countdown on their side. To block them for longer, close the door.
+  - On Hyprland, Pokey adds a bind at runtime through Hyprland's IPC (`hyprctl eval` with the Lua config, `keyword` with the older one) that runs `pokey flick`; that reaches the running Pokey through `$XDG_RUNTIME_DIR/pokey.sock`. The bind is replaced if a stale one exists and removed on exit. Nothing to add to the config.
+  - While you are visiting, your keyboard is captured, so the visiting side sees the key itself.
+- **Flick animation:** a cartoon finger slides in and flicks the visitor cursor, which flies off over the edge. It plays on the owner's screen.
+- **Cooldown:** after a flick, the edge stays closed to that visitor for **10 seconds**; their window says they were flicked out. To block them for longer, close the door.
+- A cursor already resting on the edge when the edge starts watching does not cross; you have to move into it.
 
 ## Lending windows
 
@@ -161,9 +163,15 @@ Before phase 4, build a throwaway spike on both platforms: capture and control a
 4. **Lending windows:** spike first, then proxy windows, size sync, coming home.
 5. **Distribution:** Windows `.exe` release, one-step install script, logo.
 
-## Phase 1 status
+## Status
 
-Built:
+Phases 2 and 3 (visitor, bubble, flick) are built:
+- Capture: lan-mouse's `input-capture`, vendored in `vendor/input-capture` with a fix for the libwayland backend that iced/winit switch on (see `vendor/input-capture/POKEY.md`).
+- Overlay: layer-shell surfaces on Hyprland, layered windows on Windows, drawing the visitor arrow, the bubble and the finger from the same sprites (`src/visit/overlay.rs`).
+- Bubble: wlr-screencopy region capture (Hyprland) or GDI (Windows), JPEG, acknowledged frames (`src/visit/bubble.rs`, `src/visit/screen.rs`).
+- Tested live on Hyprland against the fake friend: crossing, crossing back, the bubble both ways, the flick and its cooldown. Windows is only checked by CI so far.
+
+Phase 1:
 - Pairing from the window (or `pokey pair` / `pokey join <code>`). A running Pokey also notices pairing done on the command line within 2 seconds.
 - The link: one QUIC connection kept alive with backoff, strangers rejected. Hello, door, profile (name and color) and edge messages (`src/protocol.rs`).
 - Door with **Keep door open**.

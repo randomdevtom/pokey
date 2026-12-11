@@ -32,17 +32,20 @@ Your settings stay in `~/.config/pokey` or `%APPDATA%\pokey`.
 
 ## Try it
 
-Pokey is in early development: today it pairs two computers and keeps them connected, with a door each. Nothing crosses yet.
+Pokey is in early development. Today you can pair, open your doors, move your cursor onto your friend's screen (with a bubble showing what's there), click and type there, and flick a visitor out with `Ctrl+Alt+Q`. Lending windows comes next.
+
+Cursor sharing works on Hyprland and Windows. On other Linux desktops Pokey still pairs and connects, but nothing crosses.
 
 Run `pokey` (or open it from your launcher) and the Pokey window opens. One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open the door whenever you want visits. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
 
-No friend around? `pokey --fake-friend` runs against a simulated one.
+No friend around? `pokey --fake-friend` runs against a simulated one: it visits your screen every 15 seconds while your door is open, and you can visit its made-up screen.
 
 Other ways to run it:
 
 - `pokey --hidden` starts in the tray, without the window (for starting at login).
 - `pokey --headless` has no window or tray: type `open`, `close`, `keep`, `forget` or `quit` in the terminal.
 - `pokey pair`, `pokey join <code>`, `pokey status` and `pokey forget` do the same from the command line.
+- `pokey flick` flicks your visitor out. On Hyprland, Pokey binds `Ctrl+Alt+Q` to it while it runs.
 - On Linux, copy `packaging/linux/pokey.desktop` to `~/.local/share/applications/` to get Pokey in your app launcher.
 
 Set `RUST_LOG=pokey=debug` for more logs.
@@ -93,8 +96,8 @@ Pokey gives another person access to your computer, so control stays with the ow
 
 - [x] Public GitHub repository
 - [x] Pairing, connection and door
-- [ ] Cursor crossing, remote clicks and typing, preview bubble
-- [ ] Flick hotkey and finger animation
+- [x] Cursor crossing, remote clicks and typing, preview bubble
+- [x] Flick hotkey and finger animation
 - [ ] Lending windows between computers, with highlight border
 - [x] Windows `.exe` build
 - [x] Easy one-step install script
