@@ -131,6 +131,17 @@ Injecting input into a window that is **hidden** on its owner's computer is unpr
 
 Before phase 4, build a throwaway spike on both platforms: capture and control a window that is not visible at home. Its result decides the hiding strategy, and also whether drag-to-lend works on Hyprland.
 
+**Hyprland spike result (2026-12-11, Hyprland 0.57.2, Lua config): works.**
+- Hiding: a **headless output** (`hyprctl output create headless`) placed far from the real monitors (x = 20000), so the owner's cursor can never wander onto it. A monitor rule must exist *before* the output is created (rules don't apply to an existing output), so Pokey adds `hl.monitor({ output = "HEADLESS-<next>", mode = ..., position = "20000x0" })` through `hyprctl eval`, then creates it. Users' configs may disable headless outputs (nwg-displays writes such a rule); the runtime rule overrides it.
+- A window opened or moved there (`exec_cmd(..., { workspace = "<n> silent" })`, or a silent move) keeps rendering normally; the owner's focus doesn't move.
+- Capture: screencopy of that output (or region) shows the window, readable.
+- Keys: `hl.dsp.send_shortcut({ mods = "", key = "h", window = "address:0x..." })` types into the hidden window **without focusing it** (`send_key_state` exists for press/release). Needs a scancode → key-name mapping.
+- Clicks: not tried yet; planned as the visitor's click-warp (warp onto the headless output, click, warp back), which moves focus briefly.
+- Pokey's desktop bounds must leave the headless output out, or the edge math breaks.
+- Caveat: Hyprland won't remove a *disabled* output (`output remove` says not found); only remove outputs Pokey enabled.
+
+Windows: not spiked yet (no local Windows machine); try with the friend.
+
 ## UI
 
 - **Window** (iced, `src/ui.rs`), run as an iced daemon so closing the window does not quit:
