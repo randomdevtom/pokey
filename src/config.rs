@@ -1,0 +1,389 @@
+//! Persistent settings: who I am, who my friend is, and the door settings.
+//!
+//! Stored as `config.toml` plus the iroh secret key in `secret.key`, both in
+//! the platform config directory (or `$POKEY_CONFIG_DIR` when set).
+
+use std::{
+    fmt, fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
+
+use anyhow::{Context, Result, bail};
+use iroh::{EndpointId, SecretKey};
+use serde::{Deserialize, Serialize};
+
+/// Which edge of my desktop the friend's desktop is attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
+    Left,
+    #[default]
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    /// The same border seen from the other computer.
+    pub fn mirror(self) -> Edge {
+        match self {
+            Edge::Left => Edge::Right,
+            Edge::Right => Edge::Left,
+            Edge::Top => Edge::Bottom,
+            Edge::Bottom => Edge::Top,
+        }
+    }
+}
+
+impl fmt::Display for Edge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Edge::Left => "left",
+            Edge::Right => "right",
+            Edge::Top => "top",
+            Edge::Bottom => "bottom",
+        })
+    }
+}
+
+impl FromStr for Edge {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Ok(match s.to_ascii_lowercase().as_str() {
+            "left" => Edge::Left,
+            "right" => Edge::Right,
+            "top" => Edge::Top,
+            "bottom" => Edge::Bottom,
+            other => bail!("unknown edge {other:?}, expected left, right, top or bottom"),
+        })
+    }
+}
+
+/// An RGB color, written as `#rrggbb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Color {
+    pub const DEFAULT: Color = Color {
+        r: 0xff,
+        g: 0x6b,
+        b: 0x1a,
+    };
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Color::DEFAULT
+    }
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+impl FromStr for Color {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let hex = s.strip_prefix('#').unwrap_or(s);
+        if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("invalid color {s:?}, expected #rrggbb");
+        }
+        let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).expect("validated hex");
+        Ok(Color {
+            r: channel(0),
+            g: channel(2),
+            b: channel(4),
+        })
+    }
+}
+
+impl TryFrom<String> for Color {
+    type Error = anyhow::Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl From<Color> for String {
+    fn from(c: Color) -> String {
+        c.to_string()
+    }
+}
+
+/// How I appear to my friend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub color: Color,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        let name = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "friend".into());
+        Profile {
+            name,
+            color: Color::DEFAULT,
+        }
+    }
+}
+
+/// A paired friend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Friend {
+    #[serde(with = "endpoint_id_string")]
+    pub id: EndpointId,
+    pub name: String,
+    pub color: Color,
+    /// The edge of my desktop that leads to this friend.
+    pub edge: Edge,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub me: Profile,
+    /// Paired friends. v1 supports exactly one; stored as a list so more can
+    /// be added later without migrating.
+    pub friends: Vec<Friend>,
+    /// When set, the door keeps its last state across launches.
+    pub keep_door_open: bool,
+    /// The door state when Pokey last ran. Only used with `keep_door_open`.
+    pub door_open: bool,
+}
+
+impl Config {
+    pub fn friend(&self) -> Option<&Friend> {
+        self.friends.first()
+    }
+
+    /// Replaces the paired friend (v1 has only one).
+    pub fn set_friend(&mut self, friend: Friend) {
+        self.friends = vec![friend];
+    }
+
+    pub fn forget_friend(&mut self) {
+        self.friends.clear();
+    }
+
+    /// Whether the door starts open: closed on every launch unless
+    /// "keep door open" is on, in which case it is as it was left.
+    pub fn door_on_launch(&self) -> bool {
+        self.keep_door_open && self.door_open
+    }
+}
+
+/// The directory holding `config.toml` and `secret.key`.
+#[derive(Debug, Clone)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+const CONFIG_FILE: &str = "config.toml";
+const SECRET_FILE: &str = "secret.key";
+
+impl Store {
+    pub fn at(dir: impl Into<PathBuf>) -> Self {
+        Store { dir: dir.into() }
+    }
+
+    /// `$POKEY_CONFIG_DIR`, or the platform config directory.
+    pub fn default_location() -> Result<Self> {
+        if let Some(dir) = std::env::var_os("POKEY_CONFIG_DIR") {
+            return Ok(Store::at(dir));
+        }
+        let dirs = directories::ProjectDirs::from("", "", "pokey")
+            .context("could not find a config directory")?;
+        Ok(Store::at(dirs.config_dir()))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.dir.join(CONFIG_FILE)
+    }
+
+    pub fn load_config(&self) -> Result<Config> {
+        let path = self.config_path();
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("reading {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    pub fn save_config(&self, config: &Config) -> Result<()> {
+        let text = toml::to_string_pretty(config)?;
+        self.write_atomic(CONFIG_FILE, text.as_bytes())
+    }
+
+    /// Reads the config from disk, applies `change` and saves it. Changing
+    /// only what you own keeps edits made by another process (for example
+    /// `pokey pair` while Pokey runs).
+    pub fn update(&self, change: impl FnOnce(&mut Config)) -> Result<Config> {
+        let mut config = self.load_config()?;
+        change(&mut config);
+        self.save_config(&config)?;
+        Ok(config)
+    }
+
+    /// Loads this computer's iroh identity, creating it on first use.
+    pub fn secret_key(&self) -> Result<SecretKey> {
+        let path = self.dir.join(SECRET_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                let bytes = decode_hex32(text.trim())
+                    .with_context(|| format!("invalid key in {}", path.display()))?;
+                Ok(SecretKey::from_bytes(&bytes))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let key = SecretKey::generate();
+                self.write_atomic(SECRET_FILE, encode_hex(&key.to_bytes()).as_bytes())?;
+                Ok(key)
+            }
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    fn write_atomic(&self, name: &str, contents: &[u8]) -> Result<()> {
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("creating {}", self.dir.display()))?;
+        let tmp = self.dir.join(format!(".{name}.tmp"));
+        fs::write(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        }
+        let path = self.dir.join(name);
+        fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_hex32(s: &str) -> Result<[u8; 32]> {
+    if s.len() != 64 || !s.is_ascii() {
+        bail!("expected 64 hex characters");
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(out)
+}
+
+mod endpoint_id_string {
+    use iroh::EndpointId;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(id: &EndpointId, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(id)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<EndpointId, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_mirror_is_opposite_and_involutive() {
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            assert_ne!(edge.mirror(), edge);
+            assert_eq!(edge.mirror().mirror(), edge);
+        }
+        assert_eq!(Edge::Right.mirror(), Edge::Left);
+        assert_eq!(Edge::Top.mirror(), Edge::Bottom);
+    }
+
+    #[test]
+    fn color_parses_and_prints() {
+        let c: Color = "#12aBef".parse().unwrap();
+        assert_eq!(
+            c,
+            Color {
+                r: 0x12,
+                g: 0xab,
+                b: 0xef
+            }
+        );
+        assert_eq!(c.to_string(), "#12abef");
+        assert!("#12345".parse::<Color>().is_err());
+        assert!("#zzzzzz".parse::<Color>().is_err());
+    }
+
+    #[test]
+    fn door_closed_on_launch_unless_kept_open() {
+        let mut config = Config {
+            door_open: true,
+            ..Config::default()
+        };
+        assert!(
+            !config.door_on_launch(),
+            "door must start closed by default"
+        );
+
+        config.keep_door_open = true;
+        assert!(config.door_on_launch());
+
+        config.door_open = false;
+        assert!(!config.door_on_launch());
+    }
+
+    #[test]
+    fn config_round_trips_through_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+
+        assert_eq!(store.load_config().unwrap(), Config::default());
+
+        let friend_id = SecretKey::generate().public();
+        let mut config = Config {
+            keep_door_open: true,
+            ..Config::default()
+        };
+        config.set_friend(Friend {
+            id: friend_id,
+            name: "Alex".into(),
+            color: "#00ff88".parse().unwrap(),
+            edge: Edge::Left,
+        });
+        store.save_config(&config).unwrap();
+
+        assert_eq!(store.load_config().unwrap(), config);
+    }
+
+    #[test]
+    fn secret_key_is_created_once_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+
+        let first = store.secret_key().unwrap();
+        let second = store.secret_key().unwrap();
+        assert_eq!(first.public(), second.public());
+    }
+}

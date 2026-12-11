@@ -1,0 +1,12 @@
+//! Pokey: two friends, two computers, one shared desktop.
+//!
+//! See `docs/DESIGN.md` for the design.
+
+pub mod app;
+pub mod config;
+pub mod fake_friend;
+pub mod link;
+pub mod pairing;
+pub mod protocol;
+#[cfg(target_os = "linux")]
+pub mod tray;

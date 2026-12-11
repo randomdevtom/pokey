@@ -1,0 +1,159 @@
+//! One-time pairing with a short magic-wormhole code like `7-guitar-ocean`.
+//!
+//! The code drives a SPAKE2 handshake through the public magic-wormhole
+//! mailbox server, so only someone holding the code can complete it. Both
+//! sides then swap their iroh endpoint ids, name and color; the host also
+//! says which edge the friend sits on.
+
+use anyhow::{Context, Result, anyhow, bail};
+use iroh::EndpointId;
+use magic_wormhole::{AppConfig, AppID, Code, MailboxConnection, Wormhole, rendezvous};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Color, Edge, Friend, Profile};
+
+const APP_ID: &str = "github.com/randomdevtom/pokey/pair";
+const PAIRING_VERSION: u16 = 0;
+/// Words in the code after the number: `7-guitar-ocean`.
+const CODE_WORDS: usize = 2;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Offer {
+    version: u16,
+    endpoint_id: String,
+    name: String,
+    color: Color,
+    /// Set by the host only: the edge of the receiver's desktop that leads to
+    /// the host.
+    edge: Option<Edge>,
+}
+
+fn app_config() -> AppConfig<serde_json::Value> {
+    AppConfig {
+        id: AppID::new(APP_ID),
+        rendezvous_url: rendezvous::DEFAULT_RENDEZVOUS_SERVER.into(),
+        app_version: serde_json::json!({ "pokey": PAIRING_VERSION }),
+    }
+}
+
+/// Creates a pairing code, hands it to `show_code`, and waits for the friend
+/// to join. `friend_edge` is the edge of my desktop that leads to the friend.
+pub async fn host(
+    me: &Profile,
+    my_id: EndpointId,
+    friend_edge: Edge,
+    show_code: impl FnOnce(&str),
+) -> Result<Friend> {
+    let mailbox = MailboxConnection::create(app_config(), CODE_WORDS)
+        .await
+        .context("could not reach the pairing server")?;
+    show_code(&mailbox.code().to_string());
+    let wormhole = Wormhole::connect(mailbox)
+        .await
+        .context("pairing failed (wrong code?)")?;
+    let theirs = exchange(wormhole, &offer(me, my_id, Some(friend_edge.mirror()))).await?;
+    friend_from(theirs, my_id, friend_edge)
+}
+
+/// Joins the pairing started by the friend with `code`.
+pub async fn join(code: &str, me: &Profile, my_id: EndpointId) -> Result<Friend> {
+    let code: Code = code
+        .trim()
+        .parse()
+        .map_err(|e| anyhow!("invalid pairing code: {e}"))?;
+    let mailbox = MailboxConnection::connect(app_config(), code, false)
+        .await
+        .context("could not reach the pairing server, or the code has expired")?;
+    let wormhole = Wormhole::connect(mailbox)
+        .await
+        .context("pairing failed (wrong code?)")?;
+    let theirs = exchange(wormhole, &offer(me, my_id, None)).await?;
+    let edge = theirs
+        .edge
+        .context("the other side did not choose an edge")?;
+    friend_from(theirs, my_id, edge)
+}
+
+fn offer(me: &Profile, my_id: EndpointId, edge: Option<Edge>) -> Offer {
+    Offer {
+        version: PAIRING_VERSION,
+        endpoint_id: my_id.to_string(),
+        name: me.name.clone(),
+        color: me.color,
+        edge,
+    }
+}
+
+async fn exchange(mut wormhole: Wormhole, mine: &Offer) -> Result<Offer> {
+    wormhole.send_json(mine).await?;
+    let theirs: Offer = wormhole
+        .receive_json()
+        .await?
+        .context("friend sent an invalid pairing message")?;
+    wormhole.close().await?;
+    if theirs.version != PAIRING_VERSION {
+        bail!(
+            "friend's Pokey uses pairing version {}, this one uses {PAIRING_VERSION}: update both",
+            theirs.version
+        );
+    }
+    Ok(theirs)
+}
+
+fn friend_from(theirs: Offer, my_id: EndpointId, edge: Edge) -> Result<Friend> {
+    let id: EndpointId = theirs
+        .endpoint_id
+        .parse()
+        .context("friend sent an invalid endpoint id")?;
+    if id == my_id {
+        bail!("you can't pair a computer with itself");
+    }
+    Ok(Friend {
+        id,
+        name: theirs.name,
+        color: theirs.color,
+        edge,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::SecretKey;
+
+    use super::*;
+
+    /// Talks to the public mailbox server, so it is not run by default:
+    /// `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs the public magic-wormhole server"]
+    async fn host_and_join_pair_up() {
+        let host_id = SecretKey::generate().public();
+        let join_id = SecretKey::generate().public();
+        let host_profile = Profile {
+            name: "Host".into(),
+            color: "#ff0000".parse().unwrap(),
+        };
+        let join_profile = Profile {
+            name: "Joiner".into(),
+            color: "#0000ff".parse().unwrap(),
+        };
+
+        let (code_tx, code_rx) = tokio::sync::oneshot::channel();
+        let host = tokio::spawn(async move {
+            host(&host_profile, host_id, Edge::Right, |code| {
+                code_tx.send(code.to_string()).unwrap();
+            })
+            .await
+        });
+        let code = code_rx.await.unwrap();
+        let joined = join(&code, &join_profile, join_id).await.unwrap();
+        let hosted = host.await.unwrap().unwrap();
+
+        assert_eq!(hosted.id, join_id);
+        assert_eq!(hosted.name, "Joiner");
+        assert_eq!(hosted.edge, Edge::Right);
+        assert_eq!(joined.id, host_id);
+        assert_eq!(joined.name, "Host");
+        assert_eq!(joined.edge, Edge::Left);
+    }
+}

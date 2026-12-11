@@ -8,6 +8,29 @@ Pokey links your computer with a friend's over the internet so each machine acts
 
 **Platforms:** Linux (Wayland, Hyprland first) and Windows. macOS later.
 
+## Try it
+
+Pokey is in early development: today it pairs two computers and keeps them connected, with a door each. Nothing crosses yet.
+
+```sh
+cargo build --release
+
+# On your computer: get a pairing code, tell it to your friend.
+./target/release/pokey pair --name Tom --color '#ff6b1a'
+
+# On your friend's computer:
+./target/release/pokey join 7-guitar-ocean --name Alex
+
+# Then both of you run Pokey. Open the door from the tray icon (Linux),
+# or type `open` in the terminal.
+./target/release/pokey
+
+# No friend around? Run against a simulated one:
+./target/release/pokey --fake-friend
+```
+
+`pokey status` shows your pairing; `pokey forget` removes it. Set `RUST_LOG=pokey=debug` for more logs.
+
 ## How it works
 
 1. Both of you open Pokey.

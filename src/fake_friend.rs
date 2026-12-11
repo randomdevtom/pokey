@@ -1,0 +1,141 @@
+//! `pokey --fake-friend`: a simulated friend running in this process.
+//!
+//! Both sides get a throwaway config directory and a local-only endpoint, and
+//! are paired with each other without a code. The fake friend opens its door
+//! right away and then toggles it every [`TOGGLE_EVERY`], so the real side
+//! sees changes.
+
+use std::time::Duration;
+
+use anyhow::Result;
+use iroh::{Endpoint, EndpointAddr};
+use tempfile::TempDir;
+use tokio::sync::{mpsc, watch};
+use tracing::{Instrument, info, info_span};
+
+use crate::{
+    app::{self, AppState, Command},
+    config::{Color, Config, Edge, Friend, Profile, Store},
+    link::{AbortOnDrop, bind_local_endpoint},
+};
+
+const TOGGLE_EVERY: Duration = Duration::from_secs(20);
+const FAKE_NAME: &str = "Fake Friend";
+const FAKE_COLOR: Color = Color {
+    r: 0x3f,
+    g: 0xa9,
+    b: 0xf5,
+};
+
+/// The real side's setup, plus the fake friend running in the background.
+pub struct FakeFriend {
+    /// Endpoint the real app should use.
+    pub endpoint: Endpoint,
+    /// Throwaway config for the real app.
+    pub store: Store,
+    /// Where the real app should dial the fake friend.
+    pub friend_addr: EndpointAddr,
+    _tasks: Vec<AbortOnDrop<()>>,
+    _dir: TempDir,
+}
+
+pub async fn start() -> Result<FakeFriend> {
+    let dir = tempfile::Builder::new().prefix("pokey-fake-").tempdir()?;
+    let real_store = Store::at(dir.path().join("me"));
+    let fake_store = Store::at(dir.path().join("fake"));
+
+    let (real_endpoint, real_addr) = bind_local_endpoint(real_store.secret_key()?).await?;
+    let (fake_endpoint, fake_addr) = bind_local_endpoint(fake_store.secret_key()?).await?;
+
+    real_store.save_config(&Config {
+        friends: vec![Friend {
+            id: fake_endpoint.id(),
+            name: FAKE_NAME.into(),
+            color: FAKE_COLOR,
+            edge: Edge::Right,
+        }],
+        ..Config::default()
+    })?;
+    fake_store.save_config(&Config {
+        me: Profile {
+            name: FAKE_NAME.into(),
+            color: FAKE_COLOR,
+        },
+        friends: vec![Friend {
+            id: real_endpoint.id(),
+            name: Profile::default().name,
+            color: Color::DEFAULT,
+            edge: Edge::Left,
+        }],
+        ..Config::default()
+    })?;
+
+    let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+    let (state_tx, state_rx) = watch::channel(AppState::default());
+    let app = tokio::spawn(
+        async move {
+            if let Err(e) = app::run(
+                fake_endpoint,
+                fake_store,
+                Some(real_addr),
+                commands_rx,
+                state_tx,
+            )
+            .await
+            {
+                tracing::error!("fake friend stopped: {e:#}");
+            }
+        }
+        .instrument(info_span!("fake")),
+    );
+    let script = tokio::spawn(script(commands_tx, state_rx).instrument(info_span!("fake")));
+
+    info!("fake friend started");
+    Ok(FakeFriend {
+        endpoint: real_endpoint,
+        store: real_store,
+        friend_addr: fake_addr,
+        _tasks: vec![AbortOnDrop(app), AbortOnDrop(script)],
+        _dir: dir,
+    })
+}
+
+/// Opens the door, toggles it periodically and narrates what it sees.
+async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Receiver<AppState>) {
+    let mut open = true;
+    let _ = commands.send(Command::SetDoor(open));
+    let mut toggle = tokio::time::interval(TOGGLE_EVERY);
+    toggle.tick().await;
+    let mut seen_door = None;
+    loop {
+        tokio::select! {
+            _ = toggle.tick() => {
+                open = !open;
+                info!("fake friend {} their door", if open { "opens" } else { "closes" });
+                let _ = commands.send(Command::SetDoor(open));
+            }
+            changed = state.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let your_door = state
+                    .borrow_and_update()
+                    .friend
+                    .as_ref()
+                    .filter(|f| f.connected)
+                    .map(|f| f.door_open);
+                if your_door != seen_door {
+                    seen_door = your_door;
+                    match your_door {
+                        Some(open) => info!(
+                            target: "fake_friend",
+                            "fake friend sees your door {}",
+                            if open { "open" } else { "closed" }
+                        ),
+                        None => info!("fake friend lost the connection"),
+                    }
+                }
+            }
+        }
+    }
+}

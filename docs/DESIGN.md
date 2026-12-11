@@ -152,6 +152,19 @@ Before phase 4, build a throwaway spike on both platforms: capture and control a
 4. **Lending windows:** spike first, then proxy windows, size sync, coming home.
 5. **Distribution:** Windows `.exe` release, one-step install script, logo.
 
+## Phase 1 status
+
+Built:
+- Pairing with `pokey pair` / `pokey join <code>` on the command line. A running Pokey notices the new pairing within 2 seconds by re-reading the config.
+- The link: one QUIC connection kept alive with backoff, strangers rejected, hello and door messages (`src/protocol.rs`).
+- Door with **Keep door open**.
+- Linux tray icon (ksni): status, door, keep door open, forget friend, quit.
+- Console commands in the terminal (`open`, `close`, `keep`, `forget`, `quit`).
+
+Still missing:
+- Windows tray icon (Windows has only the console commands for now).
+- Pairing from the tray or a settings window, which needs a code entry field.
+
 ## Development and testing
 
 - **`pokey --fake-friend`:** a simulated peer running in-process on the developer's own machine, with a fake screen and fake input. It is the daily development loop.
