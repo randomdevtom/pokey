@@ -61,7 +61,7 @@ impl SpriteKind {
     }
 
     /// The point of the picture that decides which monitor shows it.
-    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn probe(self) -> (f64, f64) {
         match self {
             SpriteKind::Cursor => HOTSPOT,
