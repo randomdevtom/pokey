@@ -1,0 +1,158 @@
+# Pokey design
+
+This document records the decisions made before development started (December 2026). It describes what Pokey v1 will do and why. When a decision changes, update this file in the same change.
+
+## Glossary
+
+| Term | Meaning |
+| --- | --- |
+| **Owner** | The person whose computer it is. |
+| **Friend** | The one paired peer. v1 supports a single friend. |
+| **Door** | Whether the owner currently allows visits and lent windows. Closed on every launch. |
+| **Visitor** | The friend's cursor while it is on the owner's computer. Drawn as a colored overlay. |
+| **Bubble** | The live preview, shown on your own screen, of the area around your visitor on the friend's computer. |
+| **Eject key** | `Ctrl+Alt+Q`. Brings your visitor home, or flicks a visitor off your computer. |
+| **Flick** | Kicking a visitor out, with the finger animation. |
+| **Lend** | Sending one of your windows to the friend's computer. |
+| **Lent window** | A window running on its owner's computer, shown on the friend's computer as a proxy window. |
+| **Proxy window** | The native window on the friend's side that displays a lent window's stream. |
+
+## Scope
+
+- **Platforms:** Linux (Wayland, Hyprland first) and Windows. macOS later.
+- **Language:** Rust, a single binary, no web UI.
+- **License:** GPL-3.0-or-later. This is required because Pokey uses lan-mouse's `input-capture` crate, which is GPL-3.0.
+- **Peers:** exactly one paired friend in v1. Store friends as a list so more can be added later without migrating data.
+- **Ambition:** a fun open-source project. End-to-end encryption, explicit pairing and the door. No code signing or auto-update for now.
+
+## Networking
+
+- The two computers are on **different networks over the internet**. A shared LAN is the easy special case.
+- Transport is **iroh** (QUIC). It connects peer to peer, hole-punching through NAT. n0's public relays are used only for discovery, and as a fallback relay when a direct path is impossible. Traffic is end-to-end encrypted either way.
+- v1 uses n0's free public relays. If they become unreliable, self-host `iroh-relay`.
+
+### Pairing
+
+- One side clicks **Pair** and gets a **magic-wormhole** code like `7-guitar-ocean`. The friend types it in.
+- The wormhole runs SPAKE2 (mutual authentication from the short code) and exchanges iroh EndpointIds, then iroh connects directly.
+- The mailbox is the public magic-wormhole server. The `magic-wormhole` crate is EUPL-1.2, which is compatible with GPL-3.0.
+- Hidden fallback: copy and paste a full iroh ticket (about 120 characters) if the mailbox server is down.
+- The pairing is **remembered**: the friend's EndpointId is stored. Both apps reconnect automatically whenever they are both running. **Forget friend** deletes the pairing.
+
+### Door
+
+- The door is **closed on every launch**. The owner opens it from the tray.
+- While it is closed, no visitor can enter and no window can be lent to this computer.
+- Closing the door ejects any visitor and sends every lent window home.
+
+## Screen layout
+
+- Whoever pairs picks the edge the friend sits on (default **right**). The friend gets the mirror image (you are on their left). Changing the edge on one side mirrors it on the other.
+- With several monitors, the edge is the outer edge of the whole desktop's bounding box. The visitor lands on whichever of the friend's monitors touches the opposite edge.
+- The landing position is **proportional** along the edge. Leaving at 30% of your height lands at 30% of theirs.
+
+## Visitor (remote cursor)
+
+The two peers are **symmetric**: each app is both host and guest, and both people can visit each other at the same time.
+
+### Capture (your side, while you visit)
+
+- Uses lan-mouse's `input-capture` crate:
+  - On Hyprland, 1-pixel layer-shell surfaces on the edges, plus pointer constraints, relative pointer and keyboard-shortcuts-inhibit.
+  - On Windows, `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks.
+- While you are visiting, all local input is captured and forwarded, so detecting the eject key there is trivial.
+
+### Emulation (owner's side)
+
+- The visitor is a **separate colored overlay cursor**. The owner keeps their own real pointer.
+- **Clicks and scrolls:** warp the real pointer to the visitor's position, inject the click, then warp it back.
+- **Drags:** while any visitor button is down, the real pointer follows the visitor. If the owner moves the mouse, the pointer snaps back to the visitor. The pointer is released when the button is released.
+  - **Safety:** auto-release the button if the connection drops or the visitor sends nothing for more than about 2 seconds.
+- **Keyboard:** keys go to whichever window has focus (focus is shared, and a visitor click sets it). Keys are sent as **physical scancodes** and interpreted with the owner's layout. Shortcuts work; different layouts produce wrong characters (for example `ç` arrives as `;`). A hybrid text-plus-scancode mode is on the roadmap.
+- Pokey writes its own emulation, because lan-mouse's crate injects relative motion and Pokey needs absolute warps:
+  - On Hyprland, `zwlr_virtual_pointer_v1` `motion_absolute` and `zwp_virtual_keyboard_v1`.
+  - On Windows, `SendInput`.
+- **Hover** effects do not trigger for the visitor. This is a known and accepted limitation.
+
+### Colors
+
+- Each person picks a color when pairing. Their visitor and the border of their lent windows use that color on the friend's screen.
+
+### Bubble
+
+- The owner's side captures a **480×300 crop at 1:1 scale** around the visitor at about **15 fps**, encodes each frame as JPEG and streams it to the visitor's side. It targets under 1 Mbps.
+- It is shown on the visitor's own screen, anchored at the edge they crossed.
+- Capture:
+  - On Hyprland, `wlr-screencopy` directly (no portal dialog; the open door is the consent).
+  - On Windows, Windows.Graphics.Capture.
+- Roadmap: a whole-screen minimap next to the crop.
+
+### Eject key and flick
+
+- The single context-dependent key is **`Ctrl+Alt+Q`**, configurable:
+  - Pressed while your visitor is on the friend's computer, it brings you home.
+  - Pressed while a visitor is on your computer, it **flicks** them out.
+  - Pressed again with no visitor present, it sends all lent windows on your computer home.
+- Registering the key:
+  - On Windows, `RegisterHotKey`.
+  - On Hyprland, the GlobalShortcuts portal. The user adds `bind = CTRL ALT, Q, global, pokey:eject` to `hyprland.conf`, and Pokey prints that line on first run.
+- **Flick animation:** a cartoon finger flicks the visitor cursor, which flies off to the edge. It plays on the owner's screen; the visitor sees it through their bubble.
+- **Cooldown:** after a flick, the edge stays closed to that visitor for **10 seconds**, with a countdown on their side. To block them for longer, close the door.
+
+## Lending windows
+
+### Model
+
+- The window keeps running on its owner's computer. Its pixels are streamed to the friend and the friend's input is sent back.
+- On the friend's side it is a **real native proxy window**, managed by the friend's window manager: tiled on Hyprland, a normal top-level window on Windows. The highlight border is drawn **inside** the proxy, in the lender's color.
+- The original **disappears** from the owner's screen. It is moved, not mirrored.
+- **Size sync:** when the proxy is resized (for example by Hyprland tiling), the real window is resized to match. Windows that refuse to resize (fixed-size dialogs) fall back to scaling or letterboxing in the proxy.
+
+### Lending
+
+- **`Ctrl+Alt+S`** lends the focused window. It works on every platform.
+- **Drag past the edge:** on Windows, detect it with `SetWinEventHook` (`EVENT_SYSTEM_MOVESIZESTART` / `END`) plus the cursor position. On Hyprland, only if the spike shows it can be detected.
+
+### Coming home
+
+- The friend closes the proxy (close button or `killactive`): the window **returns home**. The friend can never close the owner's app.
+- The friend's eject key, pressed with no visitor present, sends all lent windows home.
+- The owner chooses **Bring windows back** in the tray.
+- Disconnecting, closing the door or quitting either app sends windows home. They return to their original position and size.
+
+### Risk and spike
+
+Injecting input into a window that is **hidden** on its owner's computer is unproven on both platforms:
+- Hyprland: special workspace, `hyprland-toplevel-export`.
+- Windows: off-screen window, `PostMessage` vs `SendInput`.
+
+Before phase 4, build a throwaway spike on both platforms: capture and control a window that is not visible at home. Its result decides the hiding strategy, and also whether drag-to-lend works on Hyprland.
+
+## UI
+
+- A **tray icon** (StatusNotifierItem on Linux; shown by waybar) with: open/close the door, pair, bring windows back, settings, quit.
+- A small settings window opened from the tray: color, edge, hotkeys, forget friend.
+- Everything else is overlays:
+  - On Hyprland, layer-shell surfaces via `smithay-client-toolkit`, click-through using an empty input region.
+  - On Windows, layered, transparent, topmost, no-activate windows.
+
+## Known limitations
+
+- Windows: `SendInput` cannot reach elevated windows unless Pokey is elevated too (UIPI), and nothing can reach the secure desktop (UAC prompts, lock screen).
+- Windows: a low-level hook is silently removed if its callback exceeds `LowLevelHooksTimeout`, so hook callbacks must never block.
+- Hyprland: needs Hyprland 0.56 or later and xdg-desktop-portal-hyprland 1.4.1 or later for portal-based features.
+- Keyboard layout mismatch (see Visitor > Keyboard).
+
+## Build order
+
+1. **Pairing and connection:** wormhole code, iroh connection, remembered friend, tray, door.
+2. **Visitor:** edge crossing, overlay cursor, clicks, drags, typing, bubble, eject key.
+3. **Flick:** animation and cooldown.
+4. **Lending windows:** spike first, then proxy windows, size sync, coming home.
+5. **Distribution:** Windows `.exe` release, one-step install script, logo.
+
+## Development and testing
+
+- **`pokey --fake-friend`:** a simulated peer running in-process on the developer's own machine, with a fake screen and fake input. It is the daily development loop.
+- Windows is covered by CI (build, clippy, tests on `windows-latest`) and by real sessions with the friend. There is no local Windows VM.
+- CI runs on every push for Linux and Windows: `fmt`, `clippy -D warnings`, `test` and a release build, with the binaries uploaded as artifacts.

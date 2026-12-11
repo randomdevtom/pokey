@@ -1,0 +1,70 @@
+# Pokey
+
+**Two friends, two computers, one shared desktop.**
+
+Pokey links your computer with a friend's over the internet so each machine acts as a second screen for the other, even across different operating systems. Move your mouse off the edge of your screen and it lands on theirs. Drag a window across and it opens on their side. It's a fun way to collaborate (and to annoy each other).
+
+> **Status:** early development. The features below describe what Pokey is meant to do; none of it is built yet. See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
+
+**Platforms:** Linux (Wayland, Hyprland first) and Windows. macOS later.
+
+## How it works
+
+1. Both of you open Pokey.
+2. One of you clicks **Pair** and reads out a short code (like `7-guitar-ocean`); the other types it in. You only do this once.
+3. When you want visits, open the **door** from the tray icon. Each computer then works as an extra screen for the other, positioned to the side like a normal dual-monitor setup.
+
+The connection is peer-to-peer and end-to-end encrypted.
+
+## Features
+
+### Cross the border with your cursor
+
+- Move your mouse past the edge of your screen and it becomes a **visitor** on your friend's computer.
+- A small preview **bubble** on your own screen shows what your visitor is doing over there.
+- Press `Ctrl+Alt+Q` to snap your cursor back to your own computer.
+
+### Act on the other computer
+
+- Click, drag, scroll and type on your friend's machine.
+- Your visitor shows up there in your own color, separate from their cursor, so it's always clear whose pointer is whose.
+
+### Flick out intruders
+
+- The owner of a computer can press `Ctrl+Alt+Q` to **flick** the visitor out at any time.
+- The flick plays an animation of a finger flicking the cursor back home, and the visitor has to wait 10 seconds before coming back.
+
+### Lend windows
+
+- Drag a window off your screen (or press `Ctrl+Alt+S`) and it appears on your friend's computer as a real window there.
+- It keeps running on your computer; your friend sees a live stream and can click and type into it freely.
+- Every lent window always has a highlight border in its owner's color, so you can tell it apart from your own windows.
+- Closing it sends it home. It never closes the app.
+
+## Consent and control
+
+Pokey gives another person access to your computer, so control stays with the owner:
+
+- Nothing connects without a pairing code both of you agree on.
+- The door is closed every time Pokey starts. No visits until you open it.
+- The owner can flick a visitor out at any moment with one key.
+- Lent windows are always highlighted, so they can't pass for your own.
+
+## Roadmap
+
+- [x] Public GitHub repository
+- [ ] Pairing, connection and door
+- [ ] Cursor crossing, remote clicks and typing, preview bubble
+- [ ] Flick hotkey and finger animation
+- [ ] Lending windows between computers, with highlight border
+- [ ] Windows `.exe` build
+- [ ] Easy one-step install script
+- [ ] Logo
+
+## Contributing
+
+The project is just getting started. Ideas, issues and pull requests are welcome. Read [docs/DESIGN.md](docs/DESIGN.md) first.
+
+## License
+
+[GPL-3.0-or-later](LICENSE).
