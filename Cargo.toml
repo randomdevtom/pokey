@@ -13,6 +13,9 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 directories = "6.0.0"
 iced = { version = "0.14.0", features = ["tokio"] }
+input-capture = { version = "0.4", default-features = false, features = ["layer_shell", "libei"] }
+input-emulation = { version = "0.4", default-features = false, features = ["wlroots", "libei"] }
+input-event = "0.4"
 iroh = "1"
 magic-wormhole = { version = "0.8", default-features = false }
 postcard = { version = "1.1.3", features = ["use-std"] }

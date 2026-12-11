@@ -32,7 +32,8 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Downloading $asset..."
-curl -fsSL "$url" -o "$tmp/pokey" || fail "download failed"
+curl -fsSL "$url" -o "$tmp/pokey" ||
+    fail "could not download $url (no internet, or no Pokey release published yet: see https://github.com/$REPO/releases)"
 curl -fsSL "$url.sha256" -o "$tmp/pokey.sha256" || fail "checksum download failed"
 expected="$(cut -d ' ' -f 1 "$tmp/pokey.sha256")"
 actual="$(sha256sum "$tmp/pokey" | cut -d ' ' -f 1)"

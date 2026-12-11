@@ -23,7 +23,12 @@
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     try {
         Write-Host "Downloading $asset..."
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile "$tmp\pokey.exe"
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile "$tmp\pokey.exe"
+        }
+        catch {
+            throw "Could not download $url (no internet, or no Pokey release published yet: see https://github.com/$repo/releases). $($_.Exception.Message)"
+        }
         Invoke-WebRequest -UseBasicParsing -Uri "$url.sha256" -OutFile "$tmp\pokey.sha256"
         $expected = ((Get-Content "$tmp\pokey.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
         $actual = (Get-FileHash "$tmp\pokey.exe" -Algorithm SHA256).Hash.ToLower()
