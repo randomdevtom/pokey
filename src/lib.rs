@@ -10,3 +10,4 @@ pub mod pairing;
 pub mod protocol;
 #[cfg(target_os = "linux")]
 pub mod tray;
+pub mod ui;

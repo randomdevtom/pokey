@@ -20,7 +20,7 @@ use tokio::{
 use tracing::{Instrument, debug, info, warn};
 
 use crate::{
-    config::{Color, Profile},
+    config::{Color, Edge, Profile},
     protocol::{ALPN, Message, PROTOCOL_VERSION, read_message, write_message},
 };
 
@@ -88,8 +88,25 @@ pub enum LinkEvent {
     },
     /// The friend opened or closed their door.
     FriendDoor { open: bool },
+    /// The friend changed their name or color.
+    FriendProfile { name: String, color: Color },
+    /// The friend moved the shared border: `edge` is the edge of *their*
+    /// desktop that leads to me.
+    FriendEdge { edge: Edge },
     /// The connection to the friend went away.
     Disconnected,
+}
+
+/// What this side tells the friend, kept current by the app.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Local {
+    pub door_open: bool,
+    pub profile: Profile,
+    /// The edge of my desktop that leads to the friend.
+    pub edge: Edge,
+    /// Bumped when the user moves the edge, so only deliberate moves are
+    /// sent (not updates that came from the friend).
+    pub edge_moves: u64,
 }
 
 /// Aborts the task when dropped.
@@ -103,12 +120,11 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 /// Keeps a connection to `friend` alive until aborted or until `events` is
-/// closed. `door` is this side's door state, sent to the friend on change.
+/// closed. Changes to `local` are sent to the friend.
 pub async fn run(
     endpoint: Endpoint,
-    me: Profile,
     friend: FriendTarget,
-    mut door: watch::Receiver<bool>,
+    mut local: watch::Receiver<Local>,
     events: mpsc::Sender<LinkEvent>,
 ) {
     let (incoming_tx, mut incoming) = mpsc::channel(4);
@@ -147,7 +163,7 @@ pub async fn run(
         backoff = MIN_BACKOFF;
 
         tokio::select! {
-            result = session(&conn, outgoing, &me, &mut door, &events) => match result {
+            result = session(&conn, outgoing, &mut local, &events) => match result {
                 Ok(()) => info!("friend disconnected"),
                 Err(e) => info!("connection to friend ended: {e:#}"),
             },
@@ -198,8 +214,7 @@ async fn accept_loop(endpoint: Endpoint, friend: Option<EndpointId>, tx: mpsc::S
 async fn session(
     conn: &Connection,
     outgoing: bool,
-    me: &Profile,
-    door: &mut watch::Receiver<bool>,
+    local: &mut watch::Receiver<Local>,
     events: &mpsc::Sender<LinkEvent>,
 ) -> Result<()> {
     let (mut send, recv) = if outgoing {
@@ -208,14 +223,14 @@ async fn session(
         conn.accept_bi().await?
     };
 
-    let door_open = *door.borrow_and_update();
+    let mut sent = local.borrow_and_update().clone();
     write_message(
         &mut send,
         &Message::Hello {
             version: PROTOCOL_VERSION,
-            name: me.name.clone(),
-            color: me.color,
-            door_open,
+            name: sent.profile.name.clone(),
+            color: sent.profile.color,
+            door_open: sent.door_open,
         },
     )
     .await?;
@@ -253,19 +268,34 @@ async fn session(
 
     loop {
         tokio::select! {
-            changed = door.changed() => {
+            changed = local.changed() => {
                 if changed.is_err() {
                     return Ok(());
                 }
-                let open = *door.borrow_and_update();
-                write_message(&mut send, &Message::Door { open }).await?;
+                let now = local.borrow_and_update().clone();
+                if now.door_open != sent.door_open {
+                    write_message(&mut send, &Message::Door { open: now.door_open }).await?;
+                }
+                if now.profile != sent.profile {
+                    let Profile { name, color } = now.profile.clone();
+                    write_message(&mut send, &Message::Profile { name, color }).await?;
+                }
+                if now.edge_moves != sent.edge_moves {
+                    write_message(&mut send, &Message::Edge { edge: now.edge }).await?;
+                }
+                sent = now;
             }
             message = messages.recv() => match message {
                 None => return Ok(()),
-                Some(message) => match message? {
-                    Message::Door { open } => events.send(LinkEvent::FriendDoor { open }).await?,
-                    other => bail!("unexpected message {other:?}"),
-                },
+                Some(message) => {
+                    let event = match message? {
+                        Message::Door { open } => LinkEvent::FriendDoor { open },
+                        Message::Profile { name, color } => LinkEvent::FriendProfile { name, color },
+                        Message::Edge { edge } => LinkEvent::FriendEdge { edge },
+                        hello @ Message::Hello { .. } => bail!("unexpected {hello:?}"),
+                    };
+                    events.send(event).await?;
+                }
             },
         }
     }

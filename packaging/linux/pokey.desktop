@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Pokey
+GenericName=Shared desktop
+Comment=Two friends, two computers, one shared desktop
+Exec=pokey
+Icon=preferences-desktop-remote-desktop
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=pokey

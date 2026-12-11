@@ -6,7 +6,7 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 use pokey::{
     app::{self, AppState, Command},
     config::{Color, Config, Edge, Friend, Profile, Store},
-    link::{self, FriendTarget, LinkEvent, bind_local_endpoint},
+    link::{self, FriendTarget, LinkEvent, Local, bind_local_endpoint},
     protocol::ALPN,
 };
 use tokio::sync::{mpsc, watch};
@@ -31,12 +31,21 @@ async fn next(events: &mut mpsc::Receiver<LinkEvent>) -> LinkEvent {
         .expect("link stopped")
 }
 
+fn local(name: &str, door_open: bool) -> Local {
+    Local {
+        door_open,
+        profile: profile(name),
+        edge: Edge::Right,
+        edge_moves: 0,
+    }
+}
+
 #[tokio::test]
-async fn friends_connect_and_share_door_changes() {
+async fn friends_connect_and_share_changes() {
     let (a, a_addr) = endpoint().await;
     let (b, b_addr) = endpoint().await;
-    let (door_a, door_a_rx) = watch::channel(false);
-    let (_door_b, door_b_rx) = watch::channel(true);
+    let (local_a, local_a_rx) = watch::channel(local("A", false));
+    let (_local_b, local_b_rx) = watch::channel(local("B", true));
     let (a_tx, mut a_events) = mpsc::channel(16);
     let (b_tx, mut b_events) = mpsc::channel(16);
 
@@ -48,20 +57,8 @@ async fn friends_connect_and_share_door_changes() {
         id: a.id(),
         addr: a_addr,
     };
-    tokio::spawn(link::run(
-        a.clone(),
-        profile("A"),
-        target_b,
-        door_a_rx,
-        a_tx,
-    ));
-    tokio::spawn(link::run(
-        b.clone(),
-        profile("B"),
-        target_a,
-        door_b_rx,
-        b_tx,
-    ));
+    tokio::spawn(link::run(a.clone(), target_b, local_a_rx, a_tx));
+    tokio::spawn(link::run(b.clone(), target_a, local_b_rx, b_tx));
 
     assert_eq!(
         next(&mut a_events).await,
@@ -80,15 +77,37 @@ async fn friends_connect_and_share_door_changes() {
         }
     );
 
-    door_a.send_replace(true);
+    local_a.send_modify(|l| l.door_open = true);
     assert_eq!(
         next(&mut b_events).await,
         LinkEvent::FriendDoor { open: true }
     );
-    door_a.send_replace(false);
+
+    let pink: Color = "#e93d82".parse().unwrap();
+    local_a.send_modify(|l| {
+        l.profile = Profile {
+            name: "Ana".into(),
+            color: pink,
+        }
+    });
     assert_eq!(
         next(&mut b_events).await,
-        LinkEvent::FriendDoor { open: false }
+        LinkEvent::FriendProfile {
+            name: "Ana".into(),
+            color: pink
+        }
+    );
+
+    // Edge updates that came from the friend (no move) are not echoed back...
+    local_a.send_modify(|l| l.edge = Edge::Bottom);
+    // ...but a deliberate move is sent.
+    local_a.send_modify(|l| {
+        l.edge = Edge::Top;
+        l.edge_moves += 1;
+    });
+    assert_eq!(
+        next(&mut b_events).await,
+        LinkEvent::FriendEdge { edge: Edge::Top }
     );
 }
 
@@ -97,15 +116,9 @@ async fn strangers_are_rejected() {
     let (a, a_addr) = endpoint().await;
     let (stranger, _) = endpoint().await;
     let friend = SecretKey::generate().public();
-    let (_door, door_rx) = watch::channel(true);
+    let (_local, local_rx) = watch::channel(local("A", true));
     let (tx, _events) = mpsc::channel(16);
-    tokio::spawn(link::run(
-        a,
-        profile("A"),
-        FriendTarget::by_id(friend),
-        door_rx,
-        tx,
-    ));
+    tokio::spawn(link::run(a, FriendTarget::by_id(friend), local_rx, tx));
 
     let conn = tokio::time::timeout(TIMEOUT, stranger.connect(a_addr, ALPN))
         .await
@@ -194,6 +207,30 @@ async fn apps_see_each_others_door_and_remember_it_when_asked() {
     wait_for(&mut a_state, "keep door open", |s| s.keep_door_open).await;
     let saved = a_store.load_config().unwrap();
     assert!(saved.keep_door_open && saved.door_open && saved.door_on_launch());
+
+    a_cmd.send(Command::SetEdge(Edge::Top)).unwrap();
+    wait_for(&mut b_state, "B to get the mirrored edge", |s| {
+        s.friend.as_ref().is_some_and(|f| f.edge == Edge::Bottom)
+    })
+    .await;
+    assert_eq!(
+        a_store.load_config().unwrap().friend().unwrap().edge,
+        Edge::Top
+    );
+
+    let pink: Color = "#e93d82".parse().unwrap();
+    a_cmd
+        .send(Command::SetProfile(Profile {
+            name: "Ana".into(),
+            color: pink,
+        }))
+        .unwrap();
+    wait_for(&mut b_state, "B to see A's new name", |s| {
+        s.friend
+            .as_ref()
+            .is_some_and(|f| f.name == "Ana" && f.color == pink)
+    })
+    .await;
 
     b_cmd.send(Command::ForgetFriend).unwrap();
     wait_for(&mut b_state, "B to forget A", |s| s.friend.is_none()).await;

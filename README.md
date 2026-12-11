@@ -14,28 +14,27 @@ Pokey is in early development: today it pairs two computers and keeps them conne
 
 ```sh
 cargo build --release
-
-# On your computer: get a pairing code, tell it to your friend.
-./target/release/pokey pair --name Tom --color '#ff6b1a'
-
-# On your friend's computer:
-./target/release/pokey join 7-guitar-ocean --name Alex
-
-# Then both of you run Pokey. Open the door from the tray icon (Linux),
-# or type `open` in the terminal.
 ./target/release/pokey
-
-# No friend around? Run against a simulated one:
-./target/release/pokey --fake-friend
 ```
 
-`pokey status` shows your pairing; `pokey forget` removes it. Set `RUST_LOG=pokey=debug` for more logs.
+The Pokey window opens. One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open the door whenever you want visits. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
+
+No friend around? `pokey --fake-friend` runs against a simulated one.
+
+Other ways to run it:
+
+- `pokey --hidden` starts in the tray, without the window (for starting at login).
+- `pokey --headless` has no window or tray: type `open`, `close`, `keep`, `forget` or `quit` in the terminal.
+- `pokey pair`, `pokey join <code>`, `pokey status` and `pokey forget` do the same from the command line.
+- On Linux, copy `packaging/linux/pokey.desktop` to `~/.local/share/applications/` to get Pokey in your app launcher.
+
+Set `RUST_LOG=pokey=debug` for more logs.
 
 ## How it works
 
 1. Both of you open Pokey.
-2. One of you clicks **Pair** and reads out a short code (like `7-guitar-ocean`); the other types it in. You only do this once.
-3. When you want visits, open the **door** from the tray icon. Each computer then works as an extra screen for the other, positioned to the side like a normal dual-monitor setup.
+2. One of you clicks **Get a code** and reads out a short code (like `7-guitar-ocean`); the other types it in. You only do this once.
+3. When you want visits, open the **door** in the Pokey window or from the tray icon. Each computer then works as an extra screen for the other, positioned to the side like a normal dual-monitor setup.
 
 The connection is peer-to-peer and end-to-end encrypted.
 

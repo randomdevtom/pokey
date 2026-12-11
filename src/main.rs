@@ -1,13 +1,17 @@
-use anyhow::Result;
+use std::{fs::File, time::Duration};
+
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use pokey::{
     app::{self, AppState, Command},
     config::{Color, Edge, Profile, Store},
-    fake_friend, link, pairing,
+    fake_friend, link, pairing, ui,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
+    runtime::Runtime,
     sync::{mpsc, watch},
+    task::JoinHandle,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -18,6 +22,14 @@ struct Cli {
     /// Run against a simulated friend on this computer instead of the real one.
     #[arg(long)]
     fake_friend: bool,
+
+    /// Start in the tray without opening the window (for starting at login).
+    #[arg(long)]
+    hidden: bool,
+
+    /// No window or tray: control Pokey by typing commands in the terminal.
+    #[arg(long)]
+    headless: bool,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -56,8 +68,7 @@ struct ProfileArgs {
     color: Option<Color>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("pokey=info")),
@@ -66,10 +77,12 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let runtime = Runtime::new()?;
     match cli.command {
-        None => run(cli.fake_friend).await,
-        Some(Cmd::Pair { edge, profile }) => pair(edge, profile).await,
-        Some(Cmd::Join { code, profile }) => join(&code, profile).await,
+        None if cli.headless => runtime.block_on(run_headless(cli.fake_friend)),
+        None => run_window(&runtime, cli.fake_friend, cli.hidden),
+        Some(Cmd::Pair { edge, profile }) => runtime.block_on(pair(edge, profile)),
+        Some(Cmd::Join { code, profile }) => runtime.block_on(join(&code, profile)),
         Some(Cmd::Status) => status(),
         Some(Cmd::Forget) => {
             Store::default_location()?.update(|c| c.forget_friend())?;
@@ -79,8 +92,20 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn run(fake: bool) -> Result<()> {
-    let (endpoint, store, friend_addr, _fake) = if fake {
+/// The running app plus the channels its UIs use.
+struct Core {
+    commands: mpsc::UnboundedSender<Command>,
+    state: watch::Receiver<AppState>,
+    open_window: mpsc::UnboundedReceiver<()>,
+    has_tray: bool,
+    task: JoinHandle<Result<()>>,
+    /// Held while running so a second Pokey refuses to start.
+    _lock: Option<File>,
+}
+
+async fn start_core(fake: bool, tray: bool) -> Result<Core> {
+    let mut lock = None;
+    let (endpoint, store, friend_addr, fake) = if fake {
         let fake = fake_friend::start().await?;
         (
             fake.endpoint.clone(),
@@ -90,25 +115,30 @@ async fn run(fake: bool) -> Result<()> {
         )
     } else {
         let store = Store::default_location()?;
+        lock = Some(lock_single_instance(&store)?);
         let endpoint = link::bind_endpoint(store.secret_key()?).await?;
         (endpoint, store, None, None)
     };
 
-    if store.load_config()?.friend().is_none() {
-        println!(
-            "Not paired yet. Run `pokey pair` and give your friend the code, or `pokey join <code>`."
-        );
-    }
-    println!("Type `open`, `close`, `keep`, `forget` or `quit`.");
-
     let (commands, commands_rx) = mpsc::unbounded_channel();
     let (state_tx, state) = watch::channel(AppState::default());
+    let (open_tx, open_window) = mpsc::unbounded_channel();
 
     #[cfg(target_os = "linux")]
-    if let Err(e) = pokey::tray::spawn(state.clone(), commands.clone()).await {
-        tracing::warn!("no tray icon ({e:#}); use the console commands instead");
-    }
-    tokio::spawn(console(commands.clone(), state));
+    let has_tray = tray
+        && match pokey::tray::spawn(state.clone(), commands.clone(), open_tx.clone()).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("no tray icon ({e:#}); closing the window will quit Pokey");
+                false
+            }
+        };
+    #[cfg(not(target_os = "linux"))]
+    let has_tray = {
+        let _ = tray;
+        false
+    };
+
     tokio::spawn({
         let commands = commands.clone();
         async move {
@@ -118,13 +148,73 @@ async fn run(fake: bool) -> Result<()> {
         }
     });
 
-    app::run(endpoint.clone(), store, friend_addr, commands_rx, state_tx).await?;
-    endpoint.close().await;
+    let task = tokio::spawn(async move {
+        // Keep the simulated friend and the tray's window requests alive.
+        let _fake = fake;
+        let _open_tx = open_tx;
+        let result = app::run(endpoint.clone(), store, friend_addr, commands_rx, state_tx).await;
+        endpoint.close().await;
+        result
+    });
+
+    Ok(Core {
+        commands,
+        state,
+        open_window,
+        has_tray,
+        task,
+        _lock: lock,
+    })
+}
+
+fn lock_single_instance(store: &Store) -> Result<File> {
+    std::fs::create_dir_all(store.dir())?;
+    let file = File::create(store.dir().join("pokey.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!("Pokey is already running (look for its icon in the tray)")
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn run_window(runtime: &Runtime, fake: bool, hidden: bool) -> Result<()> {
+    let Core {
+        commands,
+        state,
+        open_window,
+        has_tray,
+        task,
+        _lock,
+    } = runtime.block_on(start_core(fake, true))?;
+
+    let shown = ui::run(ui::Handles {
+        commands: commands.clone(),
+        state,
+        open_window,
+        has_tray,
+        start_hidden: hidden && has_tray,
+    });
+
+    let _ = commands.send(Command::Quit);
+    let stopped = runtime
+        .block_on(tokio::time::timeout(Duration::from_secs(5), task))
+        .context("Pokey took too long to stop")?;
+    stopped??;
+    shown.context("the window failed")?;
     Ok(())
 }
 
-/// Door control from the terminal, until there is a settings window (and on
-/// platforms without a tray icon yet).
+async fn run_headless(fake: bool) -> Result<()> {
+    let core = start_core(fake, false).await?;
+    println!("Type `open`, `close`, `keep`, `forget` or `quit`.");
+    tokio::spawn(console(core.commands.clone(), core.state.clone()));
+    core.task.await??;
+    Ok(())
+}
+
+/// Door control from the terminal (`--headless`).
 async fn console(commands: mpsc::UnboundedSender<Command>, state: watch::Receiver<AppState>) {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {

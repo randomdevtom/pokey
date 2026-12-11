@@ -14,6 +14,7 @@ const ICON_SIZE: i32 = 22;
 struct PokeyTray {
     state: AppState,
     commands: mpsc::UnboundedSender<Command>,
+    open_window: mpsc::UnboundedSender<()>,
 }
 
 impl PokeyTray {
@@ -23,7 +24,7 @@ impl PokeyTray {
 
     fn status_line(&self) -> String {
         match &self.state.friend {
-            None => "Not paired: run `pokey pair`".into(),
+            None => "Not paired yet".into(),
             Some(f) if !f.connected => format!("{}: offline", f.name),
             Some(f) => format!(
                 "{}: connected, their door {}",
@@ -41,6 +42,10 @@ impl ksni::Tray for PokeyTray {
 
     fn title(&self) -> String {
         "Pokey".into()
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.open_window.send(());
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
@@ -65,6 +70,14 @@ impl ksni::Tray for PokeyTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let paired = self.state.friend.is_some();
         vec![
+            StandardItem {
+                label: "Open Pokey".into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.open_window.send(());
+                }),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: self.status_line(),
                 enabled: false,
@@ -112,11 +125,13 @@ impl ksni::Tray for PokeyTray {
 pub async fn spawn(
     mut state: watch::Receiver<AppState>,
     commands: mpsc::UnboundedSender<Command>,
+    open_window: mpsc::UnboundedSender<()>,
 ) -> Result<()> {
     let initial = state.borrow_and_update().clone();
     let handle = PokeyTray {
         state: initial,
         commands,
+        open_window,
     }
     .spawn()
     .await?;

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::config::Color;
+use crate::config::{Color, Edge};
 
 /// iroh ALPN for the Pokey link protocol.
 pub const ALPN: &[u8] = b"pokey/0";
@@ -29,6 +29,11 @@ pub enum Message {
     },
     /// The sender opened or closed their door.
     Door { open: bool },
+    /// The sender changed their name or color.
+    Profile { name: String, color: Color },
+    /// The sender moved the shared border: `edge` is the edge of the
+    /// sender's desktop that leads to the receiver.
+    Edge { edge: Edge },
 }
 
 pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, message: &Message) -> Result<()> {
@@ -66,7 +71,7 @@ mod tests {
 
     #[tokio::test]
     async fn messages_round_trip() {
-        let (mut a, mut b) = tokio::io::duplex(1024);
+        let (mut a, mut b) = tokio::io::duplex(4096);
         let messages = [
             Message::Hello {
                 version: PROTOCOL_VERSION,
@@ -75,6 +80,11 @@ mod tests {
                 door_open: false,
             },
             Message::Door { open: true },
+            Message::Profile {
+                name: "Alex".into(),
+                color: Color::DEFAULT,
+            },
+            Message::Edge { edge: Edge::Top },
         ];
         for m in &messages {
             write_message(&mut a, m).await.unwrap();

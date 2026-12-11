@@ -131,8 +131,17 @@ Before phase 4, build a throwaway spike on both platforms: capture and control a
 
 ## UI
 
-- A **tray icon** (StatusNotifierItem on Linux; shown by waybar) with: open/close the door, pair, bring windows back, settings, quit.
-- A small settings window opened from the tray: color, edge, hotkeys, keep door open, forget friend.
+- **Window** (iced, `src/ui.rs`), run as an iced daemon so closing the window does not quit:
+  - **Door card**: a big open/close button, and **Keep door open** with a warning while it is on.
+  - **Friend card** when paired: name, color, connected/offline, their door, the edge picker (mirrored on the friend's side), and forget (with confirmation).
+  - **Pairing card** when not paired: choose the friend's edge and **Get a code** (shown large, with copy), or type the friend's code and **Join**.
+  - **You card**: name and color (8 swatches).
+- **Tray icon** (StatusNotifierItem on Linux, shown by waybar):
+  - left click or **Open Pokey** shows the window
+  - also: status, door, keep door open, forget friend, quit
+  - without a tray (or on Windows for now), closing the window quits Pokey
+- `--hidden` starts in the tray only. `--headless` has no window or tray, just terminal commands.
+- Only one Pokey runs per config directory (a lock file); a second launch exits with a message.
 - Everything else is overlays:
   - On Hyprland, layer-shell surfaces via `smithay-client-toolkit`, click-through using an empty input region.
   - On Windows, layered, transparent, topmost, no-activate windows.
@@ -155,15 +164,14 @@ Before phase 4, build a throwaway spike on both platforms: capture and control a
 ## Phase 1 status
 
 Built:
-- Pairing with `pokey pair` / `pokey join <code>` on the command line. A running Pokey notices the new pairing within 2 seconds by re-reading the config.
-- The link: one QUIC connection kept alive with backoff, strangers rejected, hello and door messages (`src/protocol.rs`).
+- Pairing from the window (or `pokey pair` / `pokey join <code>`). A running Pokey also notices pairing done on the command line within 2 seconds.
+- The link: one QUIC connection kept alive with backoff, strangers rejected. Hello, door, profile (name and color) and edge messages (`src/protocol.rs`).
 - Door with **Keep door open**.
-- Linux tray icon (ksni): status, door, keep door open, forget friend, quit.
-- Console commands in the terminal (`open`, `close`, `keep`, `forget`, `quit`).
+- The window and the Linux tray icon.
 
 Still missing:
-- Windows tray icon (Windows has only the console commands for now).
-- Pairing from the tray or a settings window, which needs a code entry field.
+- Windows tray icon (on Windows, closing the window quits Pokey).
+- An app icon (the logo is on the roadmap).
 
 ## Development and testing
 
