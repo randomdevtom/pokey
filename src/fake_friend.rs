@@ -17,7 +17,8 @@ use crate::{
     app::{self, AppState, Command, GuestKind, Visiting},
     config::{Color, Config, Edge, Friend, Profile, Store},
     link::{AbortOnDrop, bind_local_endpoint},
-    protocol::{HomeReason, Input, Message},
+    protocol::{Input, Message},
+    visit::guest::GuestEvent,
 };
 
 const TOGGLE_EVERY: Duration = Duration::from_secs(20);
@@ -153,7 +154,7 @@ async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Rece
 /// out over the edge. They never click or type.
 pub async fn visit_script(
     mut permit: watch::Receiver<Option<Edge>>,
-    mut home: mpsc::Receiver<HomeReason>,
+    mut events: mpsc::Receiver<GuestEvent>,
     out: mpsc::Sender<Message>,
     visiting: watch::Sender<bool>,
 ) {
@@ -166,8 +167,8 @@ pub async fn visit_script(
                     return;
                 }
             }
-            reason = home.recv() => {
-                if reason.is_none() {
+            event = events.recv() => {
+                if event.is_none() {
                     return;
                 }
             }
@@ -176,7 +177,8 @@ pub async fn visit_script(
                 info!("fake friend visits your screen");
                 visiting.send_replace(true);
                 let _ = out.send(Message::Enter { along: 0.4 }).await;
-                let sent_home = walk(edge, &mut home, &out).await;
+                let (sent_home, frames) = walk(edge, &mut events, &out).await;
+                info!(frames, "fake friend saw your screen in their bubble");
                 if !sent_home {
                     let _ = out.send(Message::Leave).await;
                 }
@@ -187,12 +189,14 @@ pub async fn visit_script(
     }
 }
 
-/// Walks the visit path; returns whether the owner sent us home on the way.
+/// Walks the visit path; returns whether the owner sent us home on the way,
+/// and how many bubble frames came.
 async fn walk(
     edge: Edge,
-    home: &mut mpsc::Receiver<HomeReason>,
+    events: &mut mpsc::Receiver<GuestEvent>,
     out: &mpsc::Sender<Message>,
-) -> bool {
+) -> (bool, u32) {
+    let mut frames = 0;
     // Moving toward `edge` (on my side) goes deeper into your screen.
     let inward = match edge {
         Edge::Left => (-1.0, 0.0),
@@ -204,7 +208,14 @@ async fn walk(
     for step in 0..WALK_IN + CIRCLE + WALK_OUT {
         tokio::select! {
             _ = frame.tick() => {}
-            _ = home.recv() => return true,
+            event = events.recv() => match event {
+                Some(GuestEvent::Bubble { .. }) => {
+                    frames += 1;
+                    let _ = out.send(Message::BubbleAck).await;
+                    continue;
+                }
+                Some(GuestEvent::Home(_)) | None => return (true, frames),
+            },
         }
         let (dx, dy) = if step < WALK_IN {
             (inward.0 * 6.0, inward.1 * 6.0)
@@ -220,8 +231,8 @@ async fn walk(
             .await
             .is_err()
         {
-            return true;
+            return (true, frames);
         }
     }
-    false
+    (false, frames)
 }

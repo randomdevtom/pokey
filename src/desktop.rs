@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 use crate::config::Edge;
 
@@ -172,6 +172,8 @@ mod hyprland {
         os::unix::net::UnixStream,
         path::PathBuf,
     };
+
+    use anyhow::Context;
 
     use super::*;
 

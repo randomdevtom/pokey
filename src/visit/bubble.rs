@@ -1,0 +1,240 @@
+//! The bubble: a live view of the friend's screen around your cursor while
+//! you visit.
+//!
+//! The owner's side grabs [`WIDTH`]×[`HEIGHT`] around the visitor up to
+//! [`FPS`] times a second, skips unchanged frames, and sends JPEGs. The
+//! visitor acknowledges each frame; at most [`IN_FLIGHT`] are unacknowledged,
+//! so a slow connection gets fewer frames instead of a growing delay.
+
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, warn};
+
+use super::screen::{Image, Screen};
+use crate::{desktop::Rect, protocol::Message};
+
+pub const WIDTH: f64 = 480.0;
+pub const HEIGHT: f64 = 300.0;
+const FPS: u64 = 15;
+const IN_FLIGHT: usize = 2;
+const QUALITY: u8 = 60;
+
+/// Where to look: the visitor's position and how far along the entry edge
+/// it is (0..1), on the owner's desktop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Target {
+    pub bounds: Rect,
+    pub x: f64,
+    pub y: f64,
+    pub along: f64,
+}
+
+/// The owner's end: a thread that grabs and sends frames while there is a
+/// target.
+pub struct Streamer {
+    target: watch::Sender<Option<Target>>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Streamer {
+    /// `screen` is created on the streaming thread, when the first visitor
+    /// arrives.
+    pub fn spawn(
+        screen: impl FnOnce() -> Result<Box<dyn Screen>> + Send + 'static,
+        out: mpsc::Sender<Message>,
+    ) -> Streamer {
+        let (target, target_rx) = watch::channel(None);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let counter = in_flight.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pokey-bubble".into())
+            .spawn(move || stream(screen, target_rx, counter, out));
+        if let Err(e) = spawned {
+            warn!("cannot show the bubble: {e}");
+        }
+        Streamer { target, in_flight }
+    }
+
+    pub fn follow(&self, target: Option<Target>) {
+        if target.is_none() {
+            self.in_flight.store(0, Ordering::Relaxed);
+        }
+        self.target.send_replace(target);
+    }
+
+    pub fn acknowledged(&self) {
+        let _ = self
+            .in_flight
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    }
+}
+
+fn stream(
+    screen: impl FnOnce() -> Result<Box<dyn Screen>>,
+    target: watch::Receiver<Option<Target>>,
+    in_flight: Arc<AtomicUsize>,
+    out: mpsc::Sender<Message>,
+) {
+    let mut screen = Some(screen);
+    let mut grabber: Option<Box<dyn Screen>> = None;
+    let mut last_frame: Option<(u64, Rect)> = None;
+    let period = Duration::from_millis(1000 / FPS);
+    loop {
+        let started = Instant::now();
+        if target.has_changed().is_err() {
+            return; // the host is gone
+        }
+        let current = *target.borrow();
+        match current {
+            None => last_frame = None,
+            Some(target) if in_flight.load(Ordering::Relaxed) < IN_FLIGHT => {
+                if grabber.is_none() {
+                    let Some(make) = screen.take() else { return };
+                    match make() {
+                        Ok(made) => grabber = Some(made),
+                        Err(e) => {
+                            warn!("cannot capture the screen for the bubble: {e:#}");
+                            return;
+                        }
+                    }
+                }
+                let screen = grabber.as_mut().expect("created above");
+                match frame(screen.as_mut(), target, &mut last_frame) {
+                    Ok(Some(message)) => {
+                        in_flight.fetch_add(1, Ordering::Relaxed);
+                        if out.blocking_send(message).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => debug!("bubble frame skipped: {e:#}"),
+                }
+            }
+            Some(_) => {} // waiting for acknowledgements
+        }
+        std::thread::sleep(period.saturating_sub(started.elapsed()));
+    }
+}
+
+/// The region shown around the visitor, kept on the desktop.
+pub fn region(target: &Target) -> Rect {
+    let b = target.bounds;
+    let w = WIDTH.min(b.w);
+    let h = HEIGHT.min(b.h);
+    Rect {
+        x: (target.x - w / 2.0).clamp(b.x, b.right() - w),
+        y: (target.y - h / 2.0).clamp(b.y, b.bottom() - h),
+        w,
+        h,
+    }
+}
+
+/// Grabs and encodes one frame, or `None` when nothing changed.
+fn frame(
+    screen: &mut dyn Screen,
+    target: Target,
+    last: &mut Option<(u64, Rect)>,
+) -> Result<Option<Message>> {
+    let rect = region(&target);
+    let image = screen.grab(rect)?;
+    let mut hasher = DefaultHasher::new();
+    image.rgb.hash(&mut hasher);
+    let hash = hasher.finish();
+    if *last == Some((hash, rect)) {
+        return Ok(None);
+    }
+    *last = Some((hash, rect));
+    let jpeg = encode(&image)?;
+    Ok(Some(Message::Bubble {
+        along: target.along,
+        // Where the visitor is inside the frame, so the visitor's side can
+        // tell even if the frame was clamped at the screen's edge.
+        cursor: (
+            ((target.x - rect.x) / rect.w) as f32,
+            ((target.y - rect.y) / rect.h) as f32,
+        ),
+        jpeg,
+    }))
+}
+
+pub fn encode(image: &Image) -> Result<Vec<u8>> {
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, QUALITY).encode(
+        &image.rgb,
+        image.width.try_into().context("frame too wide")?,
+        image.height.try_into().context("frame too tall")?,
+        jpeg_encoder::ColorType::Rgb,
+    )?;
+    Ok(jpeg)
+}
+
+pub fn decode(jpeg: &[u8]) -> Result<Image> {
+    let mut decoder =
+        zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(jpeg));
+    let rgb = decoder.decode().context("bad bubble frame")?;
+    let info = decoder.info().context("bad bubble frame")?;
+    let (width, height) = (info.width as u32, info.height as u32);
+    anyhow::ensure!(
+        rgb.len() == (width * height * 3) as usize,
+        "bubble frame is not RGB"
+    );
+    Ok(Image { width, height, rgb })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::visit::screen::FakeScreen;
+
+    fn target(x: f64, y: f64) -> Target {
+        Target {
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+            },
+            x,
+            y,
+            along: 0.5,
+        }
+    }
+
+    #[test]
+    fn region_stays_on_the_desktop() {
+        let r = region(&target(5.0, 1075.0));
+        assert_eq!((r.x, r.y, r.w, r.h), (0.0, 780.0, 480.0, 300.0));
+        let r = region(&target(960.0, 540.0));
+        assert_eq!((r.x, r.y), (720.0, 390.0));
+    }
+
+    #[test]
+    fn frames_round_trip_and_unchanged_ones_are_skipped() {
+        let mut screen = FakeScreen;
+        let mut last = None;
+        let Some(Message::Bubble { jpeg, cursor, .. }) =
+            frame(&mut screen, target(960.0, 540.0), &mut last).unwrap()
+        else {
+            panic!("expected a frame");
+        };
+        assert_eq!(cursor, (0.5, 0.5));
+        assert!(jpeg.len() < 60_000, "frame is {} bytes", jpeg.len());
+        let image = decode(&jpeg).unwrap();
+        assert_eq!((image.width, image.height), (480, 300));
+        assert!(
+            frame(&mut screen, target(960.0, 540.0), &mut last)
+                .unwrap()
+                .is_none(),
+            "same picture, same place: no frame"
+        );
+    }
+}

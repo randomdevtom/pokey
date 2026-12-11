@@ -16,11 +16,14 @@ use crate::{
     fake_friend,
     link::{self, AbortOnDrop, FriendTarget, LinkEvent, Local},
     pairing,
-    protocol::{HomeReason, Message},
+    protocol::Message,
     visit::{
-        Emulator, guest,
+        Emulator,
+        bubble::Streamer,
+        guest::{self, Colors, Guest, GuestEvent},
         host::{Host, HostEvent, HostSettings},
         overlay::Overlay,
+        screen::{self, FakeScreen, Screen},
     },
 };
 
@@ -45,9 +48,20 @@ pub struct AppState {
 pub struct Visiting {
     pub desktop: Arc<dyn Desktop>,
     pub emulator: Emulator,
-    /// Draw the visitor's cursor on this screen.
+    /// Draw the visitor's cursor (and my bubble) on this screen.
     pub overlay: bool,
     pub guest: GuestKind,
+    /// What visitors see in their bubble.
+    pub screen: ScreenKind,
+}
+
+pub enum ScreenKind {
+    /// This computer's screen.
+    Native,
+    /// A made-up picture (the simulated friend).
+    Fake,
+    /// No bubble.
+    Off,
 }
 
 pub enum GuestKind {
@@ -67,6 +81,7 @@ impl Visiting {
             emulator: Emulator::native(),
             overlay: true,
             guest: GuestKind::Capture,
+            screen: ScreenKind::Native,
         })
     }
 
@@ -80,6 +95,7 @@ impl Visiting {
                 emulator: Emulator::Fake,
                 overlay: false,
                 guest: GuestKind::Off,
+                screen: ScreenKind::Off,
             }
         })
     }
@@ -91,6 +107,7 @@ impl Visiting {
             emulator: Emulator::Fake,
             overlay: false,
             guest,
+            screen: ScreenKind::Fake,
         }
     }
 }
@@ -173,7 +190,8 @@ pub async fn run(
     // cursor to my friend's. Both talk to the friend through `out`.
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(1024);
     let (host_tx, host_rx) = mpsc::channel::<HostEvent>(1024);
-    let (home_tx, home_rx) = mpsc::channel::<HomeReason>(8);
+    let (guest_tx, guest_rx) = mpsc::channel::<GuestEvent>(8);
+    let (colors, colors_rx) = watch::channel(colors_for(&config, &friend));
     let (host_settings, host_settings_rx) = watch::channel(host_settings_for(
         &config,
         &friend,
@@ -189,21 +207,35 @@ pub async fn run(
     } else {
         None
     };
+    let streamer = match visiting.screen {
+        ScreenKind::Native => Some(Streamer::spawn(screen::native, out_tx.clone())),
+        ScreenKind::Fake => Some(Streamer::spawn(
+            || Ok(Box::new(FakeScreen) as Box<dyn Screen>),
+            out_tx.clone(),
+        )),
+        ScreenKind::Off => None,
+    };
     let host = Host::new(
         visiting.desktop.clone(),
         visiting.emulator,
-        overlay,
+        overlay.clone(),
         host_settings_rx,
         out_tx.clone(),
         visitor_here_tx,
+        streamer,
     );
     let host_task = tokio::spawn(host.run(host_rx).in_current_span());
     let (guest_done_tx, guest_done) = tokio::sync::oneshot::channel::<()>();
     match visiting.guest {
         GuestKind::Capture => {
             // Cursor capture is not `Send`: it gets a thread of its own.
-            let desktop = visiting.desktop.clone();
-            let out = out_tx.clone();
+            let guest = Guest {
+                desktop: visiting.desktop.clone(),
+                overlay,
+                colors: colors_rx,
+                out: out_tx.clone(),
+                visiting: visiting_tx,
+            };
             let span = tracing::Span::current();
             std::thread::Builder::new()
                 .name("pokey-capture".into())
@@ -212,17 +244,16 @@ pub async fn run(
                         .enable_all()
                         .build();
                     match runtime {
-                        Ok(runtime) => runtime.block_on(
-                            guest::run(desktop, permit_rx, home_rx, out, visiting_tx)
-                                .instrument(span),
-                        ),
+                        Ok(runtime) => runtime
+                            .block_on(guest::run(guest, permit_rx, guest_rx).instrument(span)),
                         Err(e) => warn!("cannot start cursor capture: {e}"),
                     }
                     let _ = guest_done_tx.send(());
                 })?;
         }
         GuestKind::Scripted => {
-            let script = fake_friend::visit_script(permit_rx, home_rx, out_tx.clone(), visiting_tx);
+            let script =
+                fake_friend::visit_script(permit_rx, guest_rx, out_tx.clone(), visiting_tx);
             tokio::spawn(
                 async move {
                     script.await;
@@ -231,7 +262,7 @@ pub async fn run(
                 .in_current_span(),
             );
         }
-        GuestKind::Off => drop((permit_rx, home_rx, visiting_tx, guest_done_tx)),
+        GuestKind::Off => drop((permit_rx, guest_rx, visiting_tx, guest_done_tx)),
     }
     drop(out_tx);
     let mut poll = tokio::time::interval(CONFIG_POLL);
@@ -252,6 +283,7 @@ pub async fn run(
         permit.send_if_modified(|p| replace(p, can_visit));
         let settings = host_settings_for(&config, &friend, door_open);
         host_settings.send_if_modified(|s| replace(s, settings));
+        colors.send_if_modified(|c| replace(c, colors_for(&config, &friend)));
         state.send_replace(AppState {
             door_open,
             keep_door_open: config.keep_door_open,
@@ -341,7 +373,16 @@ pub async fn run(
             Some(event) = events.recv() => {
                 match &event {
                     LinkEvent::Visit(Message::SendHome { reason }) => {
-                        let _ = home_tx.send(*reason).await;
+                        let _ = guest_tx.send(GuestEvent::Home(*reason)).await;
+                    }
+                    LinkEvent::Visit(Message::Bubble { along, cursor, jpeg }) => {
+                        // Dropped when the visitor's side is busy: the next
+                        // frame is newer anyway.
+                        let _ = guest_tx.try_send(GuestEvent::Bubble {
+                            along: *along,
+                            cursor: *cursor,
+                            jpeg: jpeg.clone(),
+                        });
                     }
                     LinkEvent::Visit(message) => {
                         let _ = host_tx.send(HostEvent::Message(message.clone())).await;
@@ -402,7 +443,7 @@ pub async fn run(
 
     // Closing the channels lets the guest give the cursor back and the host
     // release anything the visitor holds.
-    drop((permit, host_tx, home_tx, host_settings));
+    drop((permit, host_tx, guest_tx, host_settings, colors));
     let stop = async {
         let _ = host_task.await;
         let _ = guest_done.await;
@@ -414,6 +455,13 @@ pub async fn run(
         warn!("visiting did not stop in time");
     }
     Ok(())
+}
+
+fn colors_for(config: &Config, friend: &Option<FriendState>) -> Colors {
+    Colors {
+        me: config.me.color,
+        friend: friend.as_ref().map(|f| f.color).unwrap_or_default(),
+    }
 }
 
 fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {

@@ -1,0 +1,427 @@
+//! Grabbing a small region of this computer's screen, for the bubble.
+//!
+//! Hyprland: wlr-screencopy region capture (no portal dialog: the open door
+//! is the consent). Windows: GDI `BitBlt` from the screen.
+
+use anyhow::Result;
+
+use crate::desktop::Rect;
+
+/// An RGB picture, 3 bytes a pixel, rows top to bottom.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+impl Image {
+    /// A same-size image scaled down (or up) to `width`×`height`, nearest
+    /// pixel.
+    pub fn resized(&self, width: u32, height: u32) -> Image {
+        if (width, height) == (self.width, self.height) {
+            return self.clone();
+        }
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            let sy = (y as u64 * self.height as u64 / height as u64) as u32;
+            for x in 0..width {
+                let sx = (x as u64 * self.width as u64 / width as u64) as u32;
+                let i = ((sy * self.width + sx) * 3) as usize;
+                rgb.extend_from_slice(&self.rgb[i..i + 3]);
+            }
+        }
+        Image { width, height, rgb }
+    }
+}
+
+/// Grabs regions of the screen. Lives on one thread.
+pub trait Screen {
+    /// The pixels of `rect` (desktop coordinates, logical pixels), scaled to
+    /// `rect`'s size.
+    fn grab(&mut self, rect: Rect) -> Result<Image>;
+}
+
+/// This computer's screen.
+pub fn native() -> Result<Box<dyn Screen>> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(linux::Screencopy::connect()?))
+    }
+    #[cfg(windows)]
+    {
+        Ok(Box::new(windows::Gdi))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        anyhow::bail!("screen capture is not supported on this system")
+    }
+}
+
+/// A made-up screen: a dark grid with soft colors, so the bubble has
+/// something to show in fake-friend mode.
+pub struct FakeScreen;
+
+impl Screen for FakeScreen {
+    fn grab(&mut self, rect: Rect) -> Result<Image> {
+        let (width, height) = (rect.w.round() as u32, rect.h.round() as u32);
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let (dx, dy) = (rect.x + x as f64, rect.y + y as f64);
+                let grid = dx.rem_euclid(60.0) < 1.5 || dy.rem_euclid(60.0) < 1.5;
+                let pixel = if grid {
+                    [70, 66, 80]
+                } else {
+                    [
+                        (30.0 + 40.0 * (dx / 1920.0)) as u8,
+                        (28.0 + 30.0 * (dy / 1080.0)) as u8,
+                        48,
+                    ]
+                };
+                rgb.extend_from_slice(&pixel);
+            }
+        }
+        Ok(Image { width, height, rgb })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use anyhow::{Context, Result, bail};
+    use smithay_client_toolkit::{
+        delegate_output, delegate_registry, delegate_shm,
+        output::{OutputHandler, OutputState},
+        reexports::client::{
+            Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+            globals::{GlobalList, registry_queue_init},
+            protocol::{wl_output, wl_shm},
+        },
+        registry::{ProvidesRegistryState, RegistryState},
+        registry_handlers,
+        shm::{Shm, ShmHandler, slot::SlotPool},
+    };
+    use wayland_protocols_wlr::screencopy::v1::client::{
+        zwlr_screencopy_frame_v1::{self, Flags, ZwlrScreencopyFrameV1},
+        zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+    };
+
+    use super::{Image, Screen};
+    use crate::desktop::Rect;
+
+    pub struct Screencopy {
+        queue: EventQueue<State>,
+        state: State,
+        manager: ZwlrScreencopyManagerV1,
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct BufferInfo {
+        format: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+    }
+
+    #[derive(Default)]
+    struct Frame {
+        buffer: Option<BufferInfo>,
+        buffer_done: bool,
+        y_invert: bool,
+        ready: bool,
+        failed: bool,
+    }
+
+    struct State {
+        registry: RegistryState,
+        outputs: OutputState,
+        shm: Shm,
+        pool: SlotPool,
+        frame: Frame,
+    }
+
+    impl Screencopy {
+        pub fn connect() -> Result<Screencopy> {
+            let conn = Connection::connect_to_env()?;
+            let (globals, mut queue): (GlobalList, EventQueue<State>) = registry_queue_init(&conn)?;
+            let qh = queue.handle();
+            let manager: ZwlrScreencopyManagerV1 = globals
+                .bind(&qh, 1..=3, ())
+                .context("the compositor does not offer wlr-screencopy")?;
+            let shm = Shm::bind(&globals, &qh)?;
+            let pool = SlotPool::new(480 * 300 * 4 * 2, &shm)?;
+            let mut state = State {
+                registry: RegistryState::new(&globals),
+                outputs: OutputState::new(&globals, &qh),
+                shm,
+                pool,
+                frame: Frame::default(),
+            };
+            // Learn the outputs and where they are.
+            queue.roundtrip(&mut state)?;
+            queue.roundtrip(&mut state)?;
+            Ok(Screencopy {
+                queue,
+                state,
+                manager,
+            })
+        }
+    }
+
+    impl Screen for Screencopy {
+        fn grab(&mut self, rect: Rect) -> Result<Image> {
+            let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            let found = self.state.outputs.outputs().find_map(|output| {
+                let info = self.state.outputs.info(&output)?;
+                let (ox, oy) = info.logical_position?;
+                let (ow, oh) = info.logical_size?;
+                let area = Rect {
+                    x: ox as f64,
+                    y: oy as f64,
+                    w: ow as f64,
+                    h: oh as f64,
+                };
+                area.contains(cx, cy).then_some((output, area))
+            });
+            let Some((output, area)) = found else {
+                bail!("no screen at {cx},{cy}");
+            };
+            // The region, inside that output, in its logical coordinates.
+            let x = (rect.x - area.x).clamp(0.0, (area.w - 1.0).max(0.0));
+            let y = (rect.y - area.y).clamp(0.0, (area.h - 1.0).max(0.0));
+            let w = rect.w.min(area.w - x);
+            let h = rect.h.min(area.h - y);
+
+            self.state.frame = Frame::default();
+            let qh = self.queue.handle();
+            let frame = self.manager.capture_output_region(
+                0,
+                &output,
+                x.round() as i32,
+                y.round() as i32,
+                w.round() as i32,
+                h.round() as i32,
+                &qh,
+                (),
+            );
+            let version = frame.version();
+            // Wait for the buffer description (and BufferDone on v3).
+            while self.state.frame.buffer.is_none()
+                || (version >= 3 && !self.state.frame.buffer_done)
+            {
+                if self.state.frame.failed {
+                    frame.destroy();
+                    bail!("screen capture refused");
+                }
+                self.queue.blocking_dispatch(&mut self.state)?;
+            }
+            let info = self.state.frame.buffer.expect("buffer described");
+            let format = wl_shm::Format::try_from(info.format)
+                .map_err(|_| anyhow::anyhow!("unknown pixel format {}", info.format))?;
+            let (buffer, _) = self.state.pool.create_buffer(
+                info.width as i32,
+                info.height as i32,
+                info.stride as i32,
+                format,
+            )?;
+            frame.copy(buffer.wl_buffer());
+            while !self.state.frame.ready {
+                if self.state.frame.failed {
+                    frame.destroy();
+                    bail!("screen capture failed");
+                }
+                self.queue.blocking_dispatch(&mut self.state)?;
+            }
+            frame.destroy();
+
+            let canvas = self
+                .state
+                .pool
+                .canvas(&buffer)
+                .context("capture buffer is gone")?;
+            let mut rgb = Vec::with_capacity((info.width * info.height * 3) as usize);
+            for row in 0..info.height {
+                let source = if self.state.frame.y_invert {
+                    info.height - 1 - row
+                } else {
+                    row
+                };
+                let start = (source * info.stride) as usize;
+                let line = &canvas[start..start + (info.width * 4) as usize];
+                for px in line.chunks_exact(4) {
+                    // Little-endian: [A|X]RGB8888 is B,G,R,A in memory and
+                    // [A|X]BGR8888 is R,G,B,A.
+                    match format {
+                        wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => {
+                            rgb.extend_from_slice(&[px[0], px[1], px[2]])
+                        }
+                        _ => rgb.extend_from_slice(&[px[2], px[1], px[0]]),
+                    }
+                }
+            }
+            let image = Image {
+                width: info.width,
+                height: info.height,
+                rgb,
+            };
+            // Scaled outputs give more pixels than logical ones.
+            Ok(image.resized(w.round() as u32, h.round() as u32))
+        }
+    }
+
+    impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
+        fn event(
+            _: &mut Self,
+            _: &ZwlrScreencopyManagerV1,
+            _: <ZwlrScreencopyManagerV1 as Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
+        fn event(
+            state: &mut Self,
+            _: &ZwlrScreencopyFrameV1,
+            event: zwlr_screencopy_frame_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let frame = &mut state.frame;
+            match event {
+                zwlr_screencopy_frame_v1::Event::Buffer {
+                    format: WEnum::Value(format),
+                    width,
+                    height,
+                    stride,
+                } => {
+                    let supported = matches!(
+                        format,
+                        wl_shm::Format::Xrgb8888
+                            | wl_shm::Format::Argb8888
+                            | wl_shm::Format::Xbgr8888
+                            | wl_shm::Format::Abgr8888
+                    );
+                    if supported && frame.buffer.is_none() {
+                        frame.buffer = Some(BufferInfo {
+                            format: format.into(),
+                            width,
+                            height,
+                            stride,
+                        });
+                    }
+                }
+                zwlr_screencopy_frame_v1::Event::BufferDone => frame.buffer_done = true,
+                zwlr_screencopy_frame_v1::Event::Flags {
+                    flags: WEnum::Value(flags),
+                } => frame.y_invert = flags.contains(Flags::YInvert),
+                zwlr_screencopy_frame_v1::Event::Ready { .. } => frame.ready = true,
+                zwlr_screencopy_frame_v1::Event::Failed => frame.failed = true,
+                _ => {}
+            }
+        }
+    }
+
+    impl OutputHandler for State {
+        fn output_state(&mut self) -> &mut OutputState {
+            &mut self.outputs
+        }
+        fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+        fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        }
+        fn output_destroyed(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: wl_output::WlOutput,
+        ) {
+        }
+    }
+
+    impl ShmHandler for State {
+        fn shm_state(&mut self) -> &mut Shm {
+            &mut self.shm
+        }
+    }
+
+    impl ProvidesRegistryState for State {
+        fn registry(&mut self) -> &mut RegistryState {
+            &mut self.registry
+        }
+        registry_handlers![OutputState];
+    }
+
+    delegate_output!(State);
+    delegate_shm!(State);
+    delegate_registry!(State);
+}
+
+#[cfg(windows)]
+mod windows {
+    use anyhow::{Result, bail};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
+        SRCCOPY, SelectObject,
+    };
+
+    use super::{Image, Screen};
+    use crate::desktop::Rect;
+
+    pub struct Gdi;
+
+    impl Screen for Gdi {
+        fn grab(&mut self, rect: Rect) -> Result<Image> {
+            let (x, y) = (rect.x.round() as i32, rect.y.round() as i32);
+            let (w, h) = (rect.w.round() as i32, rect.h.round() as i32);
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            // SAFETY: plain GDI calls on handles created and released here.
+            let copied = unsafe {
+                let screen = GetDC(std::ptr::null_mut());
+                let memory = CreateCompatibleDC(screen);
+                let bitmap = CreateCompatibleBitmap(screen, w, h);
+                let old = SelectObject(memory, bitmap);
+                let ok = BitBlt(memory, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0;
+                SelectObject(memory, old);
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader = BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..std::mem::zeroed()
+                };
+                let lines = GetDIBits(
+                    memory,
+                    bitmap,
+                    0,
+                    h as u32,
+                    bgra.as_mut_ptr().cast(),
+                    &mut info,
+                    DIB_RGB_COLORS,
+                );
+                DeleteObject(bitmap);
+                DeleteDC(memory);
+                ReleaseDC(std::ptr::null_mut(), screen);
+                ok && lines == h
+            };
+            if !copied {
+                bail!("could not copy the screen");
+            }
+            let rgb = bgra
+                .chunks_exact(4)
+                .flat_map(|p| [p[2], p[1], p[0]])
+                .collect();
+            Ok(Image {
+                width: w as u32,
+                height: h as u32,
+                rgb,
+            })
+        }
+    }
+}

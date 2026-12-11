@@ -18,6 +18,7 @@ input-capture = { version = "0.4", default-features = false, features = ["layer_
 input-emulation = { version = "0.4", default-features = false, features = ["wlroots", "libei"] }
 input-event = "0.4"
 iroh = "1"
+jpeg-encoder = "0.7.1"
 magic-wormhole = { version = "0.8", default-features = false }
 postcard = { version = "1.1.3", features = ["use-std"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -27,13 +28,15 @@ tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+zune-jpeg = "0.5.15"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.3.8"
-smithay-client-toolkit = "0.20"
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 lto = "thin"

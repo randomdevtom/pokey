@@ -16,7 +16,11 @@ use anyhow::Result;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use super::{Emulator, overlay::Overlay};
+use super::{
+    Emulator,
+    bubble::{Streamer, Target},
+    overlay::Overlay,
+};
 use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
@@ -64,6 +68,7 @@ pub struct Host {
     settings: watch::Receiver<HostSettings>,
     out: mpsc::Sender<Message>,
     visitor_here: watch::Sender<bool>,
+    bubble: Option<Streamer>,
     visit: Option<Visit>,
 }
 
@@ -75,6 +80,7 @@ impl Host {
         settings: watch::Receiver<HostSettings>,
         out: mpsc::Sender<Message>,
         visitor_here: watch::Sender<bool>,
+        bubble: Option<Streamer>,
     ) -> Self {
         Host {
             desktop,
@@ -83,8 +89,21 @@ impl Host {
             settings,
             out,
             visitor_here,
+            bubble,
             visit: None,
         }
+    }
+
+    /// Points the bubble at the visitor (or stops it).
+    fn follow(&self) {
+        let Some(bubble) = &self.bubble else { return };
+        let edge = self.settings.borrow().edge;
+        bubble.follow(self.visit.as_ref().map(|visit| Target {
+            bounds: visit.bounds,
+            x: visit.pos.0,
+            y: visit.pos.1,
+            along: visit.bounds.along(edge, visit.pos.0, visit.pos.1),
+        }));
     }
 
     pub async fn run(mut self, mut events: mpsc::Receiver<HostEvent>) {
@@ -124,6 +143,11 @@ impl Host {
             Message::Leave => {
                 info!("visitor went home");
                 self.end_visit().await;
+            }
+            Message::BubbleAck => {
+                if let Some(bubble) = &self.bubble {
+                    bubble.acknowledged();
+                }
             }
             other => debug!("host ignores {other:?}"),
         }
@@ -170,6 +194,7 @@ impl Host {
             last_warp: now,
         });
         self.visitor_here.send_replace(true);
+        self.follow();
     }
 
     async fn on_input(&mut self, input: Input) -> Result<()> {
@@ -193,6 +218,7 @@ impl Host {
                     visit.last_warp = Instant::now();
                     self.desktop.warp(visit.pos.0, visit.pos.1)?;
                 }
+                self.follow();
             }
             Input::Button { button, pressed } => {
                 if pressed {
@@ -276,6 +302,7 @@ impl Host {
         if let Some(overlay) = &self.overlay {
             overlay.hide_cursor();
         }
+        self.follow();
         self.visitor_here.send_replace(false);
     }
 

@@ -25,6 +25,10 @@ impl PokeyTray {
     fn status_line(&self) -> String {
         match &self.state.friend {
             None => "Not paired yet".into(),
+            Some(f) if self.state.visiting => {
+                format!("Visiting {} (Ctrl+Alt+Q to come back)", f.name)
+            }
+            Some(f) if self.state.visitor_here => format!("{} is on your screen", f.name),
             Some(f) if !f.connected => format!("{}: offline", f.name),
             Some(f) => format!(
                 "{}: connected, their door {}",

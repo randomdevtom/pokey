@@ -41,6 +41,7 @@ fn host(door_open: bool) -> Harness {
         settings_rx,
         out_tx,
         here_tx,
+        None,
     );
     tokio::spawn(host.run(events_rx));
     Harness {

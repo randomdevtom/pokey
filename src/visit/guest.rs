@@ -12,11 +12,15 @@ use input_event::{Event, KeyboardEvent, PointerEvent, scancode::Linux};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+use super::{bubble, overlay::Overlay};
 use crate::{
-    config::Edge,
-    desktop::Desktop,
+    config::{Color, Edge},
+    desktop::{Desktop, Rect},
     protocol::{HomeReason, Input, Message},
 };
+
+/// Gap between the bubble and the edge of the screen.
+const BUBBLE_MARGIN: f64 = 16.0;
 
 const CAPTURE_ID: u64 = 0;
 
@@ -53,16 +57,89 @@ pub fn to_input(event: Event) -> Option<Input> {
     })
 }
 
+/// What the friend sends the visitor's side.
+#[derive(Debug)]
+pub enum GuestEvent {
+    Home(HomeReason),
+    Bubble {
+        along: f64,
+        cursor: (f32, f32),
+        jpeg: Vec<u8>,
+    },
+}
+
+/// The colors the bubble is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Colors {
+    pub me: Color,
+    pub friend: Color,
+}
+
+pub struct Guest {
+    pub desktop: Arc<dyn Desktop>,
+    pub overlay: Option<Overlay>,
+    pub colors: watch::Receiver<Colors>,
+    pub out: mpsc::Sender<Message>,
+    pub visiting: watch::Sender<bool>,
+}
+
+/// Where the bubble goes on my desktop: against `edge`, centered on how far
+/// along it the visitor is, kept on the desktop.
+pub fn bubble_position(bounds: Rect, edge: Edge, along: f64) -> (f64, f64) {
+    let (w, h) = (
+        super::overlay::BUBBLE_W as f64,
+        super::overlay::BUBBLE_H as f64,
+    );
+    let (px, py) = bounds.point_on(edge, along);
+    let x = (px - w / 2.0).clamp(
+        bounds.x + BUBBLE_MARGIN,
+        (bounds.right() - w - BUBBLE_MARGIN).max(bounds.x),
+    );
+    let y = (py - h / 2.0).clamp(
+        bounds.y + BUBBLE_MARGIN,
+        (bounds.bottom() - h - BUBBLE_MARGIN).max(bounds.y),
+    );
+    match edge {
+        Edge::Left => (bounds.x + BUBBLE_MARGIN, y),
+        Edge::Right => (bounds.right() - w - BUBBLE_MARGIN, y),
+        Edge::Top => (x, bounds.y + BUBBLE_MARGIN),
+        Edge::Bottom => (x, bounds.bottom() - h - BUBBLE_MARGIN),
+    }
+}
+
+impl Guest {
+    fn set_visiting(&self, visiting: bool) {
+        self.visiting.send_replace(visiting);
+        if !visiting && let Some(overlay) = &self.overlay {
+            overlay.hide_bubble();
+        }
+    }
+
+    async fn show_bubble(&self, edge: Edge, along: f64, cursor: (f32, f32), jpeg: &[u8]) {
+        let _ = self.out.send(Message::BubbleAck).await;
+        let Some(overlay) = &self.overlay else { return };
+        let frame = match bubble::decode(jpeg) {
+            Ok(frame) => frame,
+            Err(e) => return debug!("bad bubble frame: {e:#}"),
+        };
+        let Ok(bounds) = self.desktop.bounds() else {
+            return;
+        };
+        let (x, y) = bubble_position(bounds, edge, along);
+        let colors = *self.colors.borrow();
+        let pixels = super::overlay::bubble_sprite(&frame, cursor, colors.friend, colors.me);
+        overlay.show_bubble(x, y, pixels);
+    }
+}
+
 /// Runs the capture side until `permit` is dropped.
 ///
 /// `permit` is `Some(edge)` while visiting is allowed (friend connected with
 /// their door open), with `edge` the edge of my desktop leading to them.
 pub async fn run(
-    desktop: Arc<dyn Desktop>,
+    guest: Guest,
     mut permit: watch::Receiver<Option<Edge>>,
-    mut home: mpsc::Receiver<HomeReason>,
-    out: mpsc::Sender<Message>,
-    visiting: watch::Sender<bool>,
+    mut events: mpsc::Receiver<GuestEvent>,
 ) {
     let mut capture: Option<InputCapture> = None;
     let mut armed: Option<Edge> = None;
@@ -71,8 +148,8 @@ pub async fn run(
     loop {
         let wanted = *permit.borrow_and_update();
         if wanted != armed {
-            if *visiting.borrow() {
-                release(&mut capture, &visiting).await;
+            if *guest.visiting.borrow() {
+                release(&mut capture, &guest).await;
             }
             if let (Some(c), Some(_)) = (capture.as_mut(), armed) {
                 let _ = c.destroy(CAPTURE_ID).await;
@@ -113,12 +190,17 @@ pub async fn run(
                     break;
                 }
             }
-            reason = home.recv() => match reason {
+            event = events.recv() => match event {
                 None => break,
-                Some(reason) => {
-                    if *visiting.borrow() {
+                Some(GuestEvent::Home(reason)) => {
+                    if *guest.visiting.borrow() {
                         info!(?reason, "back home");
-                        release(&mut capture, &visiting).await;
+                        release(&mut capture, &guest).await;
+                    }
+                }
+                Some(GuestEvent::Bubble { along, cursor, jpeg }) => {
+                    if *guest.visiting.borrow() && let Some(edge) = armed {
+                        guest.show_bubble(edge, along, cursor, &jpeg).await;
                     }
                 }
             },
@@ -128,51 +210,53 @@ pub async fn run(
                     capture = None;
                     armed = None;
                     failed = true;
+                    guest.set_visiting(false);
                 }
                 Some(Err(e)) => {
                     warn!("cursor capture failed: {e}");
                     capture = None;
                     armed = None;
                     failed = true;
+                    guest.set_visiting(false);
                 }
                 Some(Ok((_, CaptureEvent::Released))) => {
-                    if *visiting.borrow() {
+                    if *guest.visiting.borrow() {
                         info!("the compositor took the cursor back: coming home");
-                        let _ = out.send(Message::Leave).await;
-                        visiting.send_replace(false);
+                        let _ = guest.out.send(Message::Leave).await;
+                        guest.set_visiting(false);
                     }
                 }
                 Some(Ok((_, CaptureEvent::Begin))) => {
                     let Some(edge) = armed else { continue };
-                    let along = match (desktop.bounds(), desktop.cursor()) {
+                    let along = match (guest.desktop.bounds(), guest.desktop.cursor()) {
                         (Ok(bounds), Ok((x, y))) => bounds.along(edge, x, y),
                         _ => 0.5,
                     };
                     info!("crossing to your friend");
-                    visiting.send_replace(true);
-                    let _ = out.send(Message::Enter { along }).await;
+                    guest.set_visiting(true);
+                    let _ = guest.out.send(Message::Enter { along }).await;
                 }
                 Some(Ok((_, CaptureEvent::Input(event)))) => {
-                    if !*visiting.borrow() {
+                    if !*guest.visiting.borrow() {
                         continue;
                     }
                     let ejecting = matches!(event, Event::Keyboard(KeyboardEvent::Key { state: 1, .. }))
                         && capture.as_ref().is_some_and(|c| c.keys_pressed(&EJECT));
                     if ejecting {
                         info!("eject key: coming home");
-                        let _ = out.send(Message::Leave).await;
-                        release(&mut capture, &visiting).await;
+                        let _ = guest.out.send(Message::Leave).await;
+                        release(&mut capture, &guest).await;
                     } else if let Some(input) = to_input(event) {
-                        let _ = out.send(Message::Input(input)).await;
+                        let _ = guest.out.send(Message::Input(input)).await;
                     }
                 }
             },
         }
     }
 
-    if *visiting.borrow() {
-        let _ = out.send(Message::Leave).await;
-        release(&mut capture, &visiting).await;
+    if *guest.visiting.borrow() {
+        let _ = guest.out.send(Message::Leave).await;
+        release(&mut capture, &guest).await;
     }
     if let Some(mut c) = capture {
         let _ = c.terminate().await;
@@ -187,11 +271,40 @@ async fn create_capture() -> anyhow::Result<InputCapture> {
     Ok(InputCapture::new(backend).await?)
 }
 
-async fn release(capture: &mut Option<InputCapture>, visiting: &watch::Sender<bool>) {
+async fn release(capture: &mut Option<InputCapture>, guest: &Guest) {
     if let Some(c) = capture.as_mut()
         && let Err(e) = c.release().await
     {
         warn!("could not release the cursor: {e}");
     }
-    visiting.send_replace(false);
+    guest.set_visiting(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bubble_sits_against_the_edge_and_stays_on_screen() {
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let (bw, bh) = (
+            super::super::overlay::BUBBLE_W as f64,
+            super::super::overlay::BUBBLE_H as f64,
+        );
+        let (x, y) = bubble_position(bounds, Edge::Right, 0.5);
+        assert_eq!(x, 1920.0 - bw - BUBBLE_MARGIN);
+        assert!((y - (540.0 - bh / 2.0)).abs() < 2.0);
+        let (_, y) = bubble_position(bounds, Edge::Left, 0.0);
+        assert_eq!(y, BUBBLE_MARGIN, "kept on screen at the top");
+        let (x, y) = bubble_position(bounds, Edge::Bottom, 1.0);
+        assert_eq!(
+            (x, y),
+            (1920.0 - bw - BUBBLE_MARGIN, 1080.0 - bh - BUBBLE_MARGIN)
+        );
+    }
 }

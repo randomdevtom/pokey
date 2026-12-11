@@ -358,18 +358,40 @@ impl Ui {
     }
 
     fn friend_card<'a>(&'a self, friend: &'a FriendState) -> Element<'a, Message> {
-        let status = if friend.connected {
+        let status = if self.state.visiting {
+            pill("Visiting", ORANGE)
+        } else if friend.connected {
             pill("Connected", GREEN)
         } else {
             pill("Offline", MUTED)
         };
-        let detail = if friend.connected {
+        let detail = if self.state.visiting {
             format!(
-                "Their door is {}.",
-                if friend.door_open { "open" } else { "closed" }
+                "You're on {}'s screen. Ctrl+Alt+Q brings you back.",
+                friend.name
             )
+        } else if friend.connected && friend.door_open {
+            format!(
+                "Their door is open: move your cursor past the {} edge to visit.",
+                friend.edge
+            )
+        } else if friend.connected {
+            "Their door is closed.".to_string()
         } else {
             format!("Waiting for {} to start Pokey.", friend.name)
+        };
+        let visitor: Element<'_, Message> = if self.state.visitor_here {
+            row![
+                dot(to_iced(friend.color), 10.0),
+                text(format!("{} is on your screen", friend.name))
+                    .size(14)
+                    .color(to_iced(friend.color)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            space().height(0).into()
         };
 
         let forget: Element<'_, Message> = if self.confirm_forget {
@@ -412,6 +434,7 @@ impl Ui {
                 .spacing(10)
                 .align_y(Alignment::Center),
                 text(detail).size(14).color(MUTED),
+                visitor,
                 text(format!("{} sits on your", friend.name)).size(14),
                 edge_picker(friend.edge, Message::EdgePicked),
                 forget,

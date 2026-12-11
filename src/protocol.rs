@@ -46,6 +46,16 @@ pub enum Message {
     Leave,
     /// Owner → visitor: go home.
     SendHome { reason: HomeReason },
+    /// Owner → visitor: what the screen looks like around the visitor's
+    /// cursor. `along` is how far along the entry edge the visitor is (0..1);
+    /// `cursor` is where in the frame (0..1 each way).
+    Bubble {
+        along: f64,
+        cursor: (f32, f32),
+        jpeg: Vec<u8>,
+    },
+    /// Visitor → owner: got a bubble frame, send the next.
+    BubbleAck,
 }
 
 /// Input forwarded from the visitor. Keys and buttons are Linux evdev codes
@@ -145,6 +155,12 @@ mod tests {
             Message::SendHome {
                 reason: HomeReason::Flicked,
             },
+            Message::Bubble {
+                along: 0.25,
+                cursor: (0.5, 0.4),
+                jpeg: vec![0xff, 0xd8, 0xff, 0xd9],
+            },
+            Message::BubbleAck,
         ];
         for m in &messages {
             write_message(&mut a, m).await.unwrap();
