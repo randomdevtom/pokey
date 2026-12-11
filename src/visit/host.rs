@@ -200,6 +200,7 @@ impl Host {
                         visit.owner_pointer = self.desktop.cursor().ok();
                     }
                     self.desktop.warp(visit.pos.0, visit.pos.1)?;
+                    visit.last_warp = Instant::now();
                     visit.buttons.insert(button);
                 } else {
                     if !visit.buttons.remove(&button) {
@@ -261,7 +262,13 @@ impl Host {
                 .await;
         }
         for key in visit.keys {
-            let _ = self.emulator.apply(Input::Key { key, pressed: false }).await;
+            let _ = self
+                .emulator
+                .apply(Input::Key {
+                    key,
+                    pressed: false,
+                })
+                .await;
         }
         if let Some((x, y)) = visit.owner_pointer {
             let _ = self.desktop.warp(x, y);

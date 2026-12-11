@@ -52,13 +52,28 @@ pub enum Message {
 /// on every platform.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Input {
-    Motion { dx: f64, dy: f64 },
-    Button { button: u32, pressed: bool },
+    Motion {
+        dx: f64,
+        dy: f64,
+    },
+    Button {
+        button: u32,
+        pressed: bool,
+    },
     /// Smooth scrolling (touchpads); `axis` 0 is vertical, 1 horizontal.
-    Scroll { axis: u8, value: f64 },
+    Scroll {
+        axis: u8,
+        value: f64,
+    },
     /// Wheel scrolling; 120 is one notch.
-    ScrollDiscrete { axis: u8, value: i32 },
-    Key { key: u32, pressed: bool },
+    ScrollDiscrete {
+        axis: u8,
+        value: i32,
+    },
+    Key {
+        key: u32,
+        pressed: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,7 +137,10 @@ mod tests {
             Message::Edge { edge: Edge::Top },
             Message::Enter { along: 0.25 },
             Message::Input(Input::Motion { dx: 1.5, dy: -2.0 }),
-            Message::Input(Input::Key { key: 16, pressed: true }),
+            Message::Input(Input::Key {
+                key: 16,
+                pressed: true,
+            }),
             Message::Leave,
             Message::SendHome {
                 reason: HomeReason::Flicked,

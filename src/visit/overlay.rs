@@ -97,7 +97,11 @@ pub fn cursor_sprite(color: Color) -> Vec<u8> {
             }
             let alpha = fill + edge;
             let blend = |c: u8, dark: f64| (c as f64 * fill + dark * edge).round().min(255.0) as u8;
-            let (r, g, b) = (blend(color.r, 20.0), blend(color.g, 20.0), blend(color.b, 24.0));
+            let (r, g, b) = (
+                blend(color.r, 20.0),
+                blend(color.g, 20.0),
+                blend(color.b, 24.0),
+            );
             let a = (alpha * 255.0).round() as u8;
             pixels.extend_from_slice(&[b, g, r, a]);
         }
@@ -270,7 +274,10 @@ mod linux {
                     continue;
                 }
                 let info = self.outputs.info(&self.surfaces[i].output);
-                let origin = info.as_ref().and_then(|i| i.logical_position).unwrap_or((0, 0));
+                let origin = info
+                    .as_ref()
+                    .and_then(|i| i.logical_position)
+                    .unwrap_or((0, 0));
                 let size = info.as_ref().and_then(|i| i.logical_size).unwrap_or((0, 0));
                 let here = self.cursor.as_ref().and_then(|c| {
                     let (lx, ly) = (c.x - origin.0 as f64, c.y - origin.1 as f64);
@@ -280,7 +287,9 @@ mod linux {
                 match here {
                     Some((left, top)) => {
                         let surface = &self.surfaces[i];
-                        surface.layer.set_margin(top.round() as i32, 0, 0, left.round() as i32);
+                        surface
+                            .layer
+                            .set_margin(top.round() as i32, 0, 0, left.round() as i32);
                         if !surface.showing {
                             let sprite = self.sprite.clone();
                             self.attach(i, Some(&sprite));
@@ -348,7 +357,14 @@ mod linux {
     }
 
     impl CompositorHandler for State {
-        fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+        fn scale_factor_changed(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &wl_surface::WlSurface,
+            _: i32,
+        ) {
+        }
         fn transform_changed(
             &mut self,
             _: &Connection,
@@ -357,9 +373,30 @@ mod linux {
             _: wl_output::Transform,
         ) {
         }
-        fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-        fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-        fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+        fn frame(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &wl_surface::WlSurface,
+            _: u32,
+        ) {
+        }
+        fn surface_enter(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &wl_surface::WlSurface,
+            _: &wl_output::WlOutput,
+        ) {
+        }
+        fn surface_leave(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: &wl_surface::WlSurface,
+            _: &wl_output::WlOutput,
+        ) {
+        }
     }
 
     impl OutputHandler for State {
@@ -367,7 +404,12 @@ mod linux {
             &mut self.outputs
         }
 
-        fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        fn new_output(
+            &mut self,
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+            output: wl_output::WlOutput,
+        ) {
             debug!("overlay: new output");
             self.add_output(qh, output);
         }
@@ -376,7 +418,12 @@ mod linux {
             self.render();
         }
 
-        fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        fn output_destroyed(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            output: wl_output::WlOutput,
+        ) {
             self.surfaces.retain(|s| s.output != output);
         }
     }
@@ -438,7 +485,11 @@ mod tests {
             let i = ((y * SPRITE_W + x) * 4) as usize;
             [sprite[i], sprite[i + 1], sprite[i + 2], sprite[i + 3]]
         };
-        assert_eq!(pixel(SPRITE_W - 1, 0)[3], 0, "top-right corner is transparent");
+        assert_eq!(
+            pixel(SPRITE_W - 1, 0)[3],
+            0,
+            "top-right corner is transparent"
+        );
         let inside = pixel(5, 12);
         assert_eq!(inside[3], 255, "inside the arrow is opaque");
         assert_eq!(inside[2], Color::DEFAULT.r, "and filled with the color");

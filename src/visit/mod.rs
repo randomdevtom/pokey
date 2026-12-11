@@ -17,14 +17,14 @@ const EMULATION_HANDLE: u64 = 0;
 
 /// Linux evdev codes of modifier keys and their xkb modifier mask bits.
 const MODIFIERS: [(u32, u32); 8] = [
-    (42, 1),   // left shift
-    (54, 1),   // right shift
-    (29, 4),   // left ctrl
-    (97, 4),   // right ctrl
-    (56, 8),   // left alt
+    (42, 1),    // left shift
+    (54, 1),    // right shift
+    (29, 4),    // left ctrl
+    (97, 4),    // right ctrl
+    (56, 8),    // left alt
     (100, 128), // right alt (AltGr, level 3)
-    (125, 64), // left super
-    (126, 64), // right super
+    (125, 64),  // left super
+    (126, 64),  // right super
 ];
 const CAPS_LOCK: u32 = 58;
 const LOCK_MASK: u32 = 2;
@@ -75,7 +75,9 @@ impl Emulator {
                 button,
                 state: pressed.into(),
             }),
-            Input::Scroll { axis, value } => Event::Pointer(PointerEvent::Axis { time, axis, value }),
+            Input::Scroll { axis, value } => {
+                Event::Pointer(PointerEvent::Axis { time, axis, value })
+            }
             Input::ScrollDiscrete { axis, value } => {
                 Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value })
             }

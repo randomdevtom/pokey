@@ -127,6 +127,7 @@ async fn start_core(fake: bool, tray: bool) -> Result<Core> {
         (endpoint, store, None, None)
     };
 
+    let visiting = app::Visiting::native_or_unsupported();
     let (commands, commands_rx) = mpsc::unbounded_channel();
     let (state_tx, state) = watch::channel(AppState::default());
     let (open_tx, open_window) = mpsc::unbounded_channel();
@@ -159,7 +160,15 @@ async fn start_core(fake: bool, tray: bool) -> Result<Core> {
         // Keep the simulated friend and the tray's window requests alive.
         let _fake = fake;
         let _open_tx = open_tx;
-        let result = app::run(endpoint.clone(), store, friend_addr, commands_rx, state_tx).await;
+        let result = app::run(
+            endpoint.clone(),
+            store,
+            friend_addr,
+            visiting,
+            commands_rx,
+            state_tx,
+        )
+        .await;
         endpoint.close().await;
         result
     });

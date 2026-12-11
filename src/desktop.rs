@@ -109,6 +109,24 @@ pub fn native() -> Result<Arc<dyn Desktop>> {
     }
 }
 
+/// A desktop where cursor sharing is unavailable; visitors are sent home.
+#[derive(Debug)]
+pub struct Unsupported(pub String);
+
+impl Desktop for Unsupported {
+    fn bounds(&self) -> Result<Rect> {
+        bail!("{}", self.0)
+    }
+
+    fn cursor(&self) -> Result<(f64, f64)> {
+        bail!("{}", self.0)
+    }
+
+    fn warp(&self, _: f64, _: f64) -> Result<()> {
+        bail!("{}", self.0)
+    }
+}
+
 /// An imaginary 1920×1080 desktop, for the simulated friend.
 #[derive(Debug)]
 pub struct FakeDesktop {
@@ -187,7 +205,8 @@ mod hyprland {
 
         fn json(&self, command: &str) -> Result<serde_json::Value> {
             let reply = self.request(command)?;
-            serde_json::from_str(&reply).with_context(|| format!("unexpected reply to {command}: {reply}"))
+            serde_json::from_str(&reply)
+                .with_context(|| format!("unexpected reply to {command}: {reply}"))
         }
     }
 
@@ -203,7 +222,10 @@ mod hyprland {
             let mut bounds: Option<Rect> = None;
             for monitor in monitors.as_array().context("monitors is not a list")? {
                 let scale = number(monitor, "scale")?.max(0.1);
-                let (mut w, mut h) = (number(monitor, "width")? / scale, number(monitor, "height")? / scale);
+                let (mut w, mut h) = (
+                    number(monitor, "width")? / scale,
+                    number(monitor, "height")? / scale,
+                );
                 if monitor["transform"].as_i64().unwrap_or(0) % 2 == 1 {
                     std::mem::swap(&mut w, &mut h);
                 }
@@ -224,7 +246,11 @@ mod hyprland {
         }
 
         fn warp(&self, x: f64, y: f64) -> Result<()> {
-            let reply = self.request(&format!("dispatch movecursor {} {}", x.round() as i64, y.round() as i64))?;
+            let reply = self.request(&format!(
+                "dispatch movecursor {} {}",
+                x.round() as i64,
+                y.round() as i64
+            ))?;
             if reply.trim() != "ok" {
                 bail!("Hyprland refused to move the cursor: {reply}");
             }
@@ -238,8 +264,8 @@ mod windows {
     use windows_sys::Win32::{
         Foundation::POINT,
         UI::WindowsAndMessaging::{
-            GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN, SetCursorPos,
+            GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
         },
     };
 

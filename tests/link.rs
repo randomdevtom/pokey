@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use pokey::{
-    app::{self, AppState, Command},
+    app::{self, AppState, Command, GuestKind, Visiting},
     config::{Color, Config, Edge, Friend, Profile, Store},
     link::{self, FriendTarget, LinkEvent, Local, bind_local_endpoint},
-    protocol::ALPN,
+    protocol::{ALPN, Message},
 };
 use tokio::sync::{mpsc, watch};
 
@@ -57,8 +57,10 @@ async fn friends_connect_and_share_changes() {
         id: a.id(),
         addr: a_addr,
     };
-    tokio::spawn(link::run(a.clone(), target_b, local_a_rx, a_tx));
-    tokio::spawn(link::run(b.clone(), target_a, local_b_rx, b_tx));
+    let (a_out, a_out_rx) = mpsc::channel(16);
+    let (_b_out, b_out_rx) = mpsc::channel(16);
+    tokio::spawn(link::run(a.clone(), target_b, local_a_rx, a_out_rx, a_tx));
+    tokio::spawn(link::run(b.clone(), target_a, local_b_rx, b_out_rx, b_tx));
 
     assert_eq!(
         next(&mut a_events).await,
@@ -109,6 +111,13 @@ async fn friends_connect_and_share_changes() {
         next(&mut b_events).await,
         LinkEvent::FriendEdge { edge: Edge::Top }
     );
+
+    // Visit messages go through as they are.
+    a_out.send(Message::Enter { along: 0.5 }).await.unwrap();
+    assert_eq!(
+        next(&mut b_events).await,
+        LinkEvent::Visit(Message::Enter { along: 0.5 })
+    );
 }
 
 #[tokio::test]
@@ -118,7 +127,14 @@ async fn strangers_are_rejected() {
     let friend = SecretKey::generate().public();
     let (_local, local_rx) = watch::channel(local("A", true));
     let (tx, _events) = mpsc::channel(16);
-    tokio::spawn(link::run(a, FriendTarget::by_id(friend), local_rx, tx));
+    let (_out, out_rx) = mpsc::channel(16);
+    tokio::spawn(link::run(
+        a,
+        FriendTarget::by_id(friend),
+        local_rx,
+        out_rx,
+        tx,
+    ));
 
     let conn = tokio::time::timeout(TIMEOUT, stranger.connect(a_addr, ALPN))
         .await
@@ -185,10 +201,18 @@ async fn apps_see_each_others_door_and_remember_it_when_asked() {
         a,
         a_store.clone(),
         Some(b_addr),
+        Visiting::fake(GuestKind::Off),
         a_cmd_rx,
         a_state_tx,
     ));
-    tokio::spawn(app::run(b, b_store, Some(a_addr), b_cmd_rx, b_state_tx));
+    tokio::spawn(app::run(
+        b,
+        b_store,
+        Some(a_addr),
+        Visiting::fake(GuestKind::Off),
+        b_cmd_rx,
+        b_state_tx,
+    ));
 
     wait_for(&mut b_state, "B to connect", |s| {
         s.friend.as_ref().is_some_and(|f| f.connected)

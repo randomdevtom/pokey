@@ -14,12 +14,19 @@ use tokio::sync::{mpsc, watch};
 use tracing::{Instrument, info, info_span};
 
 use crate::{
-    app::{self, AppState, Command},
+    app::{self, AppState, Command, GuestKind, Visiting},
     config::{Color, Config, Edge, Friend, Profile, Store},
     link::{AbortOnDrop, bind_local_endpoint},
+    protocol::{HomeReason, Input, Message},
 };
 
 const TOGGLE_EVERY: Duration = Duration::from_secs(20);
+/// How often the simulated friend visits your screen (while you let them).
+const VISIT_EVERY: Duration = Duration::from_secs(15);
+/// One visit: walk in, circle, walk back out. 60 frames a second.
+const WALK_IN: u32 = 60;
+const CIRCLE: u32 = 240;
+const WALK_OUT: u32 = 80;
 const FAKE_NAME: &str = "Fake Friend";
 const FAKE_COLOR: Color = Color {
     r: 0x3f,
@@ -78,6 +85,7 @@ pub async fn start() -> Result<FakeFriend> {
                 fake_endpoint,
                 fake_store,
                 Some(real_addr),
+                Visiting::fake(GuestKind::Scripted),
                 commands_rx,
                 state_tx,
             )
@@ -138,4 +146,82 @@ async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Rece
             }
         }
     }
+}
+
+/// The simulated friend's visits. While you let them in, every
+/// [`VISIT_EVERY`] they cross onto your screen, draw a circle and walk back
+/// out over the edge. They never click or type.
+pub async fn visit_script(
+    mut permit: watch::Receiver<Option<Edge>>,
+    mut home: mpsc::Receiver<HomeReason>,
+    out: mpsc::Sender<Message>,
+    visiting: watch::Sender<bool>,
+) {
+    let mut every = tokio::time::interval(VISIT_EVERY);
+    every.tick().await;
+    loop {
+        tokio::select! {
+            changed = permit.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            reason = home.recv() => {
+                if reason.is_none() {
+                    return;
+                }
+            }
+            _ = every.tick() => {
+                let Some(edge) = *permit.borrow() else { continue };
+                info!("fake friend visits your screen");
+                visiting.send_replace(true);
+                let _ = out.send(Message::Enter { along: 0.4 }).await;
+                let sent_home = walk(edge, &mut home, &out).await;
+                if !sent_home {
+                    let _ = out.send(Message::Leave).await;
+                }
+                visiting.send_replace(false);
+                info!("fake friend went home");
+            }
+        }
+    }
+}
+
+/// Walks the visit path; returns whether the owner sent us home on the way.
+async fn walk(
+    edge: Edge,
+    home: &mut mpsc::Receiver<HomeReason>,
+    out: &mpsc::Sender<Message>,
+) -> bool {
+    // Moving toward `edge` (on my side) goes deeper into your screen.
+    let inward = match edge {
+        Edge::Left => (-1.0, 0.0),
+        Edge::Right => (1.0, 0.0),
+        Edge::Top => (0.0, -1.0),
+        Edge::Bottom => (0.0, 1.0),
+    };
+    let mut frame = tokio::time::interval(Duration::from_millis(16));
+    for step in 0..WALK_IN + CIRCLE + WALK_OUT {
+        tokio::select! {
+            _ = frame.tick() => {}
+            _ = home.recv() => return true,
+        }
+        let (dx, dy) = if step < WALK_IN {
+            (inward.0 * 6.0, inward.1 * 6.0)
+        } else if step < WALK_IN + CIRCLE {
+            let turn = std::f64::consts::TAU / CIRCLE as f64;
+            let angle = (step - WALK_IN) as f64 * turn;
+            (-angle.sin() * 120.0 * turn, angle.cos() * 120.0 * turn)
+        } else {
+            (-inward.0 * 6.0, -inward.1 * 6.0)
+        };
+        if out
+            .send(Message::Input(Input::Motion { dx, dy }))
+            .await
+            .is_err()
+        {
+            return true;
+        }
+    }
+    false
 }

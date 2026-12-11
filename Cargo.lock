@@ -2699,8 +2699,6 @@ dependencies = [
 [[package]]
 name = "input-capture"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52596e757f8f2ab20062402cd335c691886571fc86cffda98accf7ebe50f4d5c"
 dependencies = [
  "ashpd",
  "async-trait",

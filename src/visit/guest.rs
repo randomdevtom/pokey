@@ -135,6 +135,13 @@ pub async fn run(
                     armed = None;
                     failed = true;
                 }
+                Some(Ok((_, CaptureEvent::Released))) => {
+                    if *visiting.borrow() {
+                        info!("the compositor took the cursor back: coming home");
+                        let _ = out.send(Message::Leave).await;
+                        visiting.send_replace(false);
+                    }
+                }
                 Some(Ok((_, CaptureEvent::Begin))) => {
                     let Some(edge) = armed else { continue };
                     let along = match (desktop.bounds(), desktop.cursor()) {

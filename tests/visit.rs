@@ -1,0 +1,144 @@
+//! The owner's side of a visit, on an imaginary desktop.
+
+use std::{sync::Arc, time::Duration};
+
+use pokey::{
+    config::{Color, Edge},
+    desktop::{Desktop, FakeDesktop},
+    protocol::{HomeReason, Input, Message},
+    visit::{
+        Emulator,
+        host::{Host, HostEvent, HostSettings},
+    },
+};
+use tokio::sync::{mpsc, watch};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Harness {
+    events: mpsc::Sender<HostEvent>,
+    out: mpsc::Receiver<Message>,
+    settings: watch::Sender<HostSettings>,
+    here: watch::Receiver<bool>,
+    desktop: Arc<FakeDesktop>,
+}
+
+fn host(door_open: bool) -> Harness {
+    let desktop = Arc::new(FakeDesktop::default());
+    let (settings, settings_rx) = watch::channel(HostSettings {
+        door_open,
+        edge: Edge::Right,
+        friend_name: "Alex".into(),
+        friend_color: Color::DEFAULT,
+    });
+    let (out_tx, out) = mpsc::channel(64);
+    let (here_tx, here) = watch::channel(false);
+    let (events, events_rx) = mpsc::channel(64);
+    let host = Host::new(
+        desktop.clone(),
+        Emulator::Fake,
+        None,
+        settings_rx,
+        out_tx,
+        here_tx,
+    );
+    tokio::spawn(host.run(events_rx));
+    Harness {
+        events,
+        out,
+        settings,
+        here,
+        desktop,
+    }
+}
+
+impl Harness {
+    async fn send(&self, message: Message) {
+        self.events.send(HostEvent::Message(message)).await.unwrap();
+    }
+
+    async fn motion(&self, dx: f64, dy: f64) {
+        self.send(Message::Input(Input::Motion { dx, dy })).await;
+    }
+
+    async fn button(&self, pressed: bool) {
+        self.send(Message::Input(Input::Button {
+            button: 0x110,
+            pressed,
+        }))
+        .await;
+    }
+
+    async fn sent_home(&mut self) -> HomeReason {
+        match tokio::time::timeout(TIMEOUT, self.out.recv()).await {
+            Ok(Some(Message::SendHome { reason })) => reason,
+            other => panic!("expected SendHome, got {other:?}"),
+        }
+    }
+
+    async fn wait_here(&mut self, here: bool) {
+        tokio::time::timeout(TIMEOUT, self.here.wait_for(|h| *h == here))
+            .await
+            .expect("visitor state did not change")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn closed_door_sends_visitor_home() {
+    let mut h = host(false);
+    h.send(Message::Enter { along: 0.5 }).await;
+    assert_eq!(h.sent_home().await, HomeReason::DoorClosed);
+    assert!(!*h.here.borrow());
+}
+
+#[tokio::test]
+async fn crossing_back_over_the_edge_sends_visitor_home() {
+    let mut h = host(true);
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    // Entered at the right edge: moving left stays, moving right goes home.
+    h.motion(-100.0, 0.0).await;
+    h.motion(150.0, 0.0).await;
+    assert_eq!(h.sent_home().await, HomeReason::CrossedBack);
+    h.wait_here(false).await;
+}
+
+#[tokio::test]
+async fn closing_the_door_sends_visitor_home() {
+    let mut h = host(true);
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    h.settings.send_modify(|s| s.door_open = false);
+    assert_eq!(h.sent_home().await, HomeReason::DoorClosed);
+    h.wait_here(false).await;
+}
+
+#[tokio::test]
+async fn a_click_borrows_the_pointer_and_gives_it_back() {
+    let mut h = host(true);
+    h.desktop.warp(100.0, 100.0).unwrap();
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    h.motion(-500.0, 0.0).await;
+
+    h.button(true).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    h.motion(-10.0, 0.0).await;
+    // While held, the real pointer is with the visitor (right edge - 2 - 510).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (x, _) = h.desktop.cursor().unwrap();
+    assert!((x - (1920.0 - 2.0 - 510.0)).abs() < 1.0, "pointer at {x}");
+
+    h.button(false).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        h.desktop.cursor().unwrap(),
+        (100.0, 100.0),
+        "pointer returned to owner"
+    );
+
+    h.send(Message::Leave).await;
+    h.wait_here(false).await;
+    assert!(h.out.try_recv().is_err(), "leaving needs no reply");
+}

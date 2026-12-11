@@ -3,7 +3,7 @@
 //!
 //! UIs (window, tray, console) send [`Command`]s and watch [`AppState`].
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use iroh::{Endpoint, EndpointAddr};
@@ -12,8 +12,16 @@ use tracing::{Instrument, info, warn};
 
 use crate::{
     config::{Color, Config, Edge, Friend, Profile, Store},
+    desktop::{self, Desktop, FakeDesktop},
+    fake_friend,
     link::{self, AbortOnDrop, FriendTarget, LinkEvent, Local},
     pairing,
+    protocol::{HomeReason, Message},
+    visit::{
+        Emulator, guest,
+        host::{Host, HostEvent, HostSettings},
+        overlay::Overlay,
+    },
 };
 
 /// How often the config file is re-read to notice pairing done by another
@@ -27,6 +35,64 @@ pub struct AppState {
     pub me: Profile,
     pub friend: Option<FriendState>,
     pub pairing: Pairing,
+    /// My cursor is on my friend's screen.
+    pub visiting: bool,
+    /// My friend's cursor is on my screen.
+    pub visitor_here: bool,
+}
+
+/// How this app visits and hosts.
+pub struct Visiting {
+    pub desktop: Arc<dyn Desktop>,
+    pub emulator: Emulator,
+    /// Draw the visitor's cursor on this screen.
+    pub overlay: bool,
+    pub guest: GuestKind,
+}
+
+pub enum GuestKind {
+    /// Capture the real mouse and keyboard at the edge.
+    Capture,
+    /// The simulated friend's scripted visits.
+    Scripted,
+    /// Never visit.
+    Off,
+}
+
+impl Visiting {
+    /// This computer's real desktop, input and overlay.
+    pub fn native() -> Result<Visiting> {
+        Ok(Visiting {
+            desktop: desktop::native()?,
+            emulator: Emulator::native(),
+            overlay: true,
+            guest: GuestKind::Capture,
+        })
+    }
+
+    /// This computer's desktop if cursor sharing works here, otherwise one
+    /// that turns visitors away and never visits.
+    pub fn native_or_unsupported() -> Visiting {
+        Visiting::native().unwrap_or_else(|e| {
+            warn!("cursor sharing is unavailable: {e:#}");
+            Visiting {
+                desktop: Arc::new(desktop::Unsupported(format!("{e:#}"))),
+                emulator: Emulator::Fake,
+                overlay: false,
+                guest: GuestKind::Off,
+            }
+        })
+    }
+
+    /// An imaginary desktop that only logs (tests and the simulated friend).
+    pub fn fake(guest: GuestKind) -> Visiting {
+        Visiting {
+            desktop: Arc::new(FakeDesktop::default()),
+            emulator: Emulator::Fake,
+            overlay: false,
+            guest,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +151,7 @@ pub async fn run(
     endpoint: Endpoint,
     store: Store,
     friend_addr: Option<EndpointAddr>,
+    visiting: Visiting,
     mut commands: mpsc::UnboundedReceiver<Command>,
     state: watch::Sender<AppState>,
 ) -> Result<()> {
@@ -99,7 +166,74 @@ pub async fn run(
         edge_moves: 0,
     });
     let mut friend = friend_state(&config);
-    let (mut _link, mut events) = start_link(&endpoint, &config, friend_addr.as_ref(), &local);
+    let (mut _link, mut events, mut link_out) =
+        start_link(&endpoint, &config, friend_addr.as_ref(), &local);
+
+    // Visiting: the host shows a visitor on my screen, the guest takes my
+    // cursor to my friend's. Both talk to the friend through `out`.
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(1024);
+    let (host_tx, host_rx) = mpsc::channel::<HostEvent>(1024);
+    let (home_tx, home_rx) = mpsc::channel::<HomeReason>(8);
+    let (host_settings, host_settings_rx) = watch::channel(host_settings_for(
+        &config,
+        &friend,
+        local.borrow().door_open,
+    ));
+    let (permit, permit_rx) = watch::channel::<Option<Edge>>(None);
+    let (visitor_here_tx, mut visitor_here) = watch::channel(false);
+    let (visiting_tx, mut visiting_now) = watch::channel(false);
+    let overlay = if visiting.overlay {
+        Overlay::spawn()
+            .inspect_err(|e| warn!("cannot draw your friend's cursor: {e:#}"))
+            .ok()
+    } else {
+        None
+    };
+    let host = Host::new(
+        visiting.desktop.clone(),
+        visiting.emulator,
+        overlay,
+        host_settings_rx,
+        out_tx.clone(),
+        visitor_here_tx,
+    );
+    let host_task = tokio::spawn(host.run(host_rx).in_current_span());
+    let (guest_done_tx, guest_done) = tokio::sync::oneshot::channel::<()>();
+    match visiting.guest {
+        GuestKind::Capture => {
+            // Cursor capture is not `Send`: it gets a thread of its own.
+            let desktop = visiting.desktop.clone();
+            let out = out_tx.clone();
+            let span = tracing::Span::current();
+            std::thread::Builder::new()
+                .name("pokey-capture".into())
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build();
+                    match runtime {
+                        Ok(runtime) => runtime.block_on(
+                            guest::run(desktop, permit_rx, home_rx, out, visiting_tx)
+                                .instrument(span),
+                        ),
+                        Err(e) => warn!("cannot start cursor capture: {e}"),
+                    }
+                    let _ = guest_done_tx.send(());
+                })?;
+        }
+        GuestKind::Scripted => {
+            let script = fake_friend::visit_script(permit_rx, home_rx, out_tx.clone(), visiting_tx);
+            tokio::spawn(
+                async move {
+                    script.await;
+                    let _ = guest_done_tx.send(());
+                }
+                .in_current_span(),
+            );
+        }
+        GuestKind::Off => drop((permit_rx, home_rx, visiting_tx, guest_done_tx)),
+    }
+    drop(out_tx);
     let mut poll = tokio::time::interval(CONFIG_POLL);
     poll.tick().await;
 
@@ -110,12 +244,22 @@ pub async fn run(
     );
 
     loop {
+        let door_open = local.borrow().door_open;
+        let can_visit = friend
+            .as_ref()
+            .filter(|f| f.connected && f.door_open)
+            .map(|f| f.edge);
+        permit.send_if_modified(|p| replace(p, can_visit));
+        let settings = host_settings_for(&config, &friend, door_open);
+        host_settings.send_if_modified(|s| replace(s, settings));
         state.send_replace(AppState {
-            door_open: local.borrow().door_open,
+            door_open,
             keep_door_open: config.keep_door_open,
             me: config.me.clone(),
             friend: friend.clone(),
             pairing: pairing.clone(),
+            visiting: *visiting_now.borrow(),
+            visitor_here: *visitor_here.borrow(),
         });
 
         tokio::select! {
@@ -163,7 +307,7 @@ pub async fn run(
                     info!("forgetting friend");
                     save(&store, &mut config, Config::forget_friend);
                     friend = friend_state(&config);
-                    (_link, events) = start_link(&endpoint, &config, friend_addr.as_ref(), &local);
+                    (_link, events, link_out) = start_link(&endpoint, &config, friend_addr.as_ref(), &local);
                 }
             },
             Some(event) = pairing_events.recv() => match event {
@@ -180,7 +324,7 @@ pub async fn run(
                     save(&store, &mut config, |c| c.set_friend(new_friend.clone()));
                     local.send_modify(|l| l.edge = edge);
                     friend = friend_state(&config);
-                    (_link, events) = start_link(&endpoint, &config, friend_addr.as_ref(), &local);
+                    (_link, events, link_out) = start_link(&endpoint, &config, friend_addr.as_ref(), &local);
                 }
                 PairingEvent::Done(Err(e)) => {
                     warn!("pairing failed: {e:#}");
@@ -188,9 +332,28 @@ pub async fn run(
                     pairing = Pairing::Failed(format!("{e:#}"));
                 }
             },
+            Some(message) = out_rx.recv() => {
+                // Dropped when disconnected or congested: input is live, not queued.
+                let _ = link_out.try_send(message);
+            }
+            Ok(()) = visitor_here.changed() => {}
+            Ok(()) = visiting_now.changed() => {}
             Some(event) = events.recv() => {
+                match &event {
+                    LinkEvent::Visit(Message::SendHome { reason }) => {
+                        let _ = home_tx.send(*reason).await;
+                    }
+                    LinkEvent::Visit(message) => {
+                        let _ = host_tx.send(HostEvent::Message(message.clone())).await;
+                    }
+                    LinkEvent::Disconnected => {
+                        let _ = host_tx.send(HostEvent::Disconnected).await;
+                    }
+                    _ => {}
+                }
                 if let Some(live) = friend.as_mut() {
                     match event {
+                        LinkEvent::Visit(_) => {}
                         LinkEvent::Connected { name, color, door_open } => {
                             live.connected = true;
                             live.door_open = door_open;
@@ -228,7 +391,7 @@ pub async fn run(
                             l.edge = config.friend().map(|f| f.edge).unwrap_or_default();
                         });
                         friend = friend_state(&config);
-                        (_link, events) = start_link(&endpoint, &config, friend_addr.as_ref(), &local);
+                        (_link, events, link_out) = start_link(&endpoint, &config, friend_addr.as_ref(), &local);
                     }
                     Ok(_) => {}
                     Err(e) => warn!("could not re-read config: {e:#}"),
@@ -236,7 +399,45 @@ pub async fn run(
             }
         }
     }
+
+    // Closing the channels lets the guest give the cursor back and the host
+    // release anything the visitor holds.
+    drop((permit, host_tx, home_tx, host_settings));
+    let stop = async {
+        let _ = host_task.await;
+        let _ = guest_done.await;
+    };
+    if tokio::time::timeout(Duration::from_secs(2), stop)
+        .await
+        .is_err()
+    {
+        warn!("visiting did not stop in time");
+    }
     Ok(())
+}
+
+fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    if *slot == value {
+        return false;
+    }
+    *slot = value;
+    true
+}
+
+fn host_settings_for(
+    config: &Config,
+    friend: &Option<FriendState>,
+    door_open: bool,
+) -> HostSettings {
+    HostSettings {
+        door_open,
+        edge: friend.as_ref().map(|f| f.edge).unwrap_or_default(),
+        friend_name: friend.as_ref().map_or_else(
+            || config.friend().map(|f| f.name.clone()).unwrap_or_default(),
+            |f| f.name.clone(),
+        ),
+        friend_color: friend.as_ref().map(|f| f.color).unwrap_or_default(),
+    }
 }
 
 enum PairWith {
@@ -330,8 +531,13 @@ fn start_link(
     config: &Config,
     friend_addr: Option<&EndpointAddr>,
     local: &watch::Sender<Local>,
-) -> (AbortOnDrop<()>, mpsc::Receiver<LinkEvent>) {
-    let (tx, rx) = mpsc::channel(16);
+) -> (
+    AbortOnDrop<()>,
+    mpsc::Receiver<LinkEvent>,
+    mpsc::Sender<Message>,
+) {
+    let (tx, rx) = mpsc::channel(256);
+    let (out_tx, out_rx) = mpsc::channel(1024);
     let task = match config.friend() {
         Some(friend) => {
             let target = match friend_addr {
@@ -342,10 +548,11 @@ fn start_link(
                 _ => FriendTarget::by_id(friend.id),
             };
             tokio::spawn(
-                link::run(endpoint.clone(), target, local.subscribe(), tx).in_current_span(),
+                link::run(endpoint.clone(), target, local.subscribe(), out_rx, tx)
+                    .in_current_span(),
             )
         }
         None => tokio::spawn(link::reject_strangers(endpoint.clone()).in_current_span()),
     };
-    (AbortOnDrop(task), rx)
+    (AbortOnDrop(task), rx, out_tx)
 }
