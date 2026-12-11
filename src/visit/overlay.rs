@@ -18,10 +18,12 @@ use crate::{
 pub struct Overlay {
     #[cfg(target_os = "linux")]
     tx: smithay_client_toolkit::reexports::calloop::channel::Sender<Command>,
+    #[cfg(windows)]
+    tx: windows::Sender,
 }
 
 #[derive(Debug, Clone)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 enum Command {
     /// Shows a picture with its top-left corner at `x`,`y` (desktop
     /// coordinates); `pixels` are premultiplied BGRA, `None` keeps the
@@ -37,8 +39,8 @@ enum Command {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 enum SpriteKind {
     Cursor,
     Bubble,
@@ -46,10 +48,10 @@ enum SpriteKind {
 }
 
 impl SpriteKind {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     const ALL: [SpriteKind; 3] = [SpriteKind::Cursor, SpriteKind::Bubble, SpriteKind::Finger];
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     fn size(self) -> (i32, i32) {
         match self {
             SpriteKind::Cursor => (SPRITE_W, SPRITE_H),
@@ -59,7 +61,7 @@ impl SpriteKind {
     }
 
     /// The point of the picture that decides which monitor shows it.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     fn probe(self) -> (f64, f64) {
         match self {
             SpriteKind::Cursor => HOTSPOT,
@@ -78,7 +80,13 @@ impl Overlay {
                 tx: linux::spawn()?,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            Ok(Overlay {
+                tx: windows::spawn()?,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             Ok(Overlay {})
         }
@@ -145,11 +153,11 @@ impl Overlay {
     }
 
     fn send(&self, command: Command) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let _ = self.tx.send(command);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             tracing::trace!(?command, "overlay");
         }
@@ -794,6 +802,250 @@ mod linux {
     delegate_shm!(State);
     delegate_layer!(State);
     delegate_registry!(State);
+}
+
+#[cfg(windows)]
+mod windows {
+    //! One layered, click-through, topmost window per picture.
+
+    use std::{collections::HashMap, sync::mpsc};
+
+    use anyhow::{Result, bail};
+    use windows_sys::Win32::{
+        Foundation::{HWND, POINT, SIZE},
+        Graphics::Gdi::{
+            AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+            ReleaseDC, SelectObject,
+        },
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_TOPMOST, MSG,
+            PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+            SWP_NOSIZE, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+            WM_APP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT, WS_POPUP,
+        },
+    };
+
+    use super::{Command, SpriteKind};
+
+    /// Sends commands to the overlay thread and wakes it.
+    #[derive(Clone)]
+    pub struct Sender {
+        tx: mpsc::Sender<Command>,
+        thread: u32,
+    }
+
+    impl Sender {
+        pub fn send(&self, command: Command) -> Result<()> {
+            self.tx.send(command)?;
+            // SAFETY: posts a message to our own overlay thread.
+            unsafe { PostThreadMessageW(self.thread, WM_APP, 0, 0) };
+            Ok(())
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    pub fn spawn() -> Result<Sender> {
+        let (tx, rx) = mpsc::channel::<Command>();
+        let (ready_tx, ready) = mpsc::channel::<Option<u32>>();
+        std::thread::Builder::new()
+            .name("pokey-overlay".into())
+            .spawn(move || {
+                // SAFETY: Win32 window creation and a message loop on this
+                // thread; handles stay on this thread.
+                unsafe { run(rx, ready_tx) }
+            })?;
+        match ready.recv() {
+            Ok(Some(thread)) => Ok(Sender { tx, thread }),
+            _ => bail!("could not create the overlay windows"),
+        }
+    }
+
+    struct Window {
+        hwnd: HWND,
+        size: (i32, i32),
+        pixels: Option<std::sync::Arc<Vec<u8>>>,
+        shown: bool,
+    }
+
+    unsafe fn run(rx: mpsc::Receiver<Command>, ready: mpsc::Sender<Option<u32>>) {
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = wide("PokeyOverlay");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let mut windows = HashMap::new();
+            for kind in SpriteKind::ALL {
+                let (w, h) = kind.size();
+                let title = wide("Pokey");
+                let hwnd = CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_TOPMOST
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE,
+                    class.as_ptr(),
+                    title.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    w,
+                    h,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    instance,
+                    std::ptr::null(),
+                );
+                if hwnd.is_null() {
+                    let _ = ready.send(None);
+                    return;
+                }
+                windows.insert(
+                    kind,
+                    Window {
+                        hwnd,
+                        size: (w, h),
+                        pixels: None,
+                        shown: false,
+                    },
+                );
+            }
+            let _ = ready.send(Some(GetCurrentThreadId()));
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_APP {
+                    while let Ok(command) = rx.try_recv() {
+                        apply(&mut windows, command);
+                    }
+                    continue;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    unsafe fn apply(windows: &mut HashMap<SpriteKind, Window>, command: Command) {
+        unsafe {
+            match command {
+                Command::Show {
+                    sprite,
+                    x,
+                    y,
+                    pixels,
+                } => {
+                    let Some(window) = windows.get_mut(&sprite) else {
+                        return;
+                    };
+                    let (x, y) = (x.round() as i32, y.round() as i32);
+                    match pixels {
+                        Some(pixels) => {
+                            window.pixels = Some(pixels);
+                            paint(window, x, y);
+                        }
+                        None if window.pixels.is_some() => {
+                            SetWindowPos(
+                                window.hwnd,
+                                HWND_TOPMOST,
+                                x,
+                                y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                        None => return,
+                    }
+                    if !window.shown {
+                        ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
+                        window.shown = true;
+                    }
+                }
+                Command::Hide { sprite } => {
+                    if let Some(window) = windows.get_mut(&sprite)
+                        && window.shown
+                    {
+                        ShowWindow(window.hwnd, SW_HIDE);
+                        window.shown = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts the window's pixels on screen at `x`,`y`.
+    unsafe fn paint(window: &Window, x: i32, y: i32) {
+        let Some(pixels) = window.pixels.as_ref() else {
+            return;
+        };
+        let (w, h) = window.size;
+        if pixels.len() != (w * h * 4) as usize {
+            return;
+        }
+        unsafe {
+            let screen = GetDC(std::ptr::null_mut());
+            let memory = CreateCompatibleDC(screen);
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                memory,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            if !bitmap.is_null() && !bits.is_null() {
+                // Premultiplied BGRA top-down: exactly what the DIB wants.
+                std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+                let old = SelectObject(memory, bitmap);
+                let position = POINT { x, y };
+                let size = SIZE { cx: w, cy: h };
+                let origin = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                UpdateLayeredWindow(
+                    window.hwnd,
+                    screen,
+                    &position,
+                    &size,
+                    memory,
+                    &origin,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                );
+                SelectObject(memory, old);
+                DeleteObject(bitmap);
+            }
+            DeleteDC(memory);
+            ReleaseDC(std::ptr::null_mut(), screen);
+        }
+    }
 }
 
 #[cfg(test)]

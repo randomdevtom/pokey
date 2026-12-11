@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -30,6 +30,8 @@ pub fn send_flick() -> Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
+
+        use anyhow::Context;
         let mut stream = std::os::unix::net::UnixStream::connect(socket_path())
             .context("Pokey is not running")?;
         stream.write_all(b"flick\n")?;
