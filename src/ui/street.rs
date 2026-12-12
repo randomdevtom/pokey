@@ -712,8 +712,8 @@ impl canvas::Program<Message> for Street {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             state.epoch.get_or_insert(*now);
             let mut moving = self.visitor;
-            for slot in 0..3 {
-                moving |= state.seats[slot].follow(self.door(slot), *now);
+            for (slot, track) in state.seats.iter_mut().enumerate() {
+                moving |= track.follow(self.door(slot), *now);
             }
             if self.visitor && !state.visitor {
                 state.seats[1].knock(*now);
@@ -791,11 +791,10 @@ impl canvas::Program<Message> for Street {
         let mid = center(bounds.size(), 1);
         self.draw_door(&mut frame, mid, &self.me, true, false, pose_of(1, &self.me));
         // Words from poked doors, and knocking fingers.
-        for slot in 0..3 {
+        for (slot, track) in state.seats.iter().enumerate() {
             let Some(door) = self.door(slot) else {
                 continue;
             };
-            let track = &state.seats[slot];
             let cx = center(bounds.size(), slot);
             let top = GROUND - door_size(slot == 1).height;
             if let Some(e) = after(track.poked, now).filter(|e| *e < 0.8) {
