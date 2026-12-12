@@ -26,6 +26,19 @@ struct Offer {
     /// Set by the host only: the edge of the receiver's desktop that leads to
     /// the host.
     edge: Option<Edge>,
+    /// Who already sits where on the sender's side (endpoint ids), so both
+    /// sides can see a seat is taken before anyone is replaced. Missing
+    /// from older Pokeys.
+    #[serde(default)]
+    seated: Option<Vec<(Edge, String)>>,
+}
+
+/// Someone already sitting on one of my sides.
+#[derive(Debug, Clone)]
+pub struct Seated {
+    pub edge: Edge,
+    pub id: EndpointId,
+    pub name: String,
 }
 
 fn app_config() -> AppConfig<serde_json::Value> {
@@ -42,6 +55,7 @@ pub async fn host(
     me: &Profile,
     my_id: EndpointId,
     friend_edge: Edge,
+    seated: &[Seated],
     show_code: impl FnOnce(&str),
 ) -> Result<Friend> {
     let mailbox = MailboxConnection::create(app_config(), CODE_WORDS)
@@ -51,12 +65,22 @@ pub async fn host(
     let wormhole = Wormhole::connect(mailbox)
         .await
         .context("pairing failed (wrong code?)")?;
-    let theirs = exchange(wormhole, &offer(me, my_id, Some(friend_edge.mirror()))).await?;
+    let theirs = exchange(
+        wormhole,
+        &offer(me, my_id, Some(friend_edge.mirror()), seated),
+    )
+    .await?;
+    check_seats(friend_edge, seated, &theirs, my_id)?;
     friend_from(theirs, my_id, friend_edge)
 }
 
 /// Joins the pairing started by the friend with `code`.
-pub async fn join(code: &str, me: &Profile, my_id: EndpointId) -> Result<Friend> {
+pub async fn join(
+    code: &str,
+    me: &Profile,
+    my_id: EndpointId,
+    seated: &[Seated],
+) -> Result<Friend> {
     let code: Code = code
         .trim()
         .parse()
@@ -67,21 +91,54 @@ pub async fn join(code: &str, me: &Profile, my_id: EndpointId) -> Result<Friend>
     let wormhole = Wormhole::connect(mailbox)
         .await
         .context("pairing failed (wrong code?)")?;
-    let theirs = exchange(wormhole, &offer(me, my_id, None)).await?;
+    let theirs = exchange(wormhole, &offer(me, my_id, None, seated)).await?;
     let edge = theirs
         .edge
         .context("the other side did not choose an edge")?;
+    check_seats(edge, seated, &theirs, my_id)?;
     friend_from(theirs, my_id, edge)
 }
 
-fn offer(me: &Profile, my_id: EndpointId, edge: Option<Edge>) -> Offer {
+fn offer(me: &Profile, my_id: EndpointId, edge: Option<Edge>, seated: &[Seated]) -> Offer {
     Offer {
         version: PAIRING_VERSION,
         endpoint_id: my_id.to_string(),
         name: me.name.clone(),
         color: me.color,
         edge,
+        seated: Some(seated.iter().map(|s| (s.edge, s.id.to_string())).collect()),
     }
+}
+
+/// Both sides run this on the same facts and reach the same answer, so
+/// either both save the pairing or neither does: the friend would sit at
+/// `edge` on my side and I at its mirror on theirs, and neither seat may
+/// hold someone else.
+fn check_seats(edge: Edge, seated: &[Seated], theirs: &Offer, my_id: EndpointId) -> Result<()> {
+    let their_id = theirs.endpoint_id.as_str();
+    if let Some(taken) = seated
+        .iter()
+        .find(|s| s.edge == edge && s.id.to_string() != their_id)
+    {
+        bail!(
+            "{} would sit on your {edge} side, where {} already is. Move {} to your other side or forget them first, then pair again.",
+            theirs.name,
+            taken.name,
+            taken.name
+        );
+    }
+    let their_seat = edge.mirror();
+    let mine = my_id.to_string();
+    if let Some(list) = &theirs.seated
+        && list.iter().any(|(e, id)| *e == their_seat && *id != mine)
+    {
+        bail!(
+            "You would sit on {}'s {their_seat} side, but someone already sits there. Pair from your other side, or ask {} to make room first.",
+            theirs.name,
+            theirs.name
+        );
+    }
+    Ok(())
 }
 
 async fn exchange(mut wormhole: Wormhole, mine: &Offer) -> Result<Offer> {
@@ -141,13 +198,13 @@ mod tests {
 
         let (code_tx, code_rx) = tokio::sync::oneshot::channel();
         let host = tokio::spawn(async move {
-            host(&host_profile, host_id, Edge::Right, |code| {
+            host(&host_profile, host_id, Edge::Right, &[], |code| {
                 code_tx.send(code.to_string()).unwrap();
             })
             .await
         });
         let code = code_rx.await.unwrap();
-        let joined = join(&code, &join_profile, join_id).await.unwrap();
+        let joined = join(&code, &join_profile, join_id, &[]).await.unwrap();
         let hosted = host.await.unwrap().unwrap();
 
         assert_eq!(hosted.id, join_id);
@@ -156,5 +213,58 @@ mod tests {
         assert_eq!(joined.id, host_id);
         assert_eq!(joined.name, "Host");
         assert_eq!(joined.edge, Edge::Left);
+    }
+
+    fn offer_from(id: EndpointId, name: &str, seated: Option<Vec<(Edge, String)>>) -> Offer {
+        Offer {
+            version: PAIRING_VERSION,
+            endpoint_id: id.to_string(),
+            name: name.into(),
+            color: Color::DEFAULT,
+            edge: None,
+            seated,
+        }
+    }
+
+    #[test]
+    fn nobody_is_pushed_out_of_their_seat() {
+        let me = SecretKey::generate().public();
+        let sam = SecretKey::generate().public();
+        let kim = SecretKey::generate().public();
+        let kims_seat = |edge| Seated {
+            edge,
+            id: kim,
+            name: "Kim".into(),
+        };
+        // Sam would sit on my right, where Kim is.
+        let err = check_seats(
+            Edge::Right,
+            &[kims_seat(Edge::Right)],
+            &offer_from(sam, "Sam", None),
+            me,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("where Kim already is"), "{err}");
+        // My left is free: fine.
+        check_seats(
+            Edge::Left,
+            &[kims_seat(Edge::Right)],
+            &offer_from(sam, "Sam", None),
+            me,
+        )
+        .unwrap();
+        // Sam re-pairing in the seat they already have: fine.
+        let sams_seat = Seated {
+            edge: Edge::Right,
+            id: sam,
+            name: "Sam".into(),
+        };
+        check_seats(Edge::Right, &[sams_seat], &offer_from(sam, "Sam", None), me).unwrap();
+        // I'd sit on Sam's left, where someone else already is.
+        let theirs = offer_from(sam, "Sam", Some(vec![(Edge::Left, kim.to_string())]));
+        let err = check_seats(Edge::Right, &[], &theirs, me).unwrap_err();
+        assert!(err.to_string().contains("Sam's left side"), "{err}");
+        // Older Pokeys don't say who sits where: allowed.
+        check_seats(Edge::Right, &[], &offer_from(sam, "Sam", None), me).unwrap();
     }
 }

@@ -721,11 +721,11 @@ pub async fn run(
                 }
                 Some(Command::StartPairing { edge }) => {
                     pairing = Pairing::Contacting;
-                    pairing_task = Some(spawn_pairing(&endpoint, &config.me, PairWith::Host(edge), &pairing_tx));
+                    pairing_task = Some(spawn_pairing(&endpoint, &config, PairWith::Host(edge), &pairing_tx));
                 }
                 Some(Command::JoinPairing { code }) => {
                     pairing = Pairing::Joining;
-                    pairing_task = Some(spawn_pairing(&endpoint, &config.me, PairWith::Code(code), &pairing_tx));
+                    pairing_task = Some(spawn_pairing(&endpoint, &config, PairWith::Code(code), &pairing_tx));
                 }
                 Some(Command::CancelPairing) => {
                     pairing_task = None;
@@ -1620,11 +1620,12 @@ enum PairWith {
 
 fn spawn_pairing(
     endpoint: &Endpoint,
-    me: &Profile,
+    config: &Config,
     with: PairWith,
     events: &mpsc::UnboundedSender<PairingEvent>,
 ) -> AbortOnDrop<()> {
-    let me = me.clone();
+    let me = config.me.clone();
+    let seated = seated(config);
     let my_id = endpoint.id();
     let events = events.clone();
     AbortOnDrop(tokio::spawn(
@@ -1632,17 +1633,30 @@ fn spawn_pairing(
             let result = match with {
                 PairWith::Host(edge) => {
                     let code_events = events.clone();
-                    pairing::host(&me, my_id, edge, move |code| {
+                    pairing::host(&me, my_id, edge, &seated, move |code| {
                         let _ = code_events.send(PairingEvent::Code(code.to_string()));
                     })
                     .await
                 }
-                PairWith::Code(code) => pairing::join(&code, &me, my_id).await,
+                PairWith::Code(code) => pairing::join(&code, &me, my_id, &seated).await,
             };
             let _ = events.send(PairingEvent::Done(result));
         }
         .in_current_span(),
     ))
+}
+
+/// Who already sits where, for pairing.
+pub fn seated(config: &Config) -> Vec<pairing::Seated> {
+    config
+        .friends
+        .iter()
+        .map(|f| pairing::Seated {
+            edge: f.edge,
+            id: f.id,
+            name: f.name.clone(),
+        })
+        .collect()
 }
 
 /// Applies `change` to the config on disk and in memory. A failed save is

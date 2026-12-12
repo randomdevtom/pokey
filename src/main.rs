@@ -533,7 +533,8 @@ async fn pair(edge: Edge, profile: ProfileArgs) -> Result<()> {
     let me = apply_profile(&store, profile)?;
     let my_id = store.secret_key()?.public();
     println!("Contacting the pairing server…");
-    let friend = pairing::host(&me, my_id, edge, |code| {
+    let seated = app::seated(&store.load_config()?);
+    let friend = pairing::host(&me, my_id, edge, &seated, |code| {
         println!("Your pairing code: {code}");
         println!("Your friend runs: pokey join {code}");
         println!("Waiting for your friend…");
@@ -546,7 +547,8 @@ async fn join(code: &str, profile: ProfileArgs) -> Result<()> {
     let store = Store::default_location()?;
     let me = apply_profile(&store, profile)?;
     let my_id = store.secret_key()?.public();
-    let friend = pairing::join(code, &me, my_id).await?;
+    let seated = app::seated(&store.load_config()?);
+    let friend = pairing::join(code, &me, my_id, &seated).await?;
     finish_pairing(&store, friend)
 }
 
