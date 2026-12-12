@@ -13,7 +13,7 @@ use crate::config::{Color, Edge};
 pub const ALPN: &[u8] = b"pokey/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 1 << 20;
@@ -83,6 +83,12 @@ pub enum Message {
     Gun { on: bool },
     /// Owner → visitor: your shot landed (play the bang too).
     Shot,
+    /// A relay → the next owner, right after `Enter`: the visitor is really
+    /// this person, passing through from further down the row.
+    Relayed { name: String, color: Color },
+    /// Owner → visitor, just before `SendHome { CrossedBack }`: where along
+    /// the edge they crossed back (a relay puts them there).
+    Returning { along: f64 },
 }
 
 /// Input forwarded from the visitor. Keys and buttons are Linux evdev codes
@@ -214,6 +220,11 @@ mod tests {
             Message::LendEnded { id: 3 },
             Message::Gun { on: true },
             Message::Shot,
+            Message::Relayed {
+                name: "Sam".into(),
+                color: Color::DEFAULT,
+            },
+            Message::Returning { along: 0.3 },
             Message::Bubble {
                 along: 0.25,
                 cursor: (0.5, 0.4),

@@ -8,7 +8,7 @@ use pokey::{
     protocol::{HomeReason, Input, Message},
     visit::{
         Emulator,
-        host::{Host, HostEvent, HostSettings, Visitor},
+        host::{Host, HostEvent, HostSettings, HostWatches, Visitor},
     },
 };
 use tokio::sync::{mpsc, watch};
@@ -20,6 +20,7 @@ struct Harness {
     out: mpsc::Receiver<(Edge, Message)>,
     settings: watch::Sender<HostSettings>,
     here: watch::Receiver<bool>,
+    relaying: watch::Receiver<Option<Edge>>,
     desktop: Arc<FakeDesktop>,
 }
 
@@ -35,17 +36,22 @@ fn host(door_open: bool) -> Harness {
                 color: Color::DEFAULT,
             },
         )],
+        open: vec![Edge::Right],
     });
     let (out_tx, out) = mpsc::channel(64);
     let (here_tx, here) = watch::channel(false);
     let (events, events_rx) = mpsc::channel(64);
+    let (relaying_tx, relaying) = watch::channel(None);
     let host = Host::new(
         desktop.clone(),
         Emulator::Fake,
         None,
         settings_rx,
         out_tx,
-        here_tx,
+        HostWatches {
+            visitor_here: here_tx,
+            relaying: relaying_tx,
+        },
         None,
     );
     tokio::spawn(host.run(events_rx));
@@ -54,6 +60,7 @@ fn host(door_open: bool) -> Harness {
         out,
         settings,
         here,
+        relaying,
         desktop,
     }
 }
@@ -79,9 +86,13 @@ impl Harness {
     }
 
     async fn sent_home(&mut self) -> HomeReason {
-        match tokio::time::timeout(TIMEOUT, self.out.recv()).await {
-            Ok(Some((Edge::Right, Message::SendHome { reason }))) => reason,
-            other => panic!("expected SendHome, got {other:?}"),
+        loop {
+            match tokio::time::timeout(TIMEOUT, self.out.recv()).await {
+                Ok(Some((Edge::Right, Message::SendHome { reason }))) => return reason,
+                // Crossing back says where first.
+                Ok(Some((Edge::Right, Message::Returning { .. }))) => {}
+                other => panic!("expected SendHome, got {other:?}"),
+            }
         }
     }
 
@@ -274,4 +285,112 @@ async fn one_visitor_at_a_time() {
         .await
         .unwrap();
     h.wait_here(true).await;
+}
+
+impl Harness {
+    async fn reply(&mut self) -> (Edge, Message) {
+        tokio::time::timeout(TIMEOUT, self.out.recv())
+            .await
+            .expect("a message in time")
+            .expect("host running")
+    }
+}
+
+#[tokio::test]
+async fn a_visitor_walks_through_to_the_next_screen_and_back() {
+    let mut h = host(true);
+    // Sam sits on my left with their door open.
+    h.settings.send_modify(|s| {
+        s.neighbors.push((
+            Edge::Left,
+            Visitor {
+                name: "Sam".into(),
+                color: Color::DEFAULT,
+            },
+        ));
+        s.open.push(Edge::Left);
+    });
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+
+    // Alex walks all the way across my screen and out the left side.
+    h.motion(-5000.0, 0.0).await;
+    let (to, enter) = h.reply().await;
+    assert_eq!(to, Edge::Left);
+    assert!(matches!(enter, Message::Enter { .. }), "got {enter:?}");
+    assert_eq!(
+        h.reply().await,
+        (
+            Edge::Left,
+            Message::Relayed {
+                name: "Alex".into(),
+                color: Color::DEFAULT
+            }
+        )
+    );
+    h.wait_here(false).await;
+    assert_eq!(*h.relaying.borrow(), Some(Edge::Left));
+
+    // Their input goes on to Sam; Sam's bubble comes back to Alex.
+    h.motion(-3.0, 1.0).await;
+    assert_eq!(
+        h.reply().await,
+        (
+            Edge::Left,
+            Message::Input(Input::Motion { dx: -3.0, dy: 1.0 })
+        )
+    );
+    let bubble = Message::Bubble {
+        along: 0.5,
+        cursor: (0.5, 0.5),
+        jpeg: vec![1, 2, 3],
+    };
+    h.events
+        .send(HostEvent::Message(Edge::Left, bubble.clone()))
+        .await
+        .unwrap();
+    assert_eq!(h.reply().await, (Edge::Right, bubble));
+
+    // Alex crosses back from Sam's screen onto mine.
+    for message in [
+        Message::Returning { along: 0.25 },
+        Message::SendHome {
+            reason: HomeReason::CrossedBack,
+        },
+    ] {
+        h.events
+            .send(HostEvent::Message(Edge::Left, message))
+            .await
+            .unwrap();
+    }
+    h.wait_here(true).await;
+    assert_eq!(*h.relaying.borrow(), None);
+
+    // And keeps walking right, home.
+    h.motion(5000.0, 0.0).await;
+    assert_eq!(h.sent_home().await, HomeReason::CrossedBack);
+    h.wait_here(false).await;
+}
+
+#[tokio::test]
+async fn flicked_on_the_next_screen_means_flicked_home() {
+    let mut h = host(true);
+    h.settings.send_modify(|s| s.open.push(Edge::Left));
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    h.motion(-5000.0, 0.0).await;
+    let _enter = h.reply().await;
+    let _relayed = h.reply().await;
+    h.events
+        .send(HostEvent::Message(
+            Edge::Left,
+            Message::SendHome {
+                reason: HomeReason::Flicked,
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(h.sent_home().await, HomeReason::Flicked);
+    assert_eq!(*h.relaying.borrow(), None);
+    assert!(!*h.here.borrow());
 }

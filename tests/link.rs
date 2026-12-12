@@ -7,7 +7,8 @@ use pokey::{
     app::{self, AppState, Command, GuestKind, Visiting},
     config::{Color, Config, Edge, Friend, Profile, Store},
     link::{self, Doorman, FriendTarget, LinkEvent, Local, bind_local_endpoint},
-    protocol::{ALPN, Message},
+    protocol::{ALPN, HomeReason, Input, Message},
+    visit::guest::GuestEvent,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -384,4 +385,149 @@ async fn the_middle_of_a_row_is_connected_both_ways() {
     for cmd in &commands {
         let _ = cmd.send(Command::Quit);
     }
+}
+
+struct RowApp {
+    command: mpsc::UnboundedSender<Command>,
+    state: watch::Receiver<AppState>,
+}
+
+/// Three apps in a row, A | B | C, all doors open. A's visits are driven by
+/// the test.
+async fn three_in_a_row(
+    dir: &std::path::Path,
+) -> (
+    [RowApp; 3],
+    mpsc::Sender<(Edge, Message)>,
+    mpsc::Receiver<(Edge, GuestEvent)>,
+) {
+    let dirs: Vec<_> = ["a", "b", "c"].iter().map(|n| dir.join(n)).collect();
+    let mut endpoints = Vec::new();
+    for d in &dirs {
+        endpoints.push(
+            bind_local_endpoint(Store::at(d).secret_key().unwrap())
+                .await
+                .unwrap(),
+        );
+    }
+    let [(a, a_addr), (b, b_addr), (c, c_addr)] = <[_; 3]>::try_from(endpoints).unwrap();
+    let stores = [
+        row_store(&dirs[0], "A", &[(&b, Edge::Right)]),
+        row_store(&dirs[1], "B", &[(&a, Edge::Left), (&c, Edge::Right)]),
+        row_store(&dirs[2], "C", &[(&b, Edge::Left)]),
+    ];
+    let addrs = vec![a_addr, b_addr, c_addr];
+    let (to_friends_tx, to_friends) = mpsc::channel(64);
+    let (from_friends, from_friends_rx) = mpsc::channel(64);
+    let mut guests = vec![
+        GuestKind::Driven {
+            to_friends,
+            from_friends,
+        },
+        GuestKind::Off,
+        GuestKind::Off,
+    ]
+    .into_iter();
+    let mut apps = Vec::new();
+    for (endpoint, store) in [a, b, c].into_iter().zip(stores) {
+        let (command, cmd_rx) = mpsc::unbounded_channel();
+        let (state_tx, state) = watch::channel(AppState::default());
+        tokio::spawn(app::run(
+            endpoint,
+            store,
+            addrs.clone(),
+            Visiting::fake(guests.next().unwrap()),
+            cmd_rx,
+            state_tx,
+        ));
+        command.send(Command::SetDoor(true)).unwrap();
+        apps.push(RowApp { command, state });
+    }
+    let mut apps = <[RowApp; 3]>::try_from(apps).ok().unwrap();
+    wait_for(&mut apps[1].state, "B to see both doors open", |s| {
+        s.friends.len() == 2 && s.friends.iter().all(|f| f.connected && f.door_open)
+    })
+    .await;
+    wait_for(&mut apps[0].state, "A to see B's door open", |s| {
+        s.friends
+            .first()
+            .is_some_and(|f| f.connected && f.door_open)
+    })
+    .await;
+    (apps, to_friends_tx, from_friends_rx)
+}
+
+async fn next_home(events: &mut mpsc::Receiver<(Edge, GuestEvent)>) -> HomeReason {
+    loop {
+        match tokio::time::timeout(TIMEOUT, events.recv())
+            .await
+            .expect("sent home in time")
+        {
+            Some((Edge::Right, GuestEvent::Home(reason))) => return reason,
+            Some(_) => {}
+            None => panic!("guest events closed"),
+        }
+    }
+}
+
+fn walk(dx: f64) -> (Edge, Message) {
+    (Edge::Right, Message::Input(Input::Motion { dx, dy: 0.0 }))
+}
+
+#[tokio::test]
+async fn a_cursor_walks_down_the_row_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let ([_a, mut b, mut c], to_friends, mut from_friends) = three_in_a_row(dir.path()).await;
+
+    // A crosses onto B's screen…
+    to_friends
+        .send((Edge::Right, Message::Enter { along: 0.5 }))
+        .await
+        .unwrap();
+    wait_for(&mut b.state, "A on B's screen", |s| s.visitor_here).await;
+    // …and walks straight through to C's.
+    to_friends.send(walk(5000.0)).await.unwrap();
+    wait_for(&mut c.state, "A on C's screen", |s| s.visitor_here).await;
+    wait_for(&mut b.state, "A gone from B's screen", |s| !s.visitor_here).await;
+
+    // C's bubble reaches A through B.
+    let bubble = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if let Some((edge, GuestEvent::Bubble { .. })) = from_friends.recv().await {
+                return edge;
+            }
+        }
+    })
+    .await
+    .expect("a bubble from C");
+    assert_eq!(bubble, Edge::Right);
+
+    // Back onto B's screen, then home.
+    to_friends.send(walk(-5000.0)).await.unwrap();
+    wait_for(&mut b.state, "A back on B's screen", |s| s.visitor_here).await;
+    wait_for(&mut c.state, "A gone from C's screen", |s| !s.visitor_here).await;
+    to_friends.send(walk(-5000.0)).await.unwrap();
+    assert_eq!(next_home(&mut from_friends).await, HomeReason::CrossedBack);
+    wait_for(&mut b.state, "A gone from B's screen", |s| !s.visitor_here).await;
+}
+
+#[tokio::test]
+async fn flicked_two_screens_away_lands_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let ([_a, mut b, mut c], to_friends, mut from_friends) = three_in_a_row(dir.path()).await;
+    to_friends
+        .send((Edge::Right, Message::Enter { along: 0.5 }))
+        .await
+        .unwrap();
+    wait_for(&mut b.state, "A on B's screen", |s| s.visitor_here).await;
+    to_friends.send(walk(5000.0)).await.unwrap();
+    wait_for(&mut c.state, "A on C's screen", |s| s.visitor_here).await;
+
+    c.command.send(Command::Flick).unwrap();
+    assert_eq!(next_home(&mut from_friends).await, HomeReason::Flicked);
+    wait_for(&mut c.state, "A gone from C's screen", |s| !s.visitor_here).await;
+    assert!(
+        !b.state.borrow().visitor_here,
+        "A doesn't land on B's screen"
+    );
 }

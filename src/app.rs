@@ -22,7 +22,7 @@ use crate::{
         Emulator,
         bubble::Streamer,
         guest::{self, Colors, Guest, GuestEvent},
-        host::{Host, HostEvent, HostSettings, Visitor},
+        host::{Host, HostEvent, HostSettings, HostWatches, Visitor},
         overlay::Overlay,
         screen::{self, FakeScreen, Screen},
     },
@@ -130,6 +130,12 @@ pub enum GuestKind {
     Scripted,
     /// Never visit.
     Off,
+    /// Visits driven from outside (tests): messages to send to neighbors
+    /// go in, what they send the visitor comes out.
+    Driven {
+        to_friends: mpsc::Receiver<(Edge, Message)>,
+        from_friends: mpsc::Sender<(Edge, GuestEvent)>,
+    },
 }
 
 impl Visiting {
@@ -417,13 +423,17 @@ pub async fn run(
         )),
         ScreenKind::Off => None,
     };
+    let (relaying_tx, mut relaying) = watch::channel::<Option<Edge>>(None);
     let host = Host::new(
         visiting.desktop.clone(),
         visiting.emulator,
         overlay.clone(),
         host_settings_rx,
         out_tx.clone(),
-        visitor_here_tx,
+        HostWatches {
+            visitor_here: visitor_here_tx,
+            relaying: relaying_tx,
+        },
         streamer,
     );
     let host_task = tokio::spawn(host.run(host_rx).in_current_span());
@@ -501,6 +511,28 @@ pub async fn run(
             );
         }
         GuestKind::Off => drop((permit_rx, guest_rx, visiting_tx, flicked_tx, guest_done_tx)),
+        GuestKind::Driven {
+            mut to_friends,
+            from_friends,
+        } => {
+            drop((permit_rx, visiting_tx, flicked_tx, guest_done_tx));
+            let out = out_tx.clone();
+            tokio::spawn(async move {
+                while let Some(message) = to_friends.recv().await {
+                    if out.send(message).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut guest_rx = guest_rx;
+            tokio::spawn(async move {
+                while let Some(event) = guest_rx.recv().await {
+                    if from_friends.send(event).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
     }
     let mut poll = tokio::time::interval(CONFIG_POLL);
     poll.tick().await;
@@ -509,13 +541,20 @@ pub async fn run(
 
     loop {
         neighbors.sort_by_key(|n| n.state.edge);
+        // A neighbor takes one cursor at a time: not mine while I pass a
+        // visitor on to them, and no passing on while I'm out visiting.
+        let passing_to = *relaying.borrow();
         let open_edges: Vec<Edge> = neighbors
             .iter()
             .filter(|n| n.state.connected && n.state.door_open)
             .map(|n| n.state.edge)
+            .filter(|edge| passing_to != Some(*edge))
             .collect();
         permit.send_if_modified(|p| replace(p, open_edges.clone()));
-        let settings = host_settings_for(&config, &neighbors, door_open);
+        let mut settings = host_settings_for(&config, &neighbors, door_open);
+        if *visiting_now.borrow() {
+            settings.open.clear();
+        }
         host_settings.send_if_modified(|s| replace(s, settings));
         colors.send_if_modified(|c| replace(c, colors_for(&config, &neighbors)));
         state.send_replace(AppState {
@@ -663,6 +702,7 @@ pub async fn run(
             }
             Ok(()) = visitor_here.changed() => {}
             Ok(()) = visiting_now.changed() => {}
+            Ok(()) = relaying.changed() => {}
             Ok(()) = flicked.changed() => {}
             Ok(()) = lending_now.changed() => {}
             () = borrowed.tick() => {}
@@ -674,7 +714,17 @@ pub async fn run(
                     continue;
                 };
                 let edge = n.state.edge;
+                // A visitor I'm passing on to them: their replies are the
+                // host's to send back down the row.
+                let relayed = *relaying.borrow() == Some(edge)
+                    && matches!(
+                        event,
+                        LinkEvent::Visit(Message::SendHome { .. } | Message::Bubble { .. } | Message::Shot)
+                    );
                 match &event {
+                    LinkEvent::Visit(message) if relayed => {
+                        let _ = host_tx.send(HostEvent::Message(edge, message.clone())).await;
+                    }
                     LinkEvent::Visit(Message::SendHome { reason }) => {
                         let _ = guest_tx.send((edge, GuestEvent::Home(*reason))).await;
                     }
@@ -1075,6 +1125,11 @@ fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -
     HostSettings {
         door_open,
         effects: !config.effects_off,
+        open: neighbors
+            .iter()
+            .filter(|n| n.state.connected && n.state.door_open)
+            .map(|n| n.state.edge)
+            .collect(),
         neighbors: neighbors
             .iter()
             .map(|n| {
