@@ -164,9 +164,12 @@ Decided 2026-12-12; replaces "one friend" from the first interview.
 
 ## Files
 
-- **Send:** drop a file onto a friend in the row picture, or `pokey send <file>` (to the right neighbor; `--left` for the other side).
-- **Receive:** "Sam sent you photo.png (2 MB)" with **Accept** / **Decline**; accepted files go to `Downloads/Pokey`.
-- Files can be handed on down the row like windows.
+- **Send:** drop a file on the Pokey window and pick a neighbor, or `pokey send <file>` (`--edge left|right` with two neighbors). (iced reports a drop without a position, so the drop opens a "send it to whom?" prompt instead of targeting a seat.)
+- **Receive:** "Sam sent you photo.png (2 MB)" with **Accept** / **Decline**; accepted files go to `Downloads/Pokey` (`POKEY_FILES_DIR` overrides). A new offer opens the Pokey window.
+- Files can be handed on down the row like windows: **Pass to …** forwards the offer, then the chunks. A refusal further down brings the offer back to the one who passed it.
+- Transport: 16 KB chunks on the existing message stream, at most 512 KB ahead of what the receiver has written, so input stays responsive. "Sent" means on the receiver's disk (written to a hidden part file, renamed at the end, never over an existing file).
+- Names from neighbors are sanitized (no folders, hidden files or reserved Windows names).
+- **Block switch:** each neighbor can be kept out individually: they see the door closed, are sent home, get their windows back, and their offers are declined automatically.
 
 ## Preview, take two
 
