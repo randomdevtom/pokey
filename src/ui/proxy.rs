@@ -76,7 +76,7 @@ impl Proxy {
         match bubble::decode(jpeg) {
             Ok(frame) => {
                 let mut rgba = Vec::with_capacity(frame.rgb.len() / 3 * 4);
-                for pixel in frame.rgb.chunks_exact(3) {
+                for pixel in frame.rgb.as_chunks::<3>().0 {
                     rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
                 }
                 let handle = image::Handle::from_rgba(frame.width, frame.height, rgba);
