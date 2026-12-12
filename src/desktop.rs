@@ -323,12 +323,17 @@ pub mod hyprland {
             Ok((number(&pos, "x")?, number(&pos, "y")?))
         }
 
+        /// Moves the cursor: the Lua dispatcher first (Hyprland 0.57+), then
+        /// the older `movecursor`.
         fn warp(&self, x: f64, y: f64) -> Result<()> {
+            let (x, y) = (x.round() as i64, y.round() as i64);
             let reply = self.request(&format!(
-                "dispatch movecursor {} {}",
-                x.round() as i64,
-                y.round() as i64
+                "dispatch hl.dsp.cursor.move({{ x = {x}, y = {y} }})"
             ))?;
+            if reply.trim() == "ok" {
+                return Ok(());
+            }
+            let reply = self.request(&format!("dispatch movecursor {x} {y}"))?;
             if reply.trim() != "ok" {
                 bail!("Hyprland refused to move the cursor: {reply}");
             }
