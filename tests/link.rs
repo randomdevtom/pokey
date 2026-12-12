@@ -6,6 +6,7 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 use pokey::{
     app::{self, AppState, Command, GuestKind, Visiting},
     config::{Color, Config, Edge, Friend, Profile, Store},
+    files::Outcome,
     link::{self, Doorman, FriendTarget, LinkEvent, Local, bind_local_endpoint},
     protocol::{ALPN, HomeReason, Input, Message},
     visit::guest::GuestEvent,
@@ -532,7 +533,8 @@ async fn flicked_two_screens_away_lands_home() {
     );
 }
 
-/// A | B | C, doors open, keeping borrowed windows unseen.
+/// A | B | C, doors open, keeping borrowed windows unseen; each saves
+/// files in `dir/<name>-files`.
 async fn lending_row(dir: &std::path::Path) -> (RowApp, RowApp, RowApp) {
     let dirs: Vec<_> = ["a", "b", "c"].iter().map(|n| dir.join(n)).collect();
     let mut endpoints = Vec::new();
@@ -551,11 +553,12 @@ async fn lending_row(dir: &std::path::Path) -> (RowApp, RowApp, RowApp) {
     ];
     let addrs = vec![a_addr, b_addr, c_addr];
     let mut apps = Vec::new();
-    for (endpoint, store) in [a, b, c].into_iter().zip(stores) {
+    for ((endpoint, store), name) in [a, b, c].into_iter().zip(stores).zip(["a", "b", "c"]) {
         let (command, cmd_rx) = mpsc::unbounded_channel();
         let (state_tx, state) = watch::channel(AppState::default());
         let mut visiting = Visiting::fake(GuestKind::Off);
         visiting.borrowing = app::Borrowing::Keep;
+        visiting.files_dir = dir.join(format!("{name}-files"));
         tokio::spawn(app::run(
             endpoint,
             store,
@@ -636,4 +639,153 @@ async fn a_passed_window_goes_home_when_its_owner_leaves() {
     a.command.send(Command::Quit).unwrap();
     wait_for(&mut c.state, "C's copy gone", |s| s.borrowed == 0).await;
     assert_eq!(b.state.borrow().borrowed, 0);
+}
+
+/// Something big enough to need many chunks, and not all the same byte.
+fn some_bytes(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+#[tokio::test]
+async fn a_file_is_offered_accepted_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, mut b, _c) = lending_row(dir.path()).await;
+    let content = some_bytes(1_300_000);
+    let path = dir.path().join("photo.png");
+    std::fs::write(&path, &content).unwrap();
+
+    a.command
+        .send(Command::SendFile {
+            path: path.clone(),
+            to: None,
+        })
+        .unwrap();
+    wait_for(&mut b.state, "B to get the offer", |s| {
+        s.files.offers.len() == 1
+    })
+    .await;
+    let offer = b.state.borrow().files.offers[0].clone();
+    assert_eq!(offer.name, "photo.png");
+    assert_eq!(offer.size, content.len() as u64);
+    assert_eq!(offer.owner.name, "A");
+    assert!(
+        dir.path().join("b-files").read_dir().is_err(),
+        "nothing saved before yes"
+    );
+
+    b.command.send(Command::AcceptFile(offer.id)).unwrap();
+    wait_for(&mut b.state, "B to save it", |s| {
+        matches!(
+            s.files.recent.first().map(|f| &f.outcome),
+            Some(Outcome::Saved(_))
+        )
+    })
+    .await;
+    let saved = dir.path().join("b-files").join("photo.png");
+    assert_eq!(std::fs::read(&saved).unwrap(), content);
+    let mut a_state = a.state.clone();
+    wait_for(&mut a_state, "A to see it sent", |s| {
+        s.files.recent.first().map(|f| &f.outcome) == Some(&Outcome::Sent)
+    })
+    .await;
+    // No half-written leftovers.
+    let names: Vec<_> = std::fs::read_dir(dir.path().join("b-files"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("photo.png")]);
+}
+
+#[tokio::test]
+async fn a_file_is_passed_down_the_row_and_comes_back_when_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, mut b, mut c) = lending_row(dir.path()).await;
+    let content = some_bytes(200_000);
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, &content).unwrap();
+
+    a.command
+        .send(Command::SendFile {
+            path: path.clone(),
+            to: Some(Edge::Right),
+        })
+        .unwrap();
+    wait_for(&mut b.state, "B to get the offer", |s| {
+        s.files.offers.len() == 1
+    })
+    .await;
+    let id = b.state.borrow().files.offers[0].id;
+
+    // B passes it to C; C says no, so it's B's to decide again.
+    b.command
+        .send(Command::PassFile {
+            id,
+            to: Edge::Right,
+        })
+        .unwrap();
+    wait_for(&mut c.state, "C to get the offer", |s| {
+        s.files.offers.len() == 1
+    })
+    .await;
+    let offer = c.state.borrow().files.offers[0].clone();
+    assert_eq!(offer.owner.name, "A");
+    assert_eq!(offer.via.as_deref(), Some("B"));
+    c.command.send(Command::DeclineFile(offer.id)).unwrap();
+    wait_for(&mut b.state, "the offer back at B", |s| {
+        s.files.offers.len() == 1 && s.files.offers[0].declined_by == Some(Edge::Right)
+    })
+    .await;
+
+    // B passes it again; this time C takes it.
+    let id = b.state.borrow().files.offers[0].id;
+    b.command
+        .send(Command::PassFile {
+            id,
+            to: Edge::Right,
+        })
+        .unwrap();
+    wait_for(&mut c.state, "C to get it again", |s| {
+        s.files.offers.len() == 1
+    })
+    .await;
+    let id = c.state.borrow().files.offers[0].id;
+    c.command.send(Command::AcceptFile(id)).unwrap();
+    wait_for(&mut c.state, "C to save it", |s| {
+        matches!(
+            s.files.recent.first().map(|f| &f.outcome),
+            Some(Outcome::Saved(_))
+        )
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(dir.path().join("c-files").join("notes.txt")).unwrap(),
+        content
+    );
+    assert!(
+        dir.path().join("b-files").read_dir().is_err(),
+        "B kept nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_file_offer_from_a_neighbor_who_leaves_goes_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, mut b, _c) = lending_row(dir.path()).await;
+    let path = dir.path().join("x.bin");
+    std::fs::write(&path, some_bytes(10)).unwrap();
+    a.command
+        .send(Command::SendFile {
+            path,
+            to: Some(Edge::Right),
+        })
+        .unwrap();
+    wait_for(&mut b.state, "B to get the offer", |s| {
+        s.files.offers.len() == 1
+    })
+    .await;
+    a.command.send(Command::Quit).unwrap();
+    wait_for(&mut b.state, "the offer gone", |s| {
+        s.files.offers.is_empty()
+    })
+    .await;
 }

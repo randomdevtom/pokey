@@ -3,7 +3,7 @@
 //!
 //! UIs (window, tray, console) send [`Command`]s and watch [`AppState`].
 
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
@@ -14,6 +14,7 @@ use crate::{
     config::{Color, Config, Edge, Friend, Profile, Store},
     desktop::{self, Desktop, FakeDesktop},
     fake_friend,
+    files::{self, Files, FilesEvent, FilesState},
     lend::{self, Lender, LenderEvent},
     link::{self, AbortOnDrop, Doorman, FriendTarget, LinkEvent, Local},
     pairing,
@@ -54,6 +55,8 @@ pub struct AppState {
     pub lending: usize,
     /// How many of my neighbors' windows are on mine.
     pub borrowed: usize,
+    /// Files offered to me, on their way, and just done.
+    pub files: FilesState,
 }
 
 impl AppState {
@@ -76,6 +79,8 @@ pub struct Visiting {
     pub lending: LendingKind,
     /// What happens to windows my friend lends me.
     pub borrowing: Borrowing,
+    /// Where files I accept are saved.
+    pub files_dir: PathBuf,
 }
 
 pub enum LendingKind {
@@ -154,6 +159,7 @@ impl Visiting {
             screen: ScreenKind::Native,
             lending: LendingKind::Native,
             borrowing: Borrowing::Refuse,
+            files_dir: files::downloads_dir(),
         })
     }
 
@@ -170,6 +176,7 @@ impl Visiting {
                 screen: ScreenKind::Off,
                 lending: LendingKind::Off,
                 borrowing: Borrowing::Refuse,
+                files_dir: files::downloads_dir(),
             }
         })
     }
@@ -184,6 +191,7 @@ impl Visiting {
             screen: ScreenKind::Fake,
             lending: LendingKind::Fake,
             borrowing: Borrowing::Fake,
+            files_dir: std::env::temp_dir().join("pokey-fake-files"),
         }
     }
 }
@@ -278,6 +286,19 @@ pub enum Command {
         id: u32,
         focused: bool,
     },
+    /// Offer a file to the neighbor behind `to` (or the only one).
+    SendFile {
+        path: PathBuf,
+        to: Option<Edge>,
+    },
+    AcceptFile(u32),
+    DeclineFile(u32),
+    /// Hand an offered file on down the row.
+    PassFile {
+        id: u32,
+        to: Edge,
+    },
+    CancelFile(u32),
     Quit,
 }
 
@@ -370,12 +391,14 @@ impl Links {
 struct Parts {
     host: mpsc::Sender<HostEvent>,
     lender: mpsc::Sender<LenderEvent>,
+    files: mpsc::Sender<FilesEvent>,
 }
 
 impl Parts {
     async fn neighbor_gone(&self, edge: Edge, borrowed: &mut Borrowed) {
         let _ = self.host.send(HostEvent::Disconnected(edge)).await;
         let _ = self.lender.send(LenderEvent::ReturnFrom(edge)).await;
+        let _ = self.files.send(FilesEvent::Gone(edge)).await;
         borrowed.clear(Some(edge)).await;
     }
 }
@@ -484,9 +507,24 @@ pub async fn run(
         );
         tokio::spawn(lender.run(lender_rx).in_current_span())
     });
+    // Files: offered, accepted, passed on.
+    let (files_tx, files_rx) = mpsc::channel::<FilesEvent>(256);
+    let (files_state_tx, mut files_state) = watch::channel(FilesState::default());
+    let (file_neighbors, file_neighbors_rx) = watch::channel(Vec::<(Edge, Profile)>::new());
+    let files_task = tokio::spawn(
+        Files::new(
+            out_tx.clone(),
+            visiting.files_dir.clone(),
+            files_state_tx,
+            file_neighbors_rx,
+        )
+        .run(files_rx)
+        .in_current_span(),
+    );
     let parts = Parts {
         host: host_tx.clone(),
         lender: lender_tx.clone(),
+        files: files_tx.clone(),
     };
     let mut borrowed = Borrowed::new(visiting.borrowing, out_tx.clone());
     let (guest_done_tx, guest_done) = tokio::sync::oneshot::channel::<()>();
@@ -591,6 +629,24 @@ pub async fn run(
             flicked: *flicked.borrow(),
             lending: *lending_now.borrow(),
             borrowed: borrowed.count(),
+            files: files_state.borrow().clone(),
+        });
+        file_neighbors.send_if_modified(|n| {
+            replace(
+                n,
+                neighbors
+                    .iter()
+                    .map(|n| {
+                        (
+                            n.state.edge,
+                            Profile {
+                                name: n.state.name.clone(),
+                                color: n.state.color,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
         });
 
         tokio::select! {
@@ -690,6 +746,36 @@ pub async fn run(
                 Some(Command::PassBorrowed { id, to }) => {
                     borrowed.pass_on(id, to, &open_edges).await;
                 }
+                Some(Command::SendFile { path, to }) => {
+                    let connected: Vec<Edge> = neighbors
+                        .iter()
+                        .filter(|n| n.state.connected)
+                        .map(|n| n.state.edge)
+                        .collect();
+                    let to = match to {
+                        Some(edge) => connected.contains(&edge).then_some(edge),
+                        None if connected.len() == 1 => Some(connected[0]),
+                        None => None,
+                    };
+                    match to {
+                        Some(to) => {
+                            let _ = files_tx.send(FilesEvent::Send { path, to }).await;
+                        }
+                        None => info!("send a file to whom? Say which side (nobody connected there, or more than one neighbor)"),
+                    }
+                }
+                Some(Command::AcceptFile(id)) => {
+                    let _ = files_tx.send(FilesEvent::Accept(id)).await;
+                }
+                Some(Command::DeclineFile(id)) => {
+                    let _ = files_tx.send(FilesEvent::Decline(id)).await;
+                }
+                Some(Command::PassFile { id, to }) => {
+                    let _ = files_tx.send(FilesEvent::PassOn { id, to }).await;
+                }
+                Some(Command::CancelFile(id)) => {
+                    let _ = files_tx.send(FilesEvent::Cancel(id)).await;
+                }
                 Some(Command::BorrowedFocus { id, focused }) => {
                     if focused {
                         borrowed.focused = Some(id);
@@ -737,6 +823,7 @@ pub async fn run(
             Ok(()) = relaying.changed() => {}
             Ok(()) = flicked.changed() => {}
             Ok(()) = lending_now.changed() => {}
+            Ok(()) = files_state.changed() => {}
             () = borrowed.tick() => {}
             Some((id, generation, event)) = link_events.recv() => {
                 let Some(n) = neighbors
@@ -795,6 +882,17 @@ pub async fn run(
                         let owner = (n.state.name.clone(), n.state.color);
                         borrowed.on_message(edge, message.clone(), door_open, owner).await;
                     }
+                    LinkEvent::Visit(
+                        message @ (Message::FileOffer { .. }
+                        | Message::FileAnswer { .. }
+                        | Message::FileChunk { .. }
+                        | Message::FileAck { .. }
+                        | Message::FileDone { .. }
+                        | Message::FileCancel { .. }
+                        | Message::FileStop { .. }),
+                    ) => {
+                        let _ = files_tx.send(FilesEvent::FromFriend(edge, message.clone())).await;
+                    }
                     LinkEvent::FriendDoor { open: false } => {
                         let _ = lender_tx.send(LenderEvent::ReturnFrom(edge)).await;
                     }
@@ -804,6 +902,7 @@ pub async fn run(
                     LinkEvent::Disconnected => {
                         let _ = host_tx.send(HostEvent::Disconnected(edge)).await;
                         let _ = lender_tx.send(LenderEvent::ReturnFrom(edge)).await;
+                        let _ = files_tx.send(FilesEvent::Gone(edge)).await;
                         borrowed.clear(Some(edge)).await;
                     }
                     _ => {}
@@ -878,10 +977,12 @@ pub async fn run(
         host_settings,
         colors,
         lender_tx,
+        files_tx,
         parts,
     ));
     let stop = async {
         let _ = host_task.await;
+        let _ = files_task.await;
         let _ = guest_done.await;
         if let Some(lender) = lender_task {
             let _ = lender.await;

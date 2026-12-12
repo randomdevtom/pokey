@@ -12,7 +12,9 @@ use iced::{
     font::Weight,
     futures::{StreamExt, stream},
     theme::Palette,
-    widget::{button, column, container, row, scrollable, space, text, text_input, toggler},
+    widget::{
+        button, column, container, progress_bar, row, scrollable, space, text, text_input, toggler,
+    },
     window,
 };
 use tokio::sync::{mpsc, watch};
@@ -20,6 +22,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{
     app::{AppState, Command, FriendState, Pairing, ProxyEvent},
     config::{Color, Edge, Profile},
+    files::{Direction, Outcome, size_text},
 };
 
 /// Channels between the window and the running app.
@@ -154,6 +157,8 @@ struct Ui {
     proxies: HashMap<window::Id, proxy::Proxy>,
     /// Lent window id to its proxy window.
     proxy_windows: HashMap<u32, window::Id>,
+    /// A file dropped on the window, waiting for "send it to whom?".
+    dropped: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +197,16 @@ enum Message {
         id: u32,
         to: Edge,
     },
+    SendDropped(Edge),
+    ForgetDropped,
+    AcceptFile(u32),
+    DeclineFile(u32),
+    PassFile {
+        id: u32,
+        to: Edge,
+    },
+    CancelFile(u32),
+    ShowFile(std::path::PathBuf),
 }
 
 impl Ui {
@@ -209,6 +224,7 @@ impl Ui {
             confirm_forget: None,
             proxies: HashMap::new(),
             proxy_windows: HashMap::new(),
+            dropped: None,
         };
 
         let states = stream::unfold(handles.state, |mut state| async move {
@@ -278,7 +294,16 @@ impl Ui {
                 {
                     self.confirm_forget = None;
                 }
+                // Someone offers me a file: show the window so I see it.
+                let new_offer = state
+                    .files
+                    .offers
+                    .iter()
+                    .any(|o| !self.state.files.offers.iter().any(|old| old.id == o.id));
                 self.state = state;
+                if new_offer {
+                    return Task::done(Message::OpenWindow);
+                }
             }
             Message::CoreStopped => return iced::exit(),
             Message::OpenWindow => {
@@ -292,6 +317,22 @@ impl Ui {
             Message::WindowOpened => {}
             Message::Proxy(event) => return self.on_proxy(event),
             Message::PassBorrowed { id, to } => self.send(Command::PassBorrowed { id, to }),
+            Message::SendDropped(to) => {
+                if let Some(path) = self.dropped.take() {
+                    self.send(Command::SendFile { path, to: Some(to) });
+                }
+            }
+            Message::ForgetDropped => self.dropped = None,
+            Message::AcceptFile(id) => self.send(Command::AcceptFile(id)),
+            Message::DeclineFile(id) => self.send(Command::DeclineFile(id)),
+            Message::PassFile { id, to } => self.send(Command::PassFile { id, to }),
+            Message::CancelFile(id) => self.send(Command::CancelFile(id)),
+            Message::ShowFile(path) => show_in_folder(&path),
+            Message::Event(window, Event::Window(window::Event::FileDropped(path)))
+                if Some(window) == self.window =>
+            {
+                self.dropped = Some(path);
+            }
             Message::Event(window, event) => {
                 if let Some(proxy) = self.proxies.get_mut(&window) {
                     for command in proxy.on_event(&event) {
@@ -374,7 +415,10 @@ impl Ui {
                 Event::Mouse(_)
                 | Event::Keyboard(_)
                 | Event::Window(
-                    window::Event::Resized(_) | window::Event::Focused | window::Event::Unfocused,
+                    window::Event::Resized(_)
+                    | window::Event::Focused
+                    | window::Event::Unfocused
+                    | window::Event::FileDropped(_),
                 ) => Some(Message::Event(window, event)),
                 _ => None,
             }),
@@ -435,10 +479,14 @@ impl Ui {
             };
             return proxy.view(open(Edge::Left), open(Edge::Right));
         }
-        let mut content = column![header(), self.row_card(), self.door_card()]
+        let mut content = column![header(), self.row_card()]
             .spacing(16)
             .padding(24)
             .max_width(600);
+        if let Some(files) = self.files_card() {
+            content = content.push(files);
+        }
+        content = content.push(self.door_card());
         let pairing_busy = !matches!(self.state.pairing, Pairing::Idle);
         if let Some(edge) = self.adding.or(pairing_busy.then_some(Edge::Right)) {
             content = content.push(self.pairing_card(edge));
@@ -447,6 +495,187 @@ impl Ui {
         }
         content = content.push(self.me_card()).push(shortcuts_card());
         scrollable(container(content).center_x(Length::Fill)).into()
+    }
+
+    /// Files: a dropped one to send, offers to answer, transfers going,
+    /// and what just finished. Nothing to show: no card.
+    fn files_card(&self) -> Option<Element<'_, Message>> {
+        let files = &self.state.files;
+        if self.dropped.is_none()
+            && files.offers.is_empty()
+            && files.transfers.is_empty()
+            && files.recent.is_empty()
+        {
+            return None;
+        }
+        let connected = |edge: Edge| self.state.friend_on(edge).filter(|f| f.connected);
+        let mut body = column![section_title("Files")].spacing(12);
+
+        if let Some(path) = &self.dropped {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let size = std::fs::metadata(path)
+                .map(|m| format!(" ({})", size_text(m.len())))
+                .unwrap_or_default();
+            let mut choices = row![].spacing(8);
+            for edge in [Edge::Left, Edge::Right] {
+                if let Some(friend) = connected(edge) {
+                    let label = match edge {
+                        Edge::Left => format!("← {}", friend.name),
+                        _ => format!("{} →", friend.name),
+                    };
+                    choices = choices.push(
+                        button(text(label).size(14))
+                            .padding([8, 14])
+                            .style(primary_button)
+                            .on_press(Message::SendDropped(edge)),
+                    );
+                }
+            }
+            let nobody = connected(Edge::Left).is_none() && connected(Edge::Right).is_none();
+            choices = choices.push(
+                button(text("Cancel").size(14))
+                    .padding([8, 14])
+                    .style(secondary_button)
+                    .on_press(Message::ForgetDropped),
+            );
+            let mut ask = column![text(format!("Send {name}{size} to:")).size(15)].spacing(8);
+            if nobody {
+                ask = ask.push(text("Nobody is connected right now.").size(13).color(MUTED));
+            }
+            body = body.push(ask.push(choices));
+        }
+
+        for offer in &files.offers {
+            let who = match &offer.via {
+                Some(via) => format!("{}'s file, passed on by {via}", offer.owner.name),
+                None => format!("{} sent you a file", offer.owner.name),
+            };
+            let mut buttons = row![
+                button(text("Accept").size(14))
+                    .padding([8, 14])
+                    .style(primary_button)
+                    .on_press(Message::AcceptFile(offer.id)),
+                button(text("Decline").size(14))
+                    .padding([8, 14])
+                    .style(secondary_button)
+                    .on_press(Message::DeclineFile(offer.id)),
+            ]
+            .spacing(8);
+            let onward = offer.from.mirror();
+            if let Some(next) = connected(onward) {
+                let label = match onward {
+                    Edge::Left => format!("← Pass to {}", next.name),
+                    _ => format!("Pass to {} →", next.name),
+                };
+                buttons = buttons.push(
+                    button(text(label).size(14))
+                        .padding([8, 14])
+                        .style(secondary_button)
+                        .on_press(Message::PassFile {
+                            id: offer.id,
+                            to: onward,
+                        }),
+                );
+            }
+            let mut item = column![
+                row![
+                    dot(to_iced(offer.owner.color), 10.0),
+                    text(who).size(13).color(MUTED)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(format!("{} ({})", offer.name, size_text(offer.size)))
+                    .size(16)
+                    .font(BOLD),
+            ]
+            .spacing(4);
+            if let Some(edge) = offer.declined_by
+                && let Some(friend) = self.state.friend_on(edge)
+            {
+                item = item.push(
+                    text(format!("{} said no thanks.", friend.name))
+                        .size(13)
+                        .color(YELLOW),
+                );
+            }
+            body = body.push(item.push(buttons));
+        }
+
+        for transfer in &files.transfers {
+            let verb = match (transfer.direction, transfer.waiting) {
+                (Direction::Sending, true) => "Waiting for a yes",
+                (Direction::Sending, false) => "Sending",
+                (Direction::Receiving, _) => "Receiving",
+                (Direction::Passing, true) => "Passed on, waiting for a yes",
+                (Direction::Passing, false) => "Passing on",
+            };
+            let fraction = if transfer.size == 0 {
+                1.0
+            } else {
+                transfer.done as f32 / transfer.size as f32
+            };
+            body = body.push(
+                column![
+                    row![
+                        text(format!("{verb}: {}", transfer.name)).size(14),
+                        space::horizontal(),
+                        text(format!(
+                            "{} of {}",
+                            size_text(transfer.done),
+                            size_text(transfer.size)
+                        ))
+                        .size(12)
+                        .color(MUTED),
+                        button(text("Stop").size(12))
+                            .padding([4, 10])
+                            .style(secondary_button)
+                            .on_press(Message::CancelFile(transfer.id)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    progress_bar(0.0..=1.0, fraction).girth(6),
+                ]
+                .spacing(6),
+            );
+        }
+
+        for finished in &files.recent {
+            let (label, color) = match &finished.outcome {
+                Outcome::Saved(_) => ("Saved", GREEN),
+                Outcome::Sent => ("Sent", GREEN),
+                Outcome::Declined => ("Declined", YELLOW),
+                Outcome::Failed(_) => ("Didn't make it", RED),
+            };
+            let mut line = row![
+                text(label).size(13).color(color),
+                text(finished.name.clone()).size(13),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if let Outcome::Failed(why) = &finished.outcome {
+                line = line.push(text(format!("({why})")).size(12).color(MUTED));
+            }
+            if let Outcome::Saved(path) = &finished.outcome {
+                line = line.push(space::horizontal()).push(
+                    button(text("Show").size(12))
+                        .padding([4, 10])
+                        .style(secondary_button)
+                        .on_press(Message::ShowFile(path.clone())),
+                );
+            }
+            body = body.push(line);
+        }
+        if self.dropped.is_none() {
+            body = body.push(
+                text("Drop a file on this window to send it.")
+                    .size(12)
+                    .color(MUTED),
+            );
+        }
+        Some(card(body))
     }
 
     /// The neighbor whose details show: the one picked, else the first.
@@ -1206,5 +1435,21 @@ fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
         },
         placeholder: MUTED,
         ..base
+    }
+}
+
+/// Opens the folder holding `path`, with the file picked where the system
+/// can.
+fn show_in_folder(path: &std::path::Path) {
+    #[cfg(windows)]
+    let spawned = std::process::Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+    #[cfg(not(windows))]
+    let spawned = std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn();
+    if let Err(e) = spawned {
+        tracing::warn!("could not open the folder: {e}");
     }
 }

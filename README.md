@@ -101,6 +101,12 @@ The connection is peer-to-peer and end-to-end encrypted.
 - Closing it sends it back. It never closes the app. It also comes home when you click **Bring back**, when either door closes, or when you disconnect.
 - **Pass it on:** a borrowed window has a bar with **Pass to …** and **Give back** buttons. Press `Ctrl+Alt+S` on it to hand it on down the row (or back, at the end of the row). Closing a passed window hands it back one step.
 
+### Share files
+
+- Drop a file on the Pokey window and pick who gets it, or run `pokey send <file>` (`--edge left` or `--edge right` when you have two neighbors).
+- They see "Sam sent you photo.png (2 MB)" with **Accept** and **Decline**; nothing moves until they accept. Accepted files go to `Downloads/Pokey`.
+- Or **Pass it on** to the next neighbor down the row. If they decline, it comes back to you to decide again.
+
 ## Consent and control
 
 Pokey gives another person access to your computer, so control stays with the owner:
@@ -119,7 +125,7 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [x] Lending windows from Hyprland, with highlight border (`Ctrl+Alt+S`)
 - [x] Gun cursor, bullet holes and Allow effects (`Ctrl+Alt+G`)
 - [x] Row mode: a neighbor on each side, cursors walk down the row, windows passed hand to hand
-- [ ] File sharing down the row
+- [x] File sharing, passed down the row
 - [ ] Lending windows from Windows
 - [ ] Drag a window off the screen to lend it
 - [x] Windows `.exe` build

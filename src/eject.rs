@@ -65,6 +65,42 @@ pub fn send_bring_back() -> Result<()> {
 }
 
 /// Sends one command line to the running Pokey.
+/// Asks the running Pokey to offer a file (`pokey send`).
+pub fn send_file(path: &std::path::Path, edge: Option<Edge>) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    anyhow::ensure!(path.is_file(), "{} is not a file", path.display());
+    let path = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("the file's path is not valid text"))?;
+    anyhow::ensure!(
+        !path.contains('\n'),
+        "the file's path has a line break in it"
+    );
+    let side = match edge {
+        Some(Edge::Left) => "left",
+        Some(Edge::Right) => "right",
+        _ => "any",
+    };
+    send(&format!("send {side} {path}"))
+}
+
+/// `send <left|right|any> <path>` from the socket.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_send(line: &str) -> Option<Command> {
+    let rest = line.strip_prefix("send ")?;
+    let (side, path) = rest.split_once(' ')?;
+    let to = match side {
+        "left" => Some(Edge::Left),
+        "right" => Some(Edge::Right),
+        "any" => None,
+        _ => return None,
+    };
+    Some(Command::SendFile {
+        path: path.into(),
+        to,
+    })
+}
+
 pub fn send(command: &str) -> Result<()> {
     #[cfg(unix)]
     {
@@ -169,6 +205,11 @@ mod platform {
                         }
                         "bring-back" => {
                             let _ = commands.send(Command::ReturnLent);
+                        }
+                        other if other.starts_with("send ") => {
+                            if let Some(command) = parse_send(other) {
+                                let _ = commands.send(command);
+                            }
                         }
                         other => debug!("unknown command on the socket: {other:?}"),
                     }

@@ -13,7 +13,7 @@ use crate::config::{Color, Edge, Profile};
 pub const ALPN: &[u8] = b"pokey/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 1 << 20;
@@ -92,6 +92,26 @@ pub enum Message {
     /// Owner → visitor, just before `SendHome { CrossedBack }`: where along
     /// the edge they crossed back (a relay puts them there).
     Returning { along: f64 },
+    /// Sender → receiver: may I send you this file? `by` is whose it really
+    /// is, when it is being passed on down the row.
+    FileOffer {
+        id: u32,
+        name: String,
+        size: u64,
+        by: Option<Profile>,
+    },
+    /// Receiver → sender: yes (send it) or no.
+    FileAnswer { id: u32, accept: bool },
+    /// Sender → receiver: the next piece of the file.
+    FileChunk { id: u32, data: Vec<u8> },
+    /// Receiver → sender: this many bytes are safely written (or passed on).
+    FileAck { id: u32, received: u64 },
+    /// Sender → receiver: that was all of it.
+    FileDone { id: u32 },
+    /// Sender → receiver: I gave up sending it.
+    FileCancel { id: u32 },
+    /// Receiver → sender: stop sending it.
+    FileStop { id: u32 },
 }
 
 /// Input forwarded from the visitor. Keys and buttons are Linux evdev codes
@@ -238,6 +258,24 @@ mod tests {
                 color: Color::DEFAULT,
             },
             Message::Returning { along: 0.3 },
+            Message::FileOffer {
+                id: 2,
+                name: "photo.png".into(),
+                size: 2_000_000,
+                by: None,
+            },
+            Message::FileAnswer {
+                id: 2,
+                accept: true,
+            },
+            Message::FileChunk {
+                id: 2,
+                data: vec![1, 2, 3],
+            },
+            Message::FileAck { id: 2, received: 3 },
+            Message::FileDone { id: 2 },
+            Message::FileCancel { id: 2 },
+            Message::FileStop { id: 2 },
             Message::Bubble {
                 along: 0.25,
                 cursor: (0.5, 0.4),

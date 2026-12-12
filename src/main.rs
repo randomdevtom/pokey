@@ -74,6 +74,13 @@ enum Cmd {
         #[arg(long)]
         edge: Option<Edge>,
     },
+    /// Offer a file to a neighbor (they accept or decline it in Pokey).
+    Send {
+        file: std::path::PathBuf,
+        /// Which neighbor; needed when you have one on each side.
+        #[arg(long)]
+        edge: Option<Edge>,
+    },
     /// Flick your visitor off your screen (what Ctrl+Alt+Q runs).
     Flick,
     /// Lend the focused window (what Ctrl+Alt+S runs): to the neighbor
@@ -128,6 +135,11 @@ fn main() -> Result<()> {
         Some(Cmd::Join { code, profile }) => runtime.block_on(join(&code, profile)),
         Some(Cmd::Status) => status(),
         Some(Cmd::Flick) => pokey::eject::send_flick(),
+        Some(Cmd::Send { file, edge }) => {
+            pokey::eject::send_file(&file, edge)?;
+            println!("Offered {}. They accept it in Pokey.", file.display());
+            Ok(())
+        }
         Some(Cmd::Lend { edge }) => pokey::eject::send_lend(edge),
         Some(Cmd::BringBack) => pokey::eject::send_bring_back(),
         Some(Cmd::Door { state }) => pokey::eject::send_door(matches!(state, DoorState::Open)),

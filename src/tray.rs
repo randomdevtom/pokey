@@ -36,6 +36,15 @@ impl PokeyTray {
         if state.visitor_here {
             lines.push("Someone is on your screen (Ctrl+Alt+Q flicks)".into());
         }
+        for offer in &state.files.offers {
+            lines.push(format!(
+                "{} offers you {} (open Pokey to answer)",
+                offer.owner.name, offer.name
+            ));
+        }
+        if !state.files.transfers.is_empty() {
+            lines.push(format!("Files on the way: {}", state.files.transfers.len()));
+        }
         for f in &state.friends {
             let side = match f.edge {
                 crate::config::Edge::Left => "left",

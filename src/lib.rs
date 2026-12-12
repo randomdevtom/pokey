@@ -7,6 +7,7 @@ pub mod config;
 pub mod desktop;
 pub mod eject;
 pub mod fake_friend;
+pub mod files;
 pub mod icon;
 pub mod keys;
 pub mod lend;

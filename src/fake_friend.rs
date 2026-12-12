@@ -123,6 +123,8 @@ async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Rece
     let mut seen_door = None;
     let mut next_lend: Option<tokio::time::Instant> = None;
     let mut was_lending = false;
+    let mut offered_file = false;
+    let mut accepted = std::collections::HashSet::new();
     loop {
         let lend_at = next_lend;
         tokio::select! {
@@ -140,11 +142,28 @@ async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Rece
                 if changed.is_err() {
                     return;
                 }
-                let (your_door, lending) = {
+                let (your_door, lending, offers) = {
                     let now = state.borrow_and_update();
                     let door = now.friends.first().filter(|f| f.connected).map(|f| f.door_open);
-                    (door, now.lending > 0)
+                    let offers: Vec<u32> = now.files.offers.iter().map(|o| o.id).collect();
+                    (door, now.lending > 0, offers)
                 };
+                // Files you send are always welcome.
+                for id in offers {
+                    if accepted.insert(id) {
+                        info!("fake friend accepts your file");
+                        let _ = commands.send(Command::AcceptFile(id));
+                    }
+                }
+                // Once connected, they send you a little note.
+                if your_door.is_some() && !offered_file {
+                    offered_file = true;
+                    let note = std::env::temp_dir().join("hello-from-fake-friend.txt");
+                    if std::fs::write(&note, "Hi! This file came from the fake friend.\n").is_ok() {
+                        info!("fake friend offers you a file");
+                        let _ = commands.send(Command::SendFile { path: note, to: None });
+                    }
+                }
                 let now = tokio::time::Instant::now();
                 if was_lending && !lending {
                     next_lend = Some(now + LEND_AGAIN);
