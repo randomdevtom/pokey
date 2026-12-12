@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/randomdevtom/pokey/main/install.sh 
 irm https://raw.githubusercontent.com/randomdevtom/pokey/main/install.ps1 | iex
 ```
 
-Both download the latest release, check its SHA-256 checksum and install for your user only, with no admin rights. Pokey goes into your app launcher or Start menu and onto your `PATH`. Run the same command again to update.
+Both download the latest release, check its SHA-256 checksum and install for your user only, with no admin rights. Pokey goes into your app launcher or Start menu and onto your `PATH`. Run the same command again to update: a running Pokey is stopped (bringing lent windows home) and started again on the new version.
 
 To uninstall:
 - Linux: `rm ~/.local/bin/pokey ~/.local/share/applications/pokey.desktop`
@@ -34,7 +34,7 @@ To uninstall:
 
 Your settings stay in `~/.config/pokey` or `%APPDATA%\pokey`, next to `pokey.log`.
 
-After that, Pokey **updates itself**: it checks for a new release when it starts and every 6 hours, checks the download against the release's checksum, and restarts into it when nothing is going on (no visit, no lent windows). You and your friend need the same version, so leave this on; it can be turned off in the **You** card. `pokey update` installs the latest release right away. (Pokey 0.2.0 and older can't update themselves: run the install command once more.)
+After that, Pokey **updates itself**: it checks for a new release when it starts and every 6 hours, checks the download against the release's checksum, and restarts into it when nothing is going on (no visit, no lent windows, no file on its way). Everyone in a row needs the same version, so leave this on: when a neighbor turns out to be newer, Pokey checks for it within minutes; it can be turned off in the **You** card. `pokey update` installs the latest release right away. (Pokey 0.2.0 and older can't update themselves: run the install command once more.)
 
 ## Try it
 
@@ -104,7 +104,7 @@ The connection is peer-to-peer and end-to-end encrypted.
 ### Share files
 
 - Click **Send a file…** (or drop a file on the Pokey window) and pick who gets it, or run `pokey send <file>` (`--edge left` or `--edge right` when you have two neighbors).
-- They see "Sam sent you photo.png (2 MB)" with **Accept** and **Decline**; nothing moves until they accept. Accepted files go to `Downloads/Pokey`.
+- They get a desktop notification and see "Sam sent you photo.png (2 MB)" with **Accept** and **Decline**; nothing moves until they accept. Accepted files go to `Downloads/Pokey`, exactly the size that was offered.
 - Or **Pass it on** to the next neighbor down the row. If they decline, it comes back to you to decide again.
 
 ## Consent and control
