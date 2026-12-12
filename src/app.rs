@@ -93,6 +93,8 @@ pub enum Borrowing {
     Refuse,
     /// The simulated friend: keeps them a few seconds, then sends them back.
     Fake,
+    /// Keeps them, unseen, until told otherwise (tests).
+    Keep,
 }
 
 /// Core → Pokey window: what to do with my friend's lent windows.
@@ -102,8 +104,11 @@ pub enum ProxyEvent {
         id: u32,
         title: String,
         size: (u32, u32),
+        /// Whose it is, as shown ("Sam", or "Sam via Kim").
         owner: String,
         color: Color,
+        /// The edge leading to whoever lent it to me.
+        from: Edge,
     },
     Frame {
         id: u32,
@@ -261,6 +266,18 @@ pub enum Command {
     BorrowedClosed {
         id: u32,
     },
+    /// Hand a neighbor's window on to the neighbor behind `to` (toward
+    /// whoever lent it: give it back).
+    PassBorrowed {
+        id: u32,
+        to: Edge,
+    },
+    /// A proxy window gained or lost focus (Ctrl+Alt+S passes the focused
+    /// one on).
+    BorrowedFocus {
+        id: u32,
+        focused: bool,
+    },
     Quit,
 }
 
@@ -359,7 +376,7 @@ impl Parts {
     async fn neighbor_gone(&self, edge: Edge, borrowed: &mut Borrowed) {
         let _ = self.host.send(HostEvent::Disconnected(edge)).await;
         let _ = self.lender.send(LenderEvent::ReturnFrom(edge)).await;
-        borrowed.clear(Some(edge));
+        borrowed.clear(Some(edge)).await;
     }
 }
 
@@ -548,9 +565,13 @@ pub async fn run(
             .iter()
             .filter(|n| n.state.connected && n.state.door_open)
             .map(|n| n.state.edge)
+            .collect();
+        let crossable: Vec<Edge> = open_edges
+            .iter()
+            .copied()
             .filter(|edge| passing_to != Some(*edge))
             .collect();
-        permit.send_if_modified(|p| replace(p, open_edges.clone()));
+        permit.send_if_modified(|p| replace(p, crossable));
         let mut settings = host_settings_for(&config, &neighbors, door_open);
         if *visiting_now.borrow() {
             settings.open.clear();
@@ -633,6 +654,7 @@ pub async fn run(
                 Some(Command::Flick) => {
                     let _ = host_tx.send(HostEvent::Flick).await;
                 }
+                Some(Command::Lend(to)) if borrowed.pass_focused(to, &open_edges).await => {}
                 Some(Command::Lend(to)) => {
                     let candidates: Vec<Edge> = match to {
                         Some(edge) => open_edges.iter().copied().filter(|e| *e == edge).collect(),
@@ -665,6 +687,16 @@ pub async fn run(
                     }
                 }
                 Some(Command::BorrowedClosed { id }) => borrowed.give_back(id).await,
+                Some(Command::PassBorrowed { id, to }) => {
+                    borrowed.pass_on(id, to, &open_edges).await;
+                }
+                Some(Command::BorrowedFocus { id, focused }) => {
+                    if focused {
+                        borrowed.focused = Some(id);
+                    } else if borrowed.focused == Some(id) {
+                        borrowed.focused = None;
+                    }
+                }
                 Some(Command::ForgetFriend(edge)) => {
                     if let Some(n) = neighbors.iter().find(|n| n.state.edge == edge) {
                         info!(friend = %n.state.name, "forgetting friend");
@@ -744,12 +776,16 @@ pub async fn run(
                         ));
                     }
                     LinkEvent::Visit(
-                        message @ (Message::LendInput { .. }
-                        | Message::LendResize { .. }
-                        | Message::LendFrameAck { .. }
-                        | Message::LendReturn { .. }),
+                        message @ (Message::LendInput { id, .. }
+                        | Message::LendResize { id, .. }
+                        | Message::LendFrameAck { id }
+                        | Message::LendReturn { id }),
                     ) => {
-                        let _ = lender_tx.send(LenderEvent::FromFriend(edge, message.clone())).await;
+                        if id & PASSED != 0 {
+                            borrowed.on_reply(edge, message.clone()).await;
+                        } else {
+                            let _ = lender_tx.send(LenderEvent::FromFriend(edge, message.clone())).await;
+                        }
                     }
                     LinkEvent::Visit(
                         message @ (Message::Lend { .. }
@@ -768,7 +804,7 @@ pub async fn run(
                     LinkEvent::Disconnected => {
                         let _ = host_tx.send(HostEvent::Disconnected(edge)).await;
                         let _ = lender_tx.send(LenderEvent::ReturnFrom(edge)).await;
-                        borrowed.clear(Some(edge));
+                        borrowed.clear(Some(edge)).await;
                     }
                     _ => {}
                 }
@@ -831,8 +867,10 @@ pub async fn run(
         }
     }
 
-    // Closing the channels lets the guest give the cursor back and the host
-    // release anything the visitor holds.
+    // Neighbors' windows go back (or on home, if I was passing them).
+    borrowed.give_all_back().await;
+    // Closing the channels lets the guest give the cursor back, the host
+    // release anything the visitor holds, and my lent windows come home.
     drop((
         permit,
         host_tx,
@@ -854,6 +892,22 @@ pub async fn run(
         .is_err()
     {
         warn!("visiting did not stop in time");
+    }
+    // What they said on the way out goes to the neighbors; then each link
+    // says goodbye.
+    while let Ok((edge, message)) = out_rx.try_recv() {
+        if let Some(n) = neighbors.iter().find(|n| n.state.edge == edge) {
+            let _ = n.out.try_send(message);
+        }
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    let mut links = Vec::new();
+    for Neighbor { local, _link, .. } in neighbors {
+        drop(local);
+        links.push(_link);
+    }
+    for link in &mut links {
+        let _ = tokio::time::timeout_at(deadline, &mut link.0).await;
     }
     Ok(())
 }
@@ -915,16 +969,37 @@ struct BorrowedWindow {
     from: Edge,
     /// Its id on their side.
     remote: u32,
+    title: String,
+    size: (u32, u32),
+    /// Whose window it really is (maybe further down the row).
+    owner: Profile,
     /// For the fake friend: when to give it back.
     back: Option<tokio::time::Instant>,
 }
+
+/// A neighbor's window I handed on to my other neighbor: I pass its frames
+/// along, and their input back.
+struct PassedWindow {
+    window: BorrowedWindow,
+    /// Who has it now.
+    to: Edge,
+    /// Its id between me and them.
+    id: u32,
+}
+
+/// Ids of windows I pass on have this bit set, so they can't be mistaken
+/// for my own lent windows.
+const PASSED: u32 = 1 << 31;
 
 /// Windows my neighbors lent me.
 struct Borrowed {
     kind: Borrowing,
     out: Outbox,
     windows: Vec<BorrowedWindow>,
+    passed: Vec<PassedWindow>,
     next_local: u32,
+    /// The proxy window with focus, if any.
+    focused: Option<u32>,
 }
 
 impl Borrowed {
@@ -933,7 +1008,9 @@ impl Borrowed {
             kind,
             out,
             windows: Vec::new(),
+            passed: Vec::new(),
             next_local: 1,
+            focused: None,
         }
     }
 
@@ -958,22 +1035,99 @@ impl Borrowed {
     }
 
     /// Forgets the window and closes its proxy.
-    fn forget(&mut self, local: u32) {
-        self.windows.retain(|w| w.local != local);
+    fn forget(&mut self, local: u32) -> Option<BorrowedWindow> {
+        let index = self.windows.iter().position(|w| w.local == local)?;
         if let Borrowing::Proxies(proxies) = &self.kind {
             let _ = proxies.send(ProxyEvent::Close { id: local });
         }
+        if self.focused == Some(local) {
+            self.focused = None;
+        }
+        Some(self.windows.remove(index))
     }
 
     /// Gives the window back to whoever lent it.
     async fn give_back(&mut self, local: u32) {
-        if let Some((from, remote)) = self.remote(local) {
-            self.forget(local);
+        if let Some(window) = self.forget(local) {
             let _ = self
                 .out
-                .send((from, Message::LendReturn { id: remote }))
+                .send((window.from, Message::LendReturn { id: window.remote }))
                 .await;
         }
+    }
+
+    /// Hands the window on to the neighbor behind `to`: back to whoever
+    /// lent it, or on down the row.
+    async fn pass_on(&mut self, local: u32, to: Edge, open: &[Edge]) {
+        let Some(window) = self.windows.iter().find(|w| w.local == local) else {
+            return;
+        };
+        if to == window.from {
+            return self.give_back(local).await;
+        }
+        if !open.contains(&to) {
+            return info!(%to, "nobody with an open door on that side to pass it to");
+        }
+        let window = self.forget(local).expect("found above");
+        let id = local | PASSED;
+        info!(title = %window.title, %to, "passing {}'s window on", window.owner.name);
+        let _ = self
+            .out
+            .send((
+                to,
+                Message::Lend {
+                    id,
+                    title: window.title.clone(),
+                    size: window.size,
+                    by: Some(window.owner.clone()),
+                },
+            ))
+            .await;
+        self.passed.push(PassedWindow { window, to, id });
+    }
+
+    /// Ctrl+Alt+S on one of my proxies: pass it on, away from whoever lent
+    /// it (or toward `edge`), or give it back at the end of the row. False
+    /// when no proxy has focus.
+    async fn pass_focused(&mut self, edge: Option<Edge>, open: &[Edge]) -> bool {
+        let Some(local) = self.focused else {
+            return false;
+        };
+        let Some(window) = self.windows.iter().find(|w| w.local == local) else {
+            self.focused = None;
+            return false;
+        };
+        // On down the row, away from whoever lent it; with nobody there,
+        // back.
+        let away = window.from.mirror();
+        let to = edge.unwrap_or(if open.contains(&away) {
+            away
+        } else {
+            window.from
+        });
+        self.pass_on(local, to, open).await;
+        true
+    }
+
+    /// Opens a proxy for a window that came back to me.
+    fn open_proxy(&mut self, window: &BorrowedWindow, via: Option<&str>) -> bool {
+        let Borrowing::Proxies(proxies) = &self.kind else {
+            return true;
+        };
+        let owner = match via {
+            Some(via) => format!("{} via {via}", window.owner.name),
+            None => window.owner.name.clone(),
+        };
+        proxies
+            .send(ProxyEvent::Open {
+                id: window.local,
+                title: window.title.clone(),
+                size: window.size,
+                owner,
+                color: window.owner.color,
+                from: window.from,
+            })
+            .is_ok()
     }
 
     /// My door closed: borrowing needs it open.
@@ -983,11 +1137,25 @@ impl Borrowed {
             info!("door closed: giving a neighbor's window back");
             self.give_back(id).await;
         }
+        for passed in std::mem::take(&mut self.passed) {
+            self.end_passed(passed).await;
+        }
+    }
+
+    /// Stops passing a window: it goes home, and the one holding it hears
+    /// it's gone.
+    async fn end_passed(&mut self, passed: PassedWindow) {
+        let PassedWindow { window, to, id } = passed;
+        let _ = self.out.send((to, Message::LendEnded { id })).await;
+        let _ = self
+            .out
+            .send((window.from, Message::LendReturn { id: window.remote }))
+            .await;
     }
 
     /// A neighbor went away (or all did): their windows went home on their
-    /// own.
-    fn clear(&mut self, from: Option<Edge>) {
+    /// own, and windows passed to them come back.
+    async fn clear(&mut self, from: Option<Edge>) {
         let ids: Vec<u32> = self
             .windows
             .iter()
@@ -997,6 +1165,75 @@ impl Borrowed {
         for id in ids {
             self.forget(id);
         }
+        let mut kept = Vec::new();
+        for passed in std::mem::take(&mut self.passed) {
+            match from {
+                None => {}
+                Some(edge) if passed.window.from == edge => {
+                    let _ = self
+                        .out
+                        .send((passed.to, Message::LendEnded { id: passed.id }))
+                        .await;
+                }
+                Some(edge) if passed.to == edge => {
+                    let _ = self
+                        .out
+                        .send((
+                            passed.window.from,
+                            Message::LendReturn {
+                                id: passed.window.remote,
+                            },
+                        ))
+                        .await;
+                }
+                Some(_) => kept.push(passed),
+            }
+        }
+        self.passed = kept;
+    }
+
+    /// From the neighbor holding a window I passed on: input, resizes and
+    /// acks go back toward its owner; a return puts it back on my screen.
+    async fn on_reply(&mut self, from: Edge, message: Message) {
+        let id = match &message {
+            Message::LendInput { id, .. }
+            | Message::LendResize { id, .. }
+            | Message::LendFrameAck { id }
+            | Message::LendReturn { id } => *id,
+            _ => return,
+        };
+        let Some(index) = self.passed.iter().position(|p| p.to == from && p.id == id) else {
+            return debug!(id, "not a window I passed there");
+        };
+        let passed = &mut self.passed[index];
+        let (back, remote) = (passed.window.from, passed.window.remote);
+        let forward = match message {
+            Message::LendInput { at, input, .. } => Message::LendInput {
+                id: remote,
+                at,
+                input,
+            },
+            Message::LendResize { size, .. } => {
+                passed.window.size = size;
+                Message::LendResize { id: remote, size }
+            }
+            Message::LendFrameAck { .. } => Message::LendFrameAck { id: remote },
+            Message::LendReturn { .. } => {
+                let PassedWindow { window, .. } = self.passed.remove(index);
+                info!(title = %window.title, "{}'s window came back to me", window.owner.name);
+                if self.open_proxy(&window, None) {
+                    self.windows.push(window);
+                } else {
+                    let _ = self
+                        .out
+                        .send((back, Message::LendReturn { id: remote }))
+                        .await;
+                }
+                return;
+            }
+            _ => return,
+        };
+        let _ = self.out.send((back, forward)).await;
     }
 
     async fn on_message(
@@ -1004,55 +1241,79 @@ impl Borrowed {
         from: Edge,
         message: Message,
         door_open: bool,
-        (owner, color): (String, Color),
+        (neighbor, color): (String, Color),
     ) {
+        // Frames and endings of windows I passed on go on to whoever has
+        // them now.
+        if let Message::LendFrame { id, .. } | Message::LendEnded { id } = &message
+            && let Some(index) = self
+                .passed
+                .iter()
+                .position(|p| p.window.from == from && p.window.remote == *id)
+        {
+            let passed = &self.passed[index];
+            let (to, id) = (passed.to, passed.id);
+            let forward = match message {
+                Message::LendFrame { jpeg, .. } => Message::LendFrame { id, jpeg },
+                _ => {
+                    self.passed.remove(index);
+                    Message::LendEnded { id }
+                }
+            };
+            let _ = self.out.send((to, forward)).await;
+            return;
+        }
         match message {
-            Message::Lend { id, title, size } => {
+            Message::Lend {
+                id,
+                title,
+                size,
+                by,
+            } => {
                 let refuse = (from, Message::LendReturn { id });
+                let via = by.is_some().then(|| neighbor.clone());
+                let owner = by.unwrap_or(Profile {
+                    name: neighbor,
+                    color,
+                });
                 if !door_open {
-                    info!(%title, "your door is closed: sending {owner}'s window back");
+                    info!(%title, "your door is closed: sending {}'s window back", owner.name);
                     let _ = self.out.send(refuse).await;
                     return;
                 }
-                let local = self.next_local;
+                let window = BorrowedWindow {
+                    local: self.next_local,
+                    from,
+                    remote: id,
+                    title,
+                    size,
+                    owner,
+                    back: None,
+                };
+                self.next_local += 1;
                 match &self.kind {
                     Borrowing::Fake => {
-                        info!(%title, "fake friend borrows your window for 8 s");
+                        info!(title = %window.title, "fake friend borrows your window for 8 s");
                         let back = tokio::time::Instant::now() + Duration::from_secs(8);
                         self.windows.push(BorrowedWindow {
-                            local,
-                            from,
-                            remote: id,
                             back: Some(back),
+                            ..window
                         });
                     }
                     Borrowing::Refuse => {
-                        info!(%title, "{owner} lent you a window, but there's no Pokey window to show it in: sending it back");
+                        info!(title = %window.title, "{} lent you a window, but there's no Pokey window to show it in: sending it back", window.owner.name);
                         let _ = self.out.send(refuse).await;
-                        return;
                     }
-                    Borrowing::Proxies(proxies) => {
-                        info!(%title, "{owner} lent you a window");
-                        let opened = proxies.send(ProxyEvent::Open {
-                            id: local,
-                            title,
-                            size,
-                            owner,
-                            color,
-                        });
-                        if opened.is_err() {
+                    Borrowing::Keep => self.windows.push(window),
+                    Borrowing::Proxies(_) => {
+                        info!(title = %window.title, "{} lent you a window", window.owner.name);
+                        if self.open_proxy(&window, via.as_deref()) {
+                            self.windows.push(window);
+                        } else {
                             let _ = self.out.send(refuse).await;
-                            return;
                         }
-                        self.windows.push(BorrowedWindow {
-                            local,
-                            from,
-                            remote: id,
-                            back: None,
-                        });
                     }
                 }
-                self.next_local += 1;
             }
             Message::LendFrame { id, jpeg } => {
                 let Some(local) = self.local(from, id) else {
@@ -1072,9 +1333,10 @@ impl Borrowed {
                 }
             }
             Message::LendEnded { id } => {
-                if let Some(local) = self.local(from, id) {
-                    info!("{owner}'s window went home");
-                    self.forget(local);
+                if let Some(local) = self.local(from, id)
+                    && let Some(window) = self.forget(local)
+                {
+                    info!("{}'s window went home", window.owner.name);
                 }
             }
             _ => {}

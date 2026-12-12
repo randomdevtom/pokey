@@ -3,16 +3,24 @@
 //! Input on them goes back to the real window at my friend's.
 
 use iced::{
-    Border, ContentFit, Element, Event, Length, Point, Size, keyboard, mouse,
-    widget::{center, container, image, text},
+    Alignment, Border, ContentFit, Element, Event, Length, Point, Size, keyboard, mouse,
+    widget::{button, center, column, container, image, row, space, text},
     window,
 };
 
-use super::{BACKGROUND, MUTED, to_iced};
-use crate::{app::Command, config::Color, keys, protocol::Input, visit::bubble};
+use super::{BACKGROUND, CARD, MUTED, Message, TEXT, secondary_button, to_iced};
+use crate::{
+    app::Command,
+    config::{Color, Edge},
+    keys,
+    protocol::Input,
+    visit::bubble,
+};
 
 /// The frame around the picture, in the owner's color.
 const BORDER: f32 = 3.0;
+/// The bar above the picture: pass the window on, or give it back.
+const BAR: f32 = 32.0;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -25,6 +33,8 @@ pub struct Proxy {
     title: String,
     owner: String,
     color: Color,
+    /// The edge leading to whoever lent it to me.
+    from: Edge,
     /// The latest picture and its size in pixels.
     frame: Option<(image::Handle, u32, u32)>,
     /// The window's size.
@@ -38,12 +48,20 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    pub fn new(id: u32, title: String, owner: String, color: Color, size: (u32, u32)) -> Self {
+    pub fn new(
+        id: u32,
+        title: String,
+        owner: String,
+        color: Color,
+        size: (u32, u32),
+        from: Edge,
+    ) -> Self {
         Proxy {
             id,
             title,
             owner,
             color,
+            from,
             frame: None,
             size: outer(size),
             cursor: None,
@@ -91,8 +109,57 @@ impl Proxy {
         }
     }
 
-    pub fn view<'a, M: 'a>(&'a self) -> Element<'a, M> {
-        let picture: Element<'a, M> = match &self.frame {
+    /// The window: a bar to pass it on (to the open neighbors named) or
+    /// give it back, over the picture.
+    pub fn view<'a>(
+        &'a self,
+        left: Option<&'a str>,
+        right: Option<&'a str>,
+    ) -> Element<'a, Message> {
+        let side = |edge: Edge, name: Option<&'a str>| -> Element<'a, Message> {
+            let label = if edge == self.from {
+                "Give back".to_string()
+            } else if let Some(name) = name {
+                format!("Pass to {name}")
+            } else {
+                return space().into();
+            };
+            let label = match edge {
+                Edge::Left => format!("← {label}"),
+                _ => format!("{label} →"),
+            };
+            button(text(label).size(12))
+                .padding([4, 10])
+                .style(secondary_button)
+                .on_press(Message::PassBorrowed {
+                    id: self.id,
+                    to: edge,
+                })
+                .into()
+        };
+        let bar = container(
+            row![
+                side(Edge::Left, left),
+                space::horizontal(),
+                text(format!("{} · {}", self.title, self.owner))
+                    .size(12)
+                    .color(MUTED),
+                space::horizontal(),
+                side(Edge::Right, right),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([0, 6])
+        .height(BAR)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(CARD.into()),
+            text_color: Some(TEXT),
+            ..Default::default()
+        });
+        let picture: Element<'a, Message> = match &self.frame {
             Some((handle, _, _)) => image(handle.clone())
                 .content_fit(ContentFit::Contain)
                 .width(Length::Fill)
@@ -106,7 +173,7 @@ impl Proxy {
             .into(),
         };
         let color = to_iced(self.color);
-        container(picture)
+        container(column![bar, picture])
             .padding(BORDER)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -225,11 +292,17 @@ impl Proxy {
                     .into_iter()
                     .collect()
             }
+            Event::Window(window::Event::Focused) => {
+                vec![Command::BorrowedFocus { id, focused: true }]
+            }
+            Event::Window(window::Event::Unfocused) => {
+                vec![Command::BorrowedFocus { id, focused: false }]
+            }
             Event::Window(window::Event::Resized(size)) => {
                 self.size = *size;
                 let inner = (
                     (size.width - 2.0 * BORDER).max(1.0).round() as u32,
-                    (size.height - 2.0 * BORDER).max(1.0).round() as u32,
+                    (size.height - 2.0 * BORDER - BAR).max(1.0).round() as u32,
                 );
                 if self.reported == Some(inner) {
                     return Vec::new();
@@ -246,13 +319,13 @@ impl Proxy {
         let (_, w, h) = self.frame.as_ref()?;
         let area = Size::new(
             (self.size.width - 2.0 * BORDER).max(1.0),
-            (self.size.height - 2.0 * BORDER).max(1.0),
+            (self.size.height - 2.0 * BORDER - BAR).max(1.0),
         );
         let scale = (area.width / *w as f32).min(area.height / *h as f32);
         let drawn = Size::new(*w as f32 * scale, *h as f32 * scale);
         let origin = Point::new(
             BORDER + (area.width - drawn.width) / 2.0,
-            BORDER + (area.height - drawn.height) / 2.0,
+            BORDER + BAR + (area.height - drawn.height) / 2.0,
         );
         Some((origin, drawn))
     }
@@ -278,7 +351,10 @@ impl Proxy {
 
 /// The window size that shows a picture of `size`.
 fn outer(size: (u32, u32)) -> Size {
-    Size::new(size.0 as f32 + 2.0 * BORDER, size.1 as f32 + 2.0 * BORDER)
+    Size::new(
+        size.0 as f32 + 2.0 * BORDER,
+        size.1 as f32 + 2.0 * BORDER + BAR,
+    )
 }
 
 fn button_code(button: mouse::Button) -> Option<u32> {
@@ -304,7 +380,14 @@ mod tests {
     use super::*;
 
     fn proxy_with_frame(window: Size, frame: (u32, u32)) -> Proxy {
-        let mut proxy = Proxy::new(1, "Notes".into(), "Sam".into(), Color::DEFAULT, frame);
+        let mut proxy = Proxy::new(
+            1,
+            "Notes".into(),
+            "Sam".into(),
+            Color::DEFAULT,
+            frame,
+            Edge::Right,
+        );
         proxy.size = window;
         proxy.frame = Some((
             image::Handle::from_rgba(1, 1, vec![0u8; 4]),
@@ -316,25 +399,28 @@ mod tests {
 
     #[test]
     fn pointer_maps_to_fractions_of_a_letterboxed_picture() {
-        // 806x406 window, 3 px border: an 800x400 area showing a 400x400
-        // picture scaled to 400x400, centered (200 px bars left and right).
-        let proxy = proxy_with_frame(Size::new(806.0, 406.0), (400, 400));
-        assert_eq!(proxy.at(Point::new(3.0 + 200.0, 3.0)), Some((0.0, 0.0)));
+        // 806x438 window, 3 px border, 32 px bar: an 800x400 area showing a
+        // 400x400 picture, centered (200 px bars left and right).
+        let top = 3.0 + BAR;
+        let proxy = proxy_with_frame(Size::new(806.0, 438.0), (400, 400));
+        assert_eq!(proxy.at(Point::new(3.0 + 200.0, top)), Some((0.0, 0.0)));
         assert_eq!(
-            proxy.at(Point::new(3.0 + 400.0, 3.0 + 200.0)),
+            proxy.at(Point::new(3.0 + 400.0, top + 200.0)),
             Some((0.5, 0.5))
         );
         assert_eq!(proxy.at(Point::new(100.0, 200.0)), None);
-        assert_eq!(proxy.at_clamped(Point::new(100.0, 203.0)), (0.0, 0.5));
+        // The bar isn't the picture.
+        assert_eq!(proxy.at(Point::new(403.0, 10.0)), None);
+        assert_eq!(proxy.at_clamped(Point::new(100.0, top + 200.0)), (0.0, 0.5));
     }
 
     #[test]
     fn clicks_carry_where_they_land_and_resizes_are_reported_once() {
-        let mut proxy = proxy_with_frame(Size::new(806.0, 406.0), (800, 400));
+        let mut proxy = proxy_with_frame(Size::new(806.0, 438.0), (800, 400));
         assert!(
             proxy
                 .on_event(&Event::Mouse(mouse::Event::CursorMoved {
-                    position: Point::new(403.0, 203.0)
+                    position: Point::new(403.0, 3.0 + BAR + 200.0)
                 }))
                 .is_empty()
         );
@@ -352,7 +438,7 @@ mod tests {
                 ..
             }]
         ));
-        let resized = Event::Window(window::Event::Resized(Size::new(646.0, 486.0)));
+        let resized = Event::Window(window::Event::Resized(Size::new(646.0, 486.0 + BAR)));
         assert!(matches!(
             proxy.on_event(&resized).as_slice(),
             [Command::BorrowedResize {

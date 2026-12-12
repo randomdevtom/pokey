@@ -97,7 +97,10 @@ async fn lent_window_streams_and_comes_home_when_asked() {
         .send(LenderEvent::LendFocused(vec![Edge::Right]))
         .await
         .unwrap();
-    let Message::Lend { id, title, size } = h.next().await else {
+    let Message::Lend {
+        id, title, size, ..
+    } = h.next().await
+    else {
         panic!("expected Lend");
     };
     assert_eq!(title, "Fake friend's notes");

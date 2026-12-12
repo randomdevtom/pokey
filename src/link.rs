@@ -32,6 +32,8 @@ use crate::{
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How long quitting waits for a friend to hear goodbye.
+const GOODBYE: Duration = Duration::from_secs(1);
 
 /// Close code sent to peers that are not our friend.
 const CLOSE_NOT_PAIRED: u32 = 1;
@@ -243,7 +245,7 @@ pub async fn run(
             }
         }
         conn.close(0u32.into(), b"bye");
-        if events.send(LinkEvent::Disconnected).await.is_err() {
+        if events.send(LinkEvent::Disconnected).await.is_err() || local.has_changed().is_err() {
             return;
         }
     }
@@ -340,6 +342,13 @@ async fn session(
         tokio::select! {
             changed = local.changed() => {
                 if changed.is_err() {
+                    // Quitting: send what's left, then say goodbye so my
+                    // friend knows right away (not after a timeout).
+                    while let Ok(message) = out_queue.try_recv() {
+                        write_message(&mut send, &message).await?;
+                    }
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(GOODBYE, conn.closed()).await;
                     return Ok(());
                 }
                 let now = local.borrow_and_update().clone();

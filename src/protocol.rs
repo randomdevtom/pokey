@@ -7,13 +7,13 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::config::{Color, Edge};
+use crate::config::{Color, Edge, Profile};
 
 /// iroh ALPN for the Pokey link protocol.
 pub const ALPN: &[u8] = b"pokey/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 1 << 20;
@@ -61,6 +61,9 @@ pub enum Message {
         id: u32,
         title: String,
         size: (u32, u32),
+        /// Whose window it really is, when it is being passed on down the
+        /// row (none: the sender's own).
+        by: Option<Profile>,
     },
     /// Owner → friend: what a lent window looks like now.
     LendFrame { id: u32, jpeg: Vec<u8> },
@@ -198,6 +201,16 @@ mod tests {
                 id: 3,
                 title: "Notes".into(),
                 size: (800, 600),
+                by: None,
+            },
+            Message::Lend {
+                id: 4,
+                title: "Notes".into(),
+                size: (800, 600),
+                by: Some(Profile {
+                    name: "Sam".into(),
+                    color: Color::DEFAULT,
+                }),
             },
             Message::LendFrame {
                 id: 3,

@@ -176,7 +176,10 @@ enum Message {
     SelectSeat(Edge),
     AddFriend(Edge),
     CloseAdd,
-    MoveFriend { from: Edge, to: Edge },
+    MoveFriend {
+        from: Edge,
+        to: Edge,
+    },
     GetCode,
     CodeChanged(String),
     Join,
@@ -184,6 +187,11 @@ enum Message {
     Forget(Edge),
     ConfirmForget(bool),
     CopyCode(String),
+    /// A proxy's bar: hand the window on (or back).
+    PassBorrowed {
+        id: u32,
+        to: Edge,
+    },
 }
 
 impl Ui {
@@ -283,6 +291,7 @@ impl Ui {
             }
             Message::WindowOpened => {}
             Message::Proxy(event) => return self.on_proxy(event),
+            Message::PassBorrowed { id, to } => self.send(Command::PassBorrowed { id, to }),
             Message::Event(window, event) => {
                 if let Some(proxy) = self.proxies.get_mut(&window) {
                     for command in proxy.on_event(&event) {
@@ -362,9 +371,11 @@ impl Ui {
         Subscription::batch([
             window::close_events().map(Message::WindowClosed),
             event::listen_with(|event, _status, window| match event {
-                Event::Mouse(_) | Event::Keyboard(_) | Event::Window(window::Event::Resized(_)) => {
-                    Some(Message::Event(window, event))
-                }
+                Event::Mouse(_)
+                | Event::Keyboard(_)
+                | Event::Window(
+                    window::Event::Resized(_) | window::Event::Focused | window::Event::Unfocused,
+                ) => Some(Message::Event(window, event)),
                 _ => None,
             }),
         ])
@@ -385,8 +396,9 @@ impl Ui {
                 size,
                 owner,
                 color,
+                from,
             } => {
-                let proxy = proxy::Proxy::new(id, title, owner, color, size);
+                let proxy = proxy::Proxy::new(id, title, owner, color, size, from);
                 let (window, open) = window::open(proxy.settings());
                 self.proxies.insert(window, proxy);
                 self.proxy_windows.insert(id, window);
@@ -415,7 +427,13 @@ impl Ui {
 
     fn view(&self, window: window::Id) -> Element<'_, Message> {
         if let Some(proxy) = self.proxies.get(&window) {
-            return proxy.view();
+            let open = |edge| {
+                self.state
+                    .friend_on(edge)
+                    .filter(|f| f.connected && f.door_open)
+                    .map(|f| f.name.as_str())
+            };
+            return proxy.view(open(Edge::Left), open(Edge::Right));
         }
         let mut content = column![header(), self.row_card(), self.door_card()]
             .spacing(16)
@@ -1038,7 +1056,7 @@ fn shortcuts_card<'a>() -> Element<'a, Message> {
                 "Ctrl+Alt+Q",
                 "Come home, or flick a visitor off your screen"
             ),
-            key("Ctrl+Alt+S", "Lend the window you're using to a neighbor"),
+            key("Ctrl+Alt+S", "Lend the window you're using to a neighbor (on a borrowed one: pass it on down the row)"),
             key(
                 "Ctrl+Alt+G",
                 "While visiting: pull out the gun (again: put it away)"

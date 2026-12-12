@@ -2,11 +2,13 @@
 
 # Pokey
 
-**Two friends, two computers, one shared desktop.**
+**Friends in a row, one shared desktop.**
 
-Pokey links your computer with a friend's over the internet so each machine acts as a second screen for the other, even across different operating systems. Move your mouse off the edge of your screen and it lands on theirs. Drag a window across and it opens on their side. It's a fun way to collaborate (and to annoy each other).
+Pokey links your computer with your friends' over the internet so each machine acts as an extra screen for the others, even across different operating systems. Move your mouse off the edge of your screen and it lands on theirs. Send a window across and it opens on their side. It's a fun way to collaborate (and to annoy each other).
 
-> **Status:** early development. The features below describe what Pokey is meant to do; none of it is built yet. See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
+You sit in a **row**: a friend on your left, a friend on your right, and they can have neighbors of their own. Your cursor can walk down the whole row, and windows get passed along it hand to hand.
+
+> **Status:** early development, but it works: pairing, visits, the bubble, flicks, the gun and lending windows (from Hyprland) are all in. See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
 **Platforms:** Linux (Wayland, Hyprland first) and Windows. macOS later.
 
@@ -60,7 +62,7 @@ Set `RUST_LOG=pokey=debug` for more logs.
 ## How it works
 
 1. Both of you open Pokey.
-2. One of you clicks **Get a code** and reads out a short code (like `7-guitar-ocean`); the other types it in. You only do this once.
+2. In **Your row**, click **Add a friend** on the side they sit. One of you clicks **Get a code** and reads out a short code (like `7-guitar-ocean`); the other types it in. You only do this once per friend.
 3. When you want visits, open the **door** in the Pokey window or from the tray icon. Each computer then works as an extra screen for the other, positioned to the side like a normal dual-monitor setup.
 
 The connection is peer-to-peer and end-to-end encrypted.
@@ -71,6 +73,7 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 - Move your mouse past the edge of your screen and it becomes a **visitor** on your friend's computer.
 - While you visit, a preview **bubble** on your own screen shows your friend's whole screen, shrunk, with your cursor on it.
+- Keep going past their far edge and you walk on to *their* neighbor (if that door is open too). The bubble follows you.
 - Press `Ctrl+Alt+Q` to snap your cursor back to your own computer.
 
 ### Act on the other computer
@@ -95,7 +98,8 @@ The connection is peer-to-peer and end-to-end encrypted.
 - It keeps running on your computer; your friend sees a live stream and can click and type into it freely.
 - Every lent window always has a highlight border in its owner's color, so you can tell it apart from your own windows.
 - If your friend resizes it, your window resizes to match.
-- Closing it sends it home. It never closes the app. It also comes home when you click **Bring back**, when either door closes, or when you disconnect.
+- Closing it sends it back. It never closes the app. It also comes home when you click **Bring back**, when either door closes, or when you disconnect.
+- **Pass it on:** a borrowed window has a bar with **Pass to …** and **Give back** buttons. Press `Ctrl+Alt+S` on it to hand it on down the row (or back, at the end of the row). Closing a passed window hands it back one step.
 
 ## Consent and control
 
@@ -114,6 +118,8 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [x] Flick hotkey and finger animation
 - [x] Lending windows from Hyprland, with highlight border (`Ctrl+Alt+S`)
 - [x] Gun cursor, bullet holes and Allow effects (`Ctrl+Alt+G`)
+- [x] Row mode: a neighbor on each side, cursors walk down the row, windows passed hand to hand
+- [ ] File sharing down the row
 - [ ] Lending windows from Windows
 - [ ] Drag a window off the screen to lend it
 - [x] Windows `.exe` build

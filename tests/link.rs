@@ -531,3 +531,109 @@ async fn flicked_two_screens_away_lands_home() {
         "A doesn't land on B's screen"
     );
 }
+
+/// A | B | C, doors open, keeping borrowed windows unseen.
+async fn lending_row(dir: &std::path::Path) -> (RowApp, RowApp, RowApp) {
+    let dirs: Vec<_> = ["a", "b", "c"].iter().map(|n| dir.join(n)).collect();
+    let mut endpoints = Vec::new();
+    for d in &dirs {
+        endpoints.push(
+            bind_local_endpoint(Store::at(d).secret_key().unwrap())
+                .await
+                .unwrap(),
+        );
+    }
+    let [(a, a_addr), (b, b_addr), (c, c_addr)] = <[_; 3]>::try_from(endpoints).unwrap();
+    let stores = [
+        row_store(&dirs[0], "A", &[(&b, Edge::Right)]),
+        row_store(&dirs[1], "B", &[(&a, Edge::Left), (&c, Edge::Right)]),
+        row_store(&dirs[2], "C", &[(&b, Edge::Left)]),
+    ];
+    let addrs = vec![a_addr, b_addr, c_addr];
+    let mut apps = Vec::new();
+    for (endpoint, store) in [a, b, c].into_iter().zip(stores) {
+        let (command, cmd_rx) = mpsc::unbounded_channel();
+        let (state_tx, state) = watch::channel(AppState::default());
+        let mut visiting = Visiting::fake(GuestKind::Off);
+        visiting.borrowing = app::Borrowing::Keep;
+        tokio::spawn(app::run(
+            endpoint,
+            store,
+            addrs.clone(),
+            visiting,
+            cmd_rx,
+            state_tx,
+        ));
+        command.send(Command::SetDoor(true)).unwrap();
+        apps.push(RowApp { command, state });
+    }
+    let [mut a, mut b, c] = <[RowApp; 3]>::try_from(apps).ok().unwrap();
+    wait_for(&mut b.state, "B to see both doors open", |s| {
+        s.friends.len() == 2 && s.friends.iter().all(|f| f.connected && f.door_open)
+    })
+    .await;
+    wait_for(&mut a.state, "A to see B's door open", |s| {
+        s.friends
+            .first()
+            .is_some_and(|f| f.connected && f.door_open)
+    })
+    .await;
+
+    (a, b, c)
+}
+
+#[tokio::test]
+async fn a_lent_window_is_passed_down_the_row_and_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, mut b, mut c) = lending_row(dir.path()).await;
+    a.command.send(Command::Lend(Some(Edge::Right))).unwrap();
+    wait_for(&mut b.state, "B to borrow A's window", |s| s.borrowed == 1).await;
+    assert_eq!(a.state.borrow().lending, 1);
+
+    // B hands it on to C.
+    b.command
+        .send(Command::PassBorrowed {
+            id: 1,
+            to: Edge::Right,
+        })
+        .unwrap();
+    wait_for(&mut c.state, "C to get A's window", |s| s.borrowed == 1).await;
+    wait_for(&mut b.state, "B to hold it no more", |s| s.borrowed == 0).await;
+
+    // C gives it back: it comes back to B, not straight home.
+    c.command.send(Command::BorrowedClosed { id: 1 }).unwrap();
+    wait_for(&mut b.state, "A's window back at B", |s| s.borrowed == 1).await;
+    wait_for(&mut c.state, "C without it", |s| s.borrowed == 0).await;
+    assert_eq!(a.state.borrow().lending, 1, "still lent");
+
+    // On to C again, then C quits: it comes back to B. B quits: home.
+    b.command
+        .send(Command::PassBorrowed {
+            id: 1,
+            to: Edge::Right,
+        })
+        .unwrap();
+    wait_for(&mut c.state, "C to get it again", |s| s.borrowed == 1).await;
+    c.command.send(Command::Quit).unwrap();
+    wait_for(&mut b.state, "back at B", |s| s.borrowed == 1).await;
+    b.command.send(Command::Quit).unwrap();
+    wait_for(&mut a.state, "A's window home", |s| s.lending == 0).await;
+}
+
+#[tokio::test]
+async fn a_passed_window_goes_home_when_its_owner_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, mut b, mut c) = lending_row(dir.path()).await;
+    a.command.send(Command::Lend(Some(Edge::Right))).unwrap();
+    wait_for(&mut b.state, "B to borrow A's window", |s| s.borrowed == 1).await;
+    b.command
+        .send(Command::PassBorrowed {
+            id: 1,
+            to: Edge::Right,
+        })
+        .unwrap();
+    wait_for(&mut c.state, "C to get A's window", |s| s.borrowed == 1).await;
+    a.command.send(Command::Quit).unwrap();
+    wait_for(&mut c.state, "C's copy gone", |s| s.borrowed == 0).await;
+    assert_eq!(b.state.borrow().borrowed, 0);
+}

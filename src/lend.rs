@@ -44,6 +44,8 @@ const CHECK_EVERY: Duration = Duration::from_millis(500);
 pub struct WindowInfo {
     pub address: String,
     pub title: String,
+    /// The app it belongs to (Wayland app id).
+    pub class: String,
     /// The workspace's name (Hyprland 0.57 names them, ids are gone).
     pub workspace: String,
     pub rect: Rect,
@@ -144,7 +146,8 @@ impl Lender {
                 _ = check.tick() => self.check().await,
             }
         }
-        self.return_all(None, false).await;
+        // Quitting: the windows come home, and whoever has them hears so.
+        self.return_all(None, true).await;
         self.parking.close();
     }
 
@@ -152,6 +155,14 @@ impl Lender {
         let Some(window) = self.parking.focused()? else {
             bail!("no window is focused");
         };
+        // Pokey's own windows stay: a borrowed one is passed on from its
+        // bar instead (re-lending it would stream a stream).
+        if window.class.starts_with("pokey") {
+            bail!(
+                "that's one of Pokey's windows ({}), not yours to lend",
+                window.title
+            );
+        }
         let bounds = self.desktop.bounds().ok();
         let Some(to) = nearest_edge(candidates, window.rect, bounds) else {
             bail!("nobody to lend to");
@@ -176,6 +187,7 @@ impl Lender {
                     id,
                     title: window.title.clone(),
                     size,
+                    by: None,
                 },
             ))
             .await;
@@ -499,6 +511,7 @@ impl Default for FakeParking {
             window: WindowInfo {
                 address: "fake-notes".into(),
                 title: "Fake friend's notes".into(),
+                class: "notes".into(),
                 workspace: "1".into(),
                 rect: Rect {
                     x: 0.0,
@@ -668,6 +681,7 @@ mod hyprland {
         Some(WindowInfo {
             address: client["address"].as_str()?.to_string(),
             title: client["title"].as_str().unwrap_or_default().to_string(),
+            class: client["class"].as_str().unwrap_or_default().to_string(),
             workspace: client["workspace"]["name"].as_str()?.to_string(),
             rect: Rect {
                 x: at[0].as_f64()?,
