@@ -300,14 +300,29 @@ impl Ui {
                 {
                     self.confirm_forget = None;
                 }
-                // Someone offers me a file: show the window so I see it.
-                let new_offer = state
+                // Someone offers me a file: a desktop notification, or (with
+                // none) the window, opened if closed but never pulled to the
+                // front: I might be typing somewhere else.
+                let new_offers: Vec<_> = state
                     .files
                     .offers
                     .iter()
-                    .any(|o| !self.state.files.offers.iter().any(|old| old.id == o.id));
+                    .filter(|o| !self.state.files.offers.iter().any(|old| old.id == o.id))
+                    .cloned()
+                    .collect();
                 self.state = state;
-                if new_offer {
+                let mut notified = !new_offers.is_empty();
+                for offer in &new_offers {
+                    notified &= notify(
+                        &format!("{} sent you a file", offer.owner.name),
+                        &format!(
+                            "{} ({}). Open Pokey to accept or decline.",
+                            offer.name,
+                            size_text(offer.size)
+                        ),
+                    );
+                }
+                if !new_offers.is_empty() && !notified && self.window.is_none() {
                     return Task::done(Message::OpenWindow);
                 }
             }
@@ -1538,5 +1553,23 @@ fn show_in_folder(path: &std::path::Path) {
         .spawn();
     if let Err(e) = spawned {
         tracing::warn!("could not open the folder: {e}");
+    }
+}
+
+/// Shows a desktop notification; false if there is no way to.
+fn notify(summary: &str, body: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("notify-send")
+            .args(["--app-name=Pokey", "--icon=pokey", summary, body])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (summary, body);
+        false
     }
 }
