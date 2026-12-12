@@ -17,7 +17,32 @@ fn installed() -> Result<PathBuf> {
 
 /// What Pokey runs at login.
 fn command_line(exe: &std::path::Path) -> String {
-    format!("\"{}\" --hidden", exe.display())
+    format!("\"{}\" --hidden", plain_path(&exe.display().to_string()))
+}
+
+/// `C:\...` rather than the `\\?\C:\...` that canonicalizing gives on
+/// Windows, which not every launcher takes.
+fn plain_path(path: &str) -> &str {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn verbatim_windows_paths_are_made_plain() {
+        assert_eq!(
+            super::plain_path(r"\\?\C:\Users\sam\pokey.exe"),
+            r"C:\Users\sam\pokey.exe"
+        );
+        assert_eq!(super::plain_path(r"\\?\UNC\server\x"), r"\\?\UNC\server\x");
+        assert_eq!(
+            super::plain_path("/home/sam/.local/bin/pokey"),
+            "/home/sam/.local/bin/pokey"
+        );
+    }
 }
 
 /// A note to show next to the setting, if it may not do what it says here.
