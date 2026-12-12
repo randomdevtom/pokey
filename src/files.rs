@@ -341,6 +341,7 @@ impl Files {
             write_file(
                 self.dir.clone(),
                 offer.name.clone(),
+                offer.size,
                 local,
                 (offer.from, remote),
                 chunks_rx,
@@ -871,17 +872,18 @@ async fn send_file(
 async fn write_file(
     dir: PathBuf,
     name: String,
+    size: u64,
     local: u32,
     (from, remote): (Edge, u32),
     mut chunks: mpsc::Receiver<Chunk>,
     out: Outbox,
     progress: mpsc::UnboundedSender<Progress>,
 ) {
+    let part = dir.join(format!(".{name}.pokey-part"));
     let result: Result<PathBuf> = async {
         tokio::fs::create_dir_all(&dir)
             .await
             .with_context(|| format!("cannot create {}", dir.display()))?;
-        let part = dir.join(format!(".{name}.pokey-part"));
         let mut file = tokio::fs::File::create(&part)
             .await
             .with_context(|| format!("cannot write {}", part.display()))?;
@@ -889,8 +891,13 @@ async fn write_file(
         loop {
             match chunks.recv().await {
                 Some(Chunk::Data(data)) => {
-                    file.write_all(&data).await?;
                     received += data.len() as u64;
+                    // More than they offered: stop before it fills the disk.
+                    anyhow::ensure!(
+                        received <= size,
+                        "they sent more than the {size} bytes offered"
+                    );
+                    file.write_all(&data).await?;
                     let _ = out
                         .send((
                             from,
@@ -906,13 +913,10 @@ async fn write_file(
                     });
                 }
                 Some(Chunk::Done) => break,
-                None => {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&part).await;
-                    anyhow::bail!("stopped");
-                }
+                None => anyhow::bail!("stopped"),
             }
         }
+        anyhow::ensure!(received == size, "only {received} of {size} bytes arrived");
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
@@ -931,6 +935,9 @@ async fn write_file(
         Ok(path)
     }
     .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+    }
     let _ = progress.send(match result {
         Ok(path) => Progress::Saved { id: local, path },
         Err(e) => Progress::SaveFailed {
@@ -1055,6 +1062,59 @@ mod tests {
         std::fs::write(dir.path().join("a (2).txt"), "").unwrap();
         assert_eq!(free_path(dir.path(), "a.txt"), dir.path().join("a (3).txt"));
         assert_eq!(free_path(dir.path(), "b"), dir.path().join("b"));
+    }
+
+    #[tokio::test]
+    async fn a_sender_cannot_send_more_than_it_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, mut sent) = mpsc::channel(64);
+        let (state, mut state_rx) = watch::channel(FilesState::default());
+        let (_neighbors, neighbors_rx) = watch::channel(Vec::new());
+        let (events, events_rx) = mpsc::channel(64);
+        tokio::spawn(Files::new(out, dir.path().into(), state, neighbors_rx).run(events_rx));
+        let from = |m| FilesEvent::FromFriend(Edge::Left, m);
+        events
+            .send(from(Message::FileOffer {
+                id: 9,
+                name: "small.txt".into(),
+                size: 10,
+                by: None,
+            }))
+            .await
+            .unwrap();
+        let offer = state_rx
+            .wait_for(|s| !s.offers.is_empty())
+            .await
+            .unwrap()
+            .offers[0]
+            .id;
+        events.send(FilesEvent::Accept(offer)).await.unwrap();
+        events
+            .send(from(Message::FileChunk {
+                id: 9,
+                data: vec![0; 4096],
+            }))
+            .await
+            .unwrap();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some((Edge::Left, Message::FileStop { id: 9 })) = sent.recv().await {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "the sender is told to stop");
+        let state = state_rx
+            .wait_for(|s| !s.recent.is_empty())
+            .await
+            .unwrap()
+            .clone();
+        assert!(
+            matches!(&state.recent[0].outcome, Outcome::Failed(why) if why.contains("more than"))
+        );
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "nothing kept, not even the part file");
     }
 
     #[test]
