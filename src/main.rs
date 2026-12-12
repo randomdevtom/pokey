@@ -230,6 +230,8 @@ struct Start {
 
 /// How often Pokey looks for a new release.
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// The least time between update checks prompted by a newer neighbor.
+const MISMATCH_RECHECK: Duration = Duration::from_secs(5 * 60);
 /// The first check waits this long, so starting Pokey stays quick.
 const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(30);
 
@@ -276,7 +278,30 @@ async fn auto_update(
                 Err(e) => tracing::warn!("update check crashed: {e}"),
             }
         }
-        tokio::time::sleep(UPDATE_EVERY).await;
+        // The next check: on schedule, or sooner when a neighbor turns out
+        // to run a newer Pokey (we can't talk until I catch up). Not more
+        // than every few minutes, in case their newer one isn't released.
+        let soonest = tokio::time::Instant::now() + MISMATCH_RECHECK;
+        tokio::select! {
+            () = tokio::time::sleep(UPDATE_EVERY) => {}
+            behind = async {
+                state
+                    .wait_for(|s| {
+                        s.friends.iter().any(|f| {
+                            f.mismatch
+                                .is_some_and(|theirs| theirs > pokey::protocol::PROTOCOL_VERSION)
+                        })
+                    })
+                    .await
+                    .map(|_| ())
+            } => {
+                if behind.is_err() {
+                    return;
+                }
+                tokio::time::sleep_until(soonest).await;
+                tracing::info!("a neighbor runs a newer Pokey: checking for it now");
+            }
+        }
     }
 }
 
