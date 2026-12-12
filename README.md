@@ -34,7 +34,7 @@ To uninstall:
 
 Your settings stay in `~/.config/pokey` or `%APPDATA%\pokey`, next to `pokey.log`.
 
-After that, Pokey **updates itself**: it checks for a new release when it starts and every 6 hours, checks the download against the release's checksum, and restarts into it when nothing is going on (no visit, no lent windows, no file on its way). Everyone in a row needs the same version, so leave this on: when a neighbor turns out to be newer, Pokey checks for it within minutes; it can be turned off in the **You** card. `pokey update` installs the latest release right away. (Pokey 0.2.0 and older can't update themselves: run the install command once more.)
+After that, Pokey **updates itself**: it checks for a new release when it starts and every 6 hours, checks the download against the release's checksum, and restarts into it when nothing is going on (no visit, no lent windows, no file on its way). Everyone in a row needs the same version, so leave this on: when a neighbor turns out to be newer, Pokey checks for it within minutes; it can be turned off under **You**. `pokey update` installs the latest release right away. (Pokey 0.2.0 and older can't update themselves: run the install command once more.)
 
 ## Try it
 
@@ -44,13 +44,13 @@ Lending a window works from Hyprland; on Windows you can receive lent windows bu
 
 Cursor sharing works on Hyprland and Windows. On other Linux desktops Pokey still pairs and connects, but nothing crosses.
 
-Run `pokey` (or open it from your launcher) and the Pokey window opens. One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open the door whenever you want visits. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
+Run `pokey` (or open it from your launcher) and the Pokey window opens on your street: your front door in the middle, a doorway on each side for a neighbor. One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open your door whenever you want visits: it lights up, and the path to a neighbor whose door is open lights up too. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
 
 No friend around? `pokey --fake-friend` runs against a simulated one: it visits your screen every 15 seconds while your door is open, you can visit its made-up screen, and it lends you a made-up window 10 seconds after your door opens (again 45 seconds after you close it).
 
 Other ways to run it:
 
-- `pokey --hidden` starts in the tray, without the window. **Start Pokey when you log in** (in the You card) sets that up for you on Windows and on desktops that run `~/.config/autostart` (GNOME, KDE, uwsm sessions); on plain Hyprland, run `pokey --hidden` from your config instead.
+- `pokey --hidden` starts in the tray, without the window. **Start Pokey when you log in** (under You) sets that up for you on Windows and on desktops that run `~/.config/autostart` (GNOME, KDE, uwsm sessions); on plain Hyprland, run `pokey --hidden` from your config instead.
 - `pokey --headless` has no window or tray: type `open`, `close`, `keep`, `forget` or `quit` in the terminal.
 - `pokey pair`, `pokey join <code>`, `pokey status` and `pokey forget` do the same from the command line.
 - `pokey flick` flicks your visitor out and `pokey lend` lends the window you're using. On Hyprland, Pokey binds `Ctrl+Alt+Q` and `Ctrl+Alt+S` to them while it runs.
@@ -62,7 +62,7 @@ Set `RUST_LOG=pokey=debug` for more logs.
 ## How it works
 
 1. Both of you open Pokey.
-2. In **Your row**, click **Add a friend** on the side they sit. One of you clicks **Get a code** and reads out a short code (like `7-guitar-ocean`); the other types it in. You only do this once per friend.
+2. On your street, click the empty doorway on the side they sit. One of you clicks **Get a code** and reads out a short code (like `7-guitar-ocean`); the other types it in. You only do this once per friend.
 3. When you want visits, open the **door** in the Pokey window or from the tray icon. Each computer then works as an extra screen for the other, positioned to the side like a normal dual-monitor setup.
 
 The connection is peer-to-peer and end-to-end encrypted.
