@@ -18,8 +18,8 @@ use iced::{
     futures::{StreamExt, stream},
     theme::Palette,
     widget::{
-        button, canvas, column, container, progress_bar, row, scrollable, space, text, text_input,
-        toggler,
+        button, canvas, column, container, mouse_area, opaque, progress_bar, row, scrollable,
+        space, stack, text, text_input, toggler,
     },
     window,
 };
@@ -178,6 +178,9 @@ struct Ui {
     adding: Option<Edge>,
     /// The neighbor whose details show.
     selected: Option<Edge>,
+    /// The neighbor's details are open over the window.
+    sheet: bool,
+    tab: Tab,
     /// Asking "forget them?" about the neighbor behind that edge.
     confirm_forget: Option<Edge>,
     /// Proxy windows of my friend's lent windows.
@@ -211,6 +214,8 @@ enum Message {
     SelectSeat(Edge),
     AddFriend(Edge),
     CloseAdd,
+    Tab(Tab),
+    CloseSheet,
     MoveFriend {
         from: Edge,
         to: Edge,
@@ -264,6 +269,8 @@ impl Ui {
             code: String::new(),
             adding: None,
             selected: None,
+            sheet: false,
+            tab: Tab::Row,
             confirm_forget: None,
             proxies: HashMap::new(),
             proxy_windows: HashMap::new(),
@@ -438,6 +445,8 @@ impl Ui {
             Message::Event(window, Event::Window(window::Event::FileDropped(path)))
                 if Some(window) == self.window =>
             {
+                self.tab = Tab::Row;
+                self.sheet = false;
                 self.dropped = Some(path);
             }
             Message::Event(window, event) => {
@@ -494,6 +503,16 @@ impl Ui {
             Message::SelectSeat(edge) => {
                 self.selected = Some(edge);
                 self.adding = None;
+                self.sheet = true;
+                self.confirm_forget = None;
+            }
+            Message::CloseSheet => {
+                self.sheet = false;
+                self.confirm_forget = None;
+            }
+            Message::Tab(tab) => {
+                self.tab = tab;
+                self.sheet = false;
             }
             Message::AddFriend(edge) => {
                 self.adding = Some(edge);
@@ -602,35 +621,127 @@ impl Ui {
             };
             return proxy.view(open(Edge::Left), open(Edge::Right));
         }
-        let mut top = row![text("Pokey").size(28).font(BOLD)].align_y(Alignment::Center);
+        let mut top = row![text("Pokey").size(26).font(BOLD), space::horizontal()]
+            .align_y(Alignment::Center)
+            .spacing(10);
         if !self.has_tray {
-            top = top.push(space::horizontal()).push(
-                button(text("Quit Pokey").size(13))
+            top = top.push(
+                button(text("Quit").size(13))
                     .padding([6, 12])
                     .style(secondary_button)
                     .on_press(Message::QuitPokey),
             );
         }
-        let mut content = column![top, self.street_panel()]
-            .spacing(18)
-            .padding([20, 24])
+        let busy = self.state.files.transfers.len();
+        let header = column![top, tabs(self.tab, busy)]
+            .spacing(14)
+            .padding(iced::Padding {
+                top: 18.0,
+                right: 24.0,
+                bottom: 0.0,
+                left: 24.0,
+            })
             .max_width(560);
-        for notice in self.notices() {
-            content = content.push(notice);
+
+        let mut content = column![]
+            .spacing(18)
+            .padding([18, 24])
+            .width(Length::Fill)
+            .max_width(560);
+        match self.tab {
+            Tab::Row => {
+                content = content.push(self.street_panel());
+                for notice in self.notices() {
+                    content = content.push(notice);
+                }
+                let pairing_busy = !matches!(self.state.pairing, Pairing::Idle);
+                if let Some(edge) = self.adding_seat().or(pairing_busy.then_some(Edge::Right)) {
+                    content = content.push(self.pairing_panel(edge));
+                }
+            }
+            Tab::Files => {
+                content = content.push(self.files_tab());
+            }
+            Tab::Settings => {
+                content = content
+                    .push(self.you_section())
+                    .push(section(keys_section()));
+            }
         }
-        let pairing_busy = !matches!(self.state.pairing, Pairing::Idle);
-        if let Some(edge) = self.adding_seat().or(pairing_busy.then_some(Edge::Right)) {
-            content = content.push(self.pairing_panel(edge));
-        } else if let Some(friend) = self.selected_friend() {
-            content = content.push(section(self.neighbor_section(friend)));
-        }
+        let base = column![
+            container(header).center_x(Length::Fill),
+            scrollable(container(content).center_x(Length::Fill)).height(Length::Fill),
+        ];
+        let friend = if self.sheet && self.tab == Tab::Row {
+            self.selected.and_then(|edge| self.state.friend_on(edge))
+        } else {
+            None
+        };
+        let Some(friend) = friend else {
+            return base.into();
+        };
+        // The neighbor's details, over a dimmed window; a click outside closes them.
+        let backdrop = mouse_area(
+            container(space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.55).into()),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::CloseSheet);
+        let sheet = container(opaque(
+            container(
+                column![
+                    row![
+                        space::horizontal(),
+                        button(text("Close").size(13))
+                            .padding([6, 12])
+                            .style(secondary_button)
+                            .on_press(Message::CloseSheet),
+                    ],
+                    self.neighbor_section(friend),
+                ]
+                .spacing(4),
+            )
+            .padding([16, 20])
+            .max_width(560)
+            .style(|_| container::Style {
+                background: Some(CARD.into()),
+                border: Border {
+                    color: CARD_BORDER,
+                    width: 1.0,
+                    radius: iced::border::Radius {
+                        top_left: 20.0,
+                        top_right: 20.0,
+                        bottom_right: 0.0,
+                        bottom_left: 0.0,
+                    },
+                },
+                ..Default::default()
+            }),
+        ))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_bottom(Length::Fill)
+        .center_x(Length::Fill);
+        stack![base, opaque(backdrop), sheet].into()
+    }
+
+    /// Sending, what's on its way, and what came lately.
+    fn files_tab(&self) -> Element<'_, Message> {
         if let Some(files) = self.files_section() {
-            content = content.push(section(files));
+            return files;
         }
-        content = content
-            .push(section(self.you_section()))
-            .push(section(keys_section()));
-        scrollable(container(content).center_x(Length::Fill)).into()
+        column![
+            heading("Files"),
+            text("Nothing on its way. When a neighbor is connected, you can send them a file from here, or drop one on this window.")
+                .size(14)
+                .color(MUTED),
+        ]
+        .spacing(12)
+        .into()
     }
 
     /// The street, my door's state and the button that changes it.
@@ -1335,7 +1446,7 @@ impl Ui {
 fn window_settings(has_tray: bool) -> window::Settings {
     #[allow(unused_mut)]
     let mut settings = window::Settings {
-        size: iced::Size::new(480.0, 760.0),
+        size: iced::Size::new(480.0, 680.0),
         min_size: Some(iced::Size::new(380.0, 480.0)),
         icon: logo(),
         exit_on_close_request: has_tray,
@@ -1355,6 +1466,71 @@ fn logo() -> Option<window::Icon> {
         crate::icon::SIZE,
     )
     .ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Row,
+    Files,
+    Settings,
+}
+
+/// Row, Files, Settings: the selected one raised.
+fn tabs<'a>(current: Tab, busy: usize) -> Element<'a, Message> {
+    let tab = |tab: Tab, label: String| {
+        let selected = tab == current;
+        button(
+            text(label)
+                .size(14)
+                .font(if selected { BOLD } else { SANS })
+                .width(Length::Fill)
+                .center(),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(move |_, status| button::Style {
+            background: Some(
+                if selected {
+                    CARD_BORDER
+                } else if matches!(status, button::Status::Hovered) {
+                    CARD
+                } else {
+                    iced::Color::TRANSPARENT
+                }
+                .into(),
+            ),
+            text_color: if selected { TEXT } else { MUTED },
+            border: Border {
+                radius: 9.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .on_press(Message::Tab(tab))
+    };
+    let files = match busy {
+        0 => "Files".to_string(),
+        n => format!("Files ({n})"),
+    };
+    container(
+        row![
+            tab(Tab::Row, "Row".into()),
+            tab(Tab::Files, files),
+            tab(Tab::Settings, "Settings".into()),
+        ]
+        .spacing(4),
+    )
+    .padding(4)
+    .style(|_| container::Style {
+        background: Some(CARD.into()),
+        border: Border {
+            color: CARD_BORDER,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
 }
 
 /// The one raised surface: the street, and the pairing form.
