@@ -4,6 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use pokey::{
+    config::Edge,
     desktop::FakeDesktop,
     lend::{FakeParking, Lender, LenderEvent},
     protocol::{Input, Message},
@@ -23,7 +24,7 @@ fn fake_screen() -> Result<Box<dyn Screen>> {
 
 struct Harness {
     events: mpsc::Sender<LenderEvent>,
-    out: mpsc::Receiver<Message>,
+    out: mpsc::Receiver<(Edge, Message)>,
     lending: watch::Receiver<usize>,
 }
 
@@ -51,14 +52,22 @@ impl Harness {
     /// The next message that isn't a frame, acknowledging frames on the way.
     async fn next(&mut self) -> Message {
         loop {
-            let message = timeout(Duration::from_secs(3), self.out.recv())
+            let (to, message) = timeout(Duration::from_secs(3), self.out.recv())
                 .await
                 .expect("a message in time")
                 .expect("lender running");
+            assert_eq!(
+                to,
+                Edge::Right,
+                "everything goes to the friend it was lent to"
+            );
             match message {
                 Message::LendFrame { id, .. } => {
                     self.events
-                        .send(LenderEvent::FromFriend(Message::LendFrameAck { id }))
+                        .send(LenderEvent::FromFriend(
+                            Edge::Right,
+                            Message::LendFrameAck { id },
+                        ))
                         .await
                         .unwrap();
                 }
@@ -70,7 +79,7 @@ impl Harness {
     async fn frame(&mut self) -> u32 {
         loop {
             match timeout(Duration::from_secs(3), self.out.recv()).await {
-                Ok(Some(Message::LendFrame { id, jpeg })) => {
+                Ok(Some((_, Message::LendFrame { id, jpeg }))) => {
                     assert!(!jpeg.is_empty());
                     return id;
                 }
@@ -84,7 +93,10 @@ impl Harness {
 #[tokio::test]
 async fn lent_window_streams_and_comes_home_when_asked() {
     let mut h = lender();
-    h.events.send(LenderEvent::LendFocused).await.unwrap();
+    h.events
+        .send(LenderEvent::LendFocused(vec![Edge::Right]))
+        .await
+        .unwrap();
     let Message::Lend { id, title, size } = h.next().await else {
         panic!("expected Lend");
     };
@@ -117,7 +129,7 @@ async fn lent_window_streams_and_comes_home_when_asked() {
         },
     ] {
         h.events
-            .send(LenderEvent::FromFriend(message))
+            .send(LenderEvent::FromFriend(Edge::Right, message))
             .await
             .unwrap();
     }
@@ -131,12 +143,18 @@ async fn lent_window_streams_and_comes_home_when_asked() {
 #[tokio::test]
 async fn friend_giving_it_back_needs_no_reply() {
     let mut h = lender();
-    h.events.send(LenderEvent::LendFocused).await.unwrap();
+    h.events
+        .send(LenderEvent::LendFocused(vec![Edge::Right]))
+        .await
+        .unwrap();
     let Message::Lend { id, .. } = h.next().await else {
         panic!("expected Lend");
     };
     h.events
-        .send(LenderEvent::FromFriend(Message::LendReturn { id }))
+        .send(LenderEvent::FromFriend(
+            Edge::Right,
+            Message::LendReturn { id },
+        ))
         .await
         .unwrap();
     let mut lending = h.lending.clone();
@@ -145,6 +163,53 @@ async fn friend_giving_it_back_needs_no_reply() {
         .expect("returned in time")
         .unwrap();
     // Lending the same window again works.
-    h.events.send(LenderEvent::LendFocused).await.unwrap();
+    h.events
+        .send(LenderEvent::LendFocused(vec![Edge::Right]))
+        .await
+        .unwrap();
     assert!(matches!(h.next().await, Message::Lend { .. }));
+}
+
+#[tokio::test]
+async fn a_window_goes_to_the_nearer_side_and_only_that_side_controls_it() {
+    let mut h = lender();
+    // The fake window sits left of center on the fake 1920-wide desktop.
+    h.events
+        .send(LenderEvent::LendFocused(vec![Edge::Left, Edge::Right]))
+        .await
+        .unwrap();
+    let (to, message) = timeout(Duration::from_secs(3), h.out.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(to, Edge::Left);
+    let Message::Lend { id, .. } = message else {
+        panic!("expected Lend, got {message:?}");
+    };
+    // The neighbor on the right can't give it back: it isn't theirs.
+    h.events
+        .send(LenderEvent::FromFriend(
+            Edge::Right,
+            Message::LendReturn { id },
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*h.lending.borrow(), 1, "still lent");
+    // The right neighbor going away doesn't bring it home either.
+    h.events
+        .send(LenderEvent::ReturnFrom(Edge::Right))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*h.lending.borrow(), 1, "still lent");
+    // The left one leaving does.
+    h.events
+        .send(LenderEvent::ReturnFrom(Edge::Left))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), h.lending.wait_for(|n| *n == 0))
+        .await
+        .unwrap()
+        .unwrap();
 }

@@ -13,7 +13,7 @@ use crate::config::{Color, Edge};
 pub const ALPN: &[u8] = b"pokey/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 1 << 20;
@@ -121,7 +121,13 @@ pub enum HomeReason {
     DoorClosed,
     /// The owner flicked the visitor out.
     Flicked,
+    /// Someone else is visiting that screen right now.
+    Busy,
 }
+
+/// Where messages for my neighbors go: each with the edge of my desktop
+/// that leads to the neighbor it's for.
+pub type Outbox = tokio::sync::mpsc::Sender<(Edge, Message)>;
 
 pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, message: &Message) -> Result<()> {
     let payload = postcard::to_stdvec(message)?;

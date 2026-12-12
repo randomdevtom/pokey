@@ -21,9 +21,10 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::{
+    config::Edge,
     desktop::{Desktop, Rect},
     keys::modifier_name,
-    protocol::{Input, Message},
+    protocol::{Input, Message, Outbox},
     visit::{
         Emulator,
         bubble::{STALL, encode},
@@ -69,16 +70,22 @@ pub trait Parking: Send {
 
 #[derive(Debug)]
 pub enum LenderEvent {
-    /// The owner pressed Ctrl+Alt+S: lend the focused window.
-    LendFocused,
+    /// The owner pressed Ctrl+Alt+S: lend the focused window to the
+    /// neighbor behind one of these edges (the nearest to the window).
+    LendFocused(Vec<Edge>),
     /// Bring every lent window home.
     ReturnAll,
-    /// `LendInput`, `LendResize`, `LendReturn` or `LendFrameAck`.
-    FromFriend(Message),
-    Disconnected,
+    /// Bring home the windows lent to that neighbor (they went away or
+    /// closed their door).
+    ReturnFrom(Edge),
+    /// `LendInput`, `LendResize`, `LendReturn` or `LendFrameAck` from the
+    /// neighbor behind that edge.
+    FromFriend(Edge, Message),
 }
 
 struct Lent {
+    /// Who has it: the edge leading to them.
+    to: Edge,
     window: WindowInfo,
     rect: Rect,
     streamer: Streamer,
@@ -92,7 +99,7 @@ pub struct Lender {
     desktop: Arc<dyn Desktop>,
     emulator: Emulator,
     screen: fn() -> Result<Box<dyn Screen>>,
-    out: mpsc::Sender<Message>,
+    out: Outbox,
     lent: HashMap<u32, Lent>,
     next_id: u32,
     lending: watch::Sender<usize>,
@@ -104,7 +111,7 @@ impl Lender {
         desktop: Arc<dyn Desktop>,
         emulator: Emulator,
         screen: fn() -> Result<Box<dyn Screen>>,
-        out: mpsc::Sender<Message>,
+        out: Outbox,
         lending: watch::Sender<usize>,
     ) -> Lender {
         Lender {
@@ -125,26 +132,29 @@ impl Lender {
             tokio::select! {
                 event = events.recv() => match event {
                     None => break,
-                    Some(LenderEvent::LendFocused) => {
-                        if let Err(e) = self.lend_focused().await {
+                    Some(LenderEvent::LendFocused(candidates)) => {
+                        if let Err(e) = self.lend_focused(&candidates).await {
                             warn!("could not lend the window: {e:#}");
                         }
                     }
-                    Some(LenderEvent::ReturnAll) | Some(LenderEvent::Disconnected) => {
-                        self.return_all(true).await;
-                    }
-                    Some(LenderEvent::FromFriend(message)) => self.on_message(message).await,
+                    Some(LenderEvent::ReturnAll) => self.return_all(None, true).await,
+                    Some(LenderEvent::ReturnFrom(edge)) => self.return_all(Some(edge), true).await,
+                    Some(LenderEvent::FromFriend(from, message)) => self.on_message(from, message).await,
                 },
                 _ = check.tick() => self.check().await,
             }
         }
-        self.return_all(false).await;
+        self.return_all(None, false).await;
         self.parking.close();
     }
 
-    async fn lend_focused(&mut self) -> Result<()> {
+    async fn lend_focused(&mut self, candidates: &[Edge]) -> Result<()> {
         let Some(window) = self.parking.focused()? else {
             bail!("no window is focused");
+        };
+        let bounds = self.desktop.bounds().ok();
+        let Some(to) = nearest_edge(candidates, window.rect, bounds) else {
+            bail!("nobody to lend to");
         };
         if self
             .lent
@@ -157,20 +167,24 @@ impl Lender {
         let rect = self.parking.park(&window, size)?;
         let id = self.next_id;
         self.next_id += 1;
-        info!(title = %window.title, "lending a window");
+        info!(title = %window.title, %to, "lending a window");
         let _ = self
             .out
-            .send(Message::Lend {
-                id,
-                title: window.title.clone(),
-                size,
-            })
+            .send((
+                to,
+                Message::Lend {
+                    id,
+                    title: window.title.clone(),
+                    size,
+                },
+            ))
             .await;
-        let streamer = Streamer::spawn(id, self.screen, self.out.clone());
+        let streamer = Streamer::spawn(id, to, self.screen, self.out.clone());
         streamer.follow(Some(rect));
         self.lent.insert(
             id,
             Lent {
+                to,
                 window,
                 rect,
                 streamer,
@@ -183,7 +197,17 @@ impl Lender {
         Ok(())
     }
 
-    async fn on_message(&mut self, message: Message) {
+    async fn on_message(&mut self, from: Edge, message: Message) {
+        let id = match &message {
+            Message::LendFrameAck { id }
+            | Message::LendReturn { id }
+            | Message::LendResize { id, .. }
+            | Message::LendInput { id, .. } => *id,
+            _ => return,
+        };
+        if self.lent.get(&id).is_none_or(|lent| lent.to != from) {
+            return debug!(id, "not lent there: ignored {message:?}");
+        }
         match message {
             Message::LendFrameAck { id } => {
                 if let Some(lent) = self.lent.get(&id) {
@@ -294,8 +318,8 @@ impl Lender {
                     info!("a lent window closed");
                     if let Some(lent) = self.lent.remove(&id) {
                         lent.streamer.follow(None);
+                        let _ = self.out.send((lent.to, Message::LendEnded { id })).await;
                     }
-                    let _ = self.out.send(Message::LendEnded { id }).await;
                     self.lending.send_replace(self.lent.len());
                 }
                 Err(e) => debug!("could not check a lent window: {e:#}"),
@@ -328,7 +352,7 @@ impl Lender {
             Err(e) => warn!("could not bring a lent window home: {e:#}"),
         }
         if tell_friend {
-            let _ = self.out.send(Message::LendEnded { id }).await;
+            let _ = self.out.send((lent.to, Message::LendEnded { id })).await;
         }
         self.lending.send_replace(self.lent.len());
         if self.lent.is_empty() {
@@ -336,12 +360,36 @@ impl Lender {
         }
     }
 
-    async fn return_all(&mut self, tell_friend: bool) {
-        let ids: Vec<u32> = self.lent.keys().copied().collect();
+    /// Brings home every lent window, or those lent to `from`.
+    async fn return_all(&mut self, from: Option<Edge>, tell_friend: bool) {
+        let ids: Vec<u32> = self
+            .lent
+            .iter()
+            .filter(|(_, lent)| from.is_none_or(|edge| lent.to == edge))
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             self.return_window(id, tell_friend).await;
         }
     }
+}
+
+/// Of `candidates`, the edge of the desktop closest to the window's center.
+fn nearest_edge(candidates: &[Edge], window: Rect, bounds: Option<Rect>) -> Option<Edge> {
+    let (cx, cy) = (window.x + window.w / 2.0, window.y + window.h / 2.0);
+    let distance = |edge: &Edge| match bounds {
+        None => 0.0,
+        Some(b) => match edge {
+            Edge::Left => cx - b.x,
+            Edge::Right => b.right() - cx,
+            Edge::Top => cy - b.y,
+            Edge::Bottom => b.bottom() - cy,
+        },
+    };
+    candidates
+        .iter()
+        .copied()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
 }
 
 /// Streams one lent window's pixels while it has a place.
@@ -351,13 +399,13 @@ struct Streamer {
 }
 
 impl Streamer {
-    fn spawn(id: u32, screen: fn() -> Result<Box<dyn Screen>>, out: mpsc::Sender<Message>) -> Self {
+    fn spawn(id: u32, to: Edge, screen: fn() -> Result<Box<dyn Screen>>, out: Outbox) -> Self {
         let (target, rx) = watch::channel(None);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let counter = in_flight.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("pokey-lend-{id}"))
-            .spawn(move || stream(id, screen, rx, counter, out));
+            .spawn(move || stream(id, to, screen, rx, counter, out));
         if let Err(e) = spawned {
             warn!("cannot stream a lent window: {e}");
         }
@@ -378,10 +426,11 @@ impl Streamer {
 
 fn stream(
     id: u32,
+    to: Edge,
     screen: fn() -> Result<Box<dyn Screen>>,
     target: watch::Receiver<Option<Rect>>,
     in_flight: Arc<AtomicUsize>,
-    out: mpsc::Sender<Message>,
+    out: Outbox,
 ) {
     let mut grabber = match screen() {
         Ok(grabber) => grabber,
@@ -418,7 +467,10 @@ fn stream(
                             Ok(jpeg) => {
                                 in_flight.fetch_add(1, Ordering::Relaxed);
                                 last_sent = Instant::now();
-                                if out.blocking_send(Message::LendFrame { id, jpeg }).is_err() {
+                                if out
+                                    .blocking_send((to, Message::LendFrame { id, jpeg }))
+                                    .is_err()
+                                {
                                     return;
                                 }
                             }

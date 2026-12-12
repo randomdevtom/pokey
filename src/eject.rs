@@ -13,7 +13,7 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::app::Command;
+use crate::{app::Command, config::Edge};
 
 /// Pokey's keys: Hyprland modifiers and key, description (shown in
 /// Hyprland's bind list and used to find the bind again), and the `pokey`
@@ -46,8 +46,12 @@ pub fn send_flick() -> Result<()> {
 }
 
 /// Asks the running Pokey to lend the focused window (`pokey lend`).
-pub fn send_lend() -> Result<()> {
-    send("lend")
+pub fn send_lend(edge: Option<Edge>) -> Result<()> {
+    send(match edge {
+        Some(Edge::Left) => "lend left",
+        Some(Edge::Right) => "lend right",
+        _ => "lend",
+    })
 }
 
 /// Asks the running Pokey to open or close the door (`pokey door`).
@@ -149,7 +153,13 @@ mod platform {
                         }
                         "lend" => {
                             debug!("lend key pressed");
-                            let _ = commands.send(Command::Lend);
+                            let _ = commands.send(Command::Lend(None));
+                        }
+                        "lend left" => {
+                            let _ = commands.send(Command::Lend(Some(Edge::Left)));
+                        }
+                        "lend right" => {
+                            let _ = commands.send(Command::Lend(Some(Edge::Right)));
                         }
                         "door open" => {
                             let _ = commands.send(Command::SetDoor(true));
@@ -259,7 +269,7 @@ mod platform {
                     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                         if msg.message == WM_HOTKEY {
                             let command = if msg.wParam == 2 {
-                                Command::Lend
+                                Command::Lend(None)
                             } else {
                                 Command::Flick
                             };

@@ -1,11 +1,17 @@
-//! Keeps one connection to the paired friend alive over iroh.
+//! Keeps one connection to each paired friend alive over iroh.
 //!
 //! The side with the smaller endpoint id dials (with backoff); the other side
-//! only accepts. Both sides reject connections from anyone but the friend.
+//! only accepts. The [`Doorman`] takes every incoming connection and hands it
+//! to that friend's link, rejecting anyone who isn't a friend.
 //! On each connection the dialing side opens one bidirectional stream, both
 //! sides send [`Message::Hello`], then door changes flow both ways.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use iroh::{
@@ -59,6 +65,65 @@ pub async fn bind_local_endpoint(secret: SecretKey) -> Result<(Endpoint, Endpoin
     let addr =
         EndpointAddr::new(endpoint.id()).with_ip_addr(SocketAddr::from(([127, 0, 0, 1], port)));
     Ok((endpoint, addr))
+}
+
+/// Takes incoming connections and hands each to its friend's link.
+#[derive(Clone, Default)]
+pub struct Doorman {
+    links: Arc<Mutex<HashMap<EndpointId, mpsc::Sender<Connection>>>>,
+}
+
+impl Doorman {
+    /// Starts accepting on `endpoint`; stops when the handle is dropped.
+    pub fn spawn(endpoint: &Endpoint) -> (Doorman, AbortOnDrop<()>) {
+        let doorman = Doorman::default();
+        let task = tokio::spawn(accept_loop(endpoint.clone(), doorman.clone()).in_current_span());
+        (doorman, AbortOnDrop(task))
+    }
+
+    /// Connections from `friend` go to the returned receiver until the
+    /// ticket is dropped.
+    fn expect(&self, friend: EndpointId) -> (Ticket, mpsc::Receiver<Connection>) {
+        let (tx, rx) = mpsc::channel(4);
+        self.links
+            .lock()
+            .expect("doorman lock")
+            .insert(friend, tx.clone());
+        let ticket = Ticket {
+            doorman: self.clone(),
+            friend,
+            tx,
+        };
+        (ticket, rx)
+    }
+
+    fn link_for(&self, friend: EndpointId) -> Option<mpsc::Sender<Connection>> {
+        self.links
+            .lock()
+            .expect("doorman lock")
+            .get(&friend)
+            .cloned()
+    }
+}
+
+/// A link's place with the [`Doorman`]; leaving it is dropping it.
+struct Ticket {
+    doorman: Doorman,
+    friend: EndpointId,
+    tx: mpsc::Sender<Connection>,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut links = self.doorman.links.lock().expect("doorman lock");
+        // A newer link for the same friend may have taken the place already.
+        if links
+            .get(&self.friend)
+            .is_some_and(|tx| tx.same_channel(&self.tx))
+        {
+            links.remove(&self.friend);
+        }
+    }
 }
 
 /// Who to keep connected to, and how to reach them.
@@ -129,15 +194,13 @@ impl<T> Drop for AbortOnDrop<T> {
 /// friend; messages queued while disconnected are dropped.
 pub async fn run(
     endpoint: Endpoint,
+    doorman: Doorman,
     friend: FriendTarget,
     mut local: watch::Receiver<Local>,
     mut out_queue: mpsc::Receiver<Message>,
     events: mpsc::Sender<LinkEvent>,
 ) {
-    let (incoming_tx, mut incoming) = mpsc::channel(4);
-    let _accept = AbortOnDrop(tokio::spawn(
-        accept_loop(endpoint.clone(), Some(friend.id), incoming_tx).in_current_span(),
-    ));
+    let (_ticket, mut incoming) = doorman.expect(friend.id);
     let dialer = endpoint.id().as_bytes() < friend.id.as_bytes();
     let mut backoff = MIN_BACKOFF;
     let mut next: Option<(Connection, bool)> = None;
@@ -186,16 +249,9 @@ pub async fn run(
     }
 }
 
-/// Accepts and immediately rejects every incoming connection. Used while no
-/// friend is paired.
-pub async fn reject_strangers(endpoint: Endpoint) {
-    let (tx, _rx) = mpsc::channel(1);
-    accept_loop(endpoint, None, tx).await;
-}
-
-async fn accept_loop(endpoint: Endpoint, friend: Option<EndpointId>, tx: mpsc::Sender<Connection>) {
+async fn accept_loop(endpoint: Endpoint, doorman: Doorman) {
     while let Some(incoming) = endpoint.accept().await {
-        let tx = tx.clone();
+        let doorman = doorman.clone();
         tokio::spawn(
             async move {
                 let conn = match incoming.await {
@@ -206,12 +262,12 @@ async fn accept_loop(endpoint: Endpoint, friend: Option<EndpointId>, tx: mpsc::S
                     }
                 };
                 let remote = conn.remote_id();
-                if Some(remote) != friend {
+                let Some(link) = doorman.link_for(remote) else {
                     warn!(%remote, "rejected a connection from someone who is not your friend");
                     conn.close(CLOSE_NOT_PAIRED.into(), b"not paired");
                     return;
-                }
-                let _ = tx.send(conn).await;
+                };
+                let _ = link.send(conn).await;
             }
             .in_current_span(),
         );

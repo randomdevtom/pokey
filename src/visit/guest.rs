@@ -16,7 +16,7 @@ use super::{bubble, host::FLICK_COOLDOWN, overlay::Overlay};
 use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
-    protocol::{HomeReason, Input, Message},
+    protocol::{HomeReason, Input, Message, Outbox},
 };
 
 /// Gap between the bubble and the edge of the screen.
@@ -25,12 +25,20 @@ const BUBBLE_MARGIN: f64 = 16.0;
 /// already resting there, not one moving into it: ignored.
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
-const CAPTURE_ID: u64 = 0;
-
 /// The eject key while visiting: Ctrl+Alt+Q.
 const EJECT: [Linux; 3] = [Linux::KeyLeftCtrl, Linux::KeyLeftAlt, Linux::KeyQ];
 /// The gun key while visiting: Ctrl+Alt+G switches arrow and gun.
 const GUN: [Linux; 3] = [Linux::KeyLeftCtrl, Linux::KeyLeftAlt, Linux::KeyG];
+
+/// Each edge is its own capture.
+fn capture_id(edge: Edge) -> u64 {
+    match edge {
+        Edge::Left => 0,
+        Edge::Right => 1,
+        Edge::Top => 2,
+        Edge::Bottom => 3,
+    }
+}
 
 fn position(edge: Edge) -> Position {
     match edge {
@@ -79,14 +87,25 @@ pub enum GuestEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Colors {
     pub me: Color,
-    pub friend: Color,
+    /// Each neighbor's color, by the edge that leads to them.
+    pub neighbors: [Color; 4],
+}
+
+impl Colors {
+    pub fn neighbor(&self, edge: Edge) -> Color {
+        self.neighbors[capture_id(edge) as usize]
+    }
+
+    pub fn set_neighbor(&mut self, edge: Edge, color: Color) {
+        self.neighbors[capture_id(edge) as usize] = color;
+    }
 }
 
 pub struct Guest {
     pub desktop: Arc<dyn Desktop>,
     pub overlay: Option<Overlay>,
     pub colors: watch::Receiver<Colors>,
-    pub out: mpsc::Sender<Message>,
+    pub out: Outbox,
     pub visiting: watch::Sender<bool>,
     /// True for a while after the friend flicked me out.
     pub flicked: watch::Sender<bool>,
@@ -125,7 +144,7 @@ impl Guest {
     }
 
     async fn show_bubble(&self, edge: Edge, along: f64, cursor: (f32, f32), jpeg: &[u8]) {
-        let _ = self.out.send(Message::BubbleAck).await;
+        let _ = self.out.send((edge, Message::BubbleAck)).await;
         let Some(overlay) = &self.overlay else { return };
         let frame = match bubble::decode(jpeg) {
             Ok(frame) => frame,
@@ -136,62 +155,82 @@ impl Guest {
         };
         let (x, y) = bubble_position(bounds, edge, along);
         let colors = *self.colors.borrow();
-        let pixels = super::overlay::bubble_sprite(&frame, cursor, colors.friend, colors.me);
+        let pixels =
+            super::overlay::bubble_sprite(&frame, cursor, colors.neighbor(edge), colors.me);
         overlay.show_bubble(x, y, pixels);
     }
 }
 
 /// Runs the capture side until `permit` is dropped.
 ///
-/// `permit` is `Some(edge)` while visiting is allowed (friend connected with
-/// their door open), with `edge` the edge of my desktop leading to them.
+/// `permit` lists the edges of my desktop I may cross: each leads to a
+/// neighbor who is connected with their door open.
 pub async fn run(
     guest: Guest,
-    mut permit: watch::Receiver<Option<Edge>>,
-    mut events: mpsc::Receiver<GuestEvent>,
+    mut permit: watch::Receiver<Vec<Edge>>,
+    mut events: mpsc::Receiver<(Edge, GuestEvent)>,
 ) {
     let mut capture: Option<InputCapture> = None;
-    let mut armed: Option<Edge> = None;
+    let mut armed: Vec<Edge> = Vec::new();
     let mut armed_at = std::time::Instant::now();
     let mut failed = false;
-    // After a flick, the edge stays closed until then.
-    let mut cooldown: Option<tokio::time::Instant> = None;
+    // Where my cursor is visiting now.
+    let mut visiting: Option<Edge> = None;
+    // After a flick, that edge stays closed until then.
+    let mut cooldown: Option<(Edge, tokio::time::Instant)> = None;
     // The gun stays out across visits until switched off.
     let mut gun = false;
     // The gun key's G, whose release the friend never sees either.
     let mut swallowed: Option<u32> = None;
 
     loop {
-        let permitted = *permit.borrow_and_update();
-        let wanted = if cooldown.is_some() { None } else { permitted };
+        let mut wanted = permit.borrow_and_update().clone();
+        if let Some((closed, _)) = cooldown {
+            wanted.retain(|e| *e != closed);
+        }
+        wanted.sort();
+        wanted.dedup();
         if wanted != armed {
-            if *guest.visiting.borrow() {
+            if visiting.is_some_and(|e| !wanted.contains(&e)) {
+                visiting = None;
                 release(&mut capture, &guest).await;
             }
-            if let (Some(c), Some(_)) = (capture.as_mut(), armed) {
-                let _ = c.destroy(CAPTURE_ID).await;
+            if let Some(c) = capture.as_mut() {
+                for edge in armed.iter().filter(|e| !wanted.contains(e)) {
+                    let _ = c.destroy(capture_id(*edge)).await;
+                }
             }
-            armed = None;
-            if let Some(edge) = wanted {
-                if capture.is_none() && !failed {
-                    match create_capture().await {
-                        Ok(c) => capture = Some(c),
-                        Err(e) => {
-                            warn!("cannot capture the cursor, so you can't visit: {e:#}");
-                            failed = true;
-                        }
+            armed.retain(|e| wanted.contains(e));
+            let new: Vec<Edge> = wanted
+                .iter()
+                .filter(|e| !armed.contains(e))
+                .copied()
+                .collect();
+            if !new.is_empty() && capture.is_none() && !failed {
+                match create_capture().await {
+                    Ok(c) => capture = Some(c),
+                    Err(e) => {
+                        warn!("cannot capture the cursor, so you can't visit: {e:#}");
+                        failed = true;
                     }
                 }
-                if let Some(c) = capture.as_mut() {
-                    match c.create(CAPTURE_ID, position(edge)).await {
+            }
+            if let Some(c) = capture.as_mut() {
+                for edge in new {
+                    match c.create(capture_id(edge), position(edge)).await {
                         Ok(()) => {
                             debug!(%edge, "edge armed");
-                            armed = Some(edge);
+                            armed.push(edge);
                             armed_at = std::time::Instant::now();
                         }
                         Err(e) => warn!("could not watch the {edge} edge: {e}"),
                     }
                 }
+            }
+            armed.sort();
+            // Ask again if one failed to arm: `wanted` is re-read on change.
+            if armed != wanted {
+                debug!(?wanted, ?armed, "not every edge could be armed");
             }
         }
 
@@ -204,7 +243,7 @@ pub async fn run(
 
         let cooled_down = async {
             match cooldown {
-                Some(until) => tokio::time::sleep_until(until).await,
+                Some((_, until)) => tokio::time::sleep_until(until).await,
                 None => std::future::pending().await,
             }
         };
@@ -221,48 +260,57 @@ pub async fn run(
             }
             event = events.recv() => match event {
                 None => break,
-                Some(GuestEvent::Home(reason)) => {
-                    if *guest.visiting.borrow() {
+                Some((from, GuestEvent::Home(reason))) => {
+                    if visiting == Some(from) {
                         info!(?reason, "back home");
+                        visiting = None;
                         release(&mut capture, &guest).await;
                     }
                     if reason == HomeReason::Flicked {
                         info!("flicked out: you can visit again in {} s", FLICK_COOLDOWN.as_secs());
-                        cooldown = Some(tokio::time::Instant::now() + FLICK_COOLDOWN);
+                        cooldown = Some((from, tokio::time::Instant::now() + FLICK_COOLDOWN));
                         guest.flicked.send_replace(true);
                     }
                 }
-                Some(GuestEvent::Bubble { along, cursor, jpeg }) => {
-                    if *guest.visiting.borrow() && let Some(edge) = armed {
-                        guest.show_bubble(edge, along, cursor, &jpeg).await;
+                Some((from, GuestEvent::Bubble { along, cursor, jpeg })) => {
+                    if visiting == Some(from) {
+                        guest.show_bubble(from, along, cursor, &jpeg).await;
                     }
                 }
-                Some(GuestEvent::Shot) => crate::sound::bang(),
+                Some((from, GuestEvent::Shot)) => {
+                    if visiting == Some(from) {
+                        crate::sound::bang();
+                    }
+                }
             },
             event = next_capture => match event {
                 None => {
                     warn!("cursor capture stopped");
                     capture = None;
-                    armed = None;
+                    armed.clear();
                     failed = true;
+                    visiting = None;
                     guest.set_visiting(false);
                 }
                 Some(Err(e)) => {
                     warn!("cursor capture failed: {e}");
                     capture = None;
-                    armed = None;
+                    armed.clear();
                     failed = true;
+                    visiting = None;
                     guest.set_visiting(false);
                 }
                 Some(Ok((_, CaptureEvent::Released))) => {
-                    if *guest.visiting.borrow() {
+                    if let Some(to) = visiting.take() {
                         info!("the compositor took the cursor back: coming home");
-                        let _ = guest.out.send(Message::Leave).await;
+                        let _ = guest.out.send((to, Message::Leave)).await;
                         guest.set_visiting(false);
                     }
                 }
-                Some(Ok((_, CaptureEvent::Begin))) => {
-                    let Some(edge) = armed else { continue };
+                Some(Ok((id, CaptureEvent::Begin))) => {
+                    let Some(edge) = armed.iter().copied().find(|e| capture_id(*e) == id) else {
+                        continue;
+                    };
                     if armed_at.elapsed() < SETTLE {
                         debug!("cursor was already at the edge; move into it to visit");
                         release(&mut capture, &guest).await;
@@ -272,44 +320,44 @@ pub async fn run(
                         (Ok(bounds), Ok((x, y))) => bounds.along(edge, x, y),
                         _ => 0.5,
                     };
-                    info!("crossing to your friend");
+                    info!(%edge, "crossing to your neighbor");
+                    visiting = Some(edge);
                     guest.set_visiting(true);
-                    let _ = guest.out.send(Message::Enter { along }).await;
+                    let _ = guest.out.send((edge, Message::Enter { along })).await;
                     if gun {
-                        let _ = guest.out.send(Message::Gun { on: true }).await;
+                        let _ = guest.out.send((edge, Message::Gun { on: true })).await;
                     }
                 }
                 Some(Ok((_, CaptureEvent::Input(event)))) => {
-                    if !*guest.visiting.borrow() {
-                        continue;
-                    }
+                    let Some(to) = visiting else { continue };
                     let pressed = |keys: &[Linux]| {
                         matches!(event, Event::Keyboard(KeyboardEvent::Key { key, state: 1, .. }) if key == keys[2] as u32)
                             && capture.as_ref().is_some_and(|c| c.keys_pressed(keys))
                     };
                     if pressed(&EJECT) {
                         info!("eject key: coming home");
-                        let _ = guest.out.send(Message::Leave).await;
+                        let _ = guest.out.send((to, Message::Leave)).await;
+                        visiting = None;
                         release(&mut capture, &guest).await;
                     } else if pressed(&GUN) {
                         gun = !gun;
                         info!("gun {}", if gun { "out" } else { "away" });
                         swallowed = Some(Linux::KeyG as u32);
-                        let _ = guest.out.send(Message::Gun { on: gun }).await;
+                        let _ = guest.out.send((to, Message::Gun { on: gun })).await;
                     } else if let Event::Keyboard(KeyboardEvent::Key { key, state: 0, .. }) = event
                         && swallowed == Some(key)
                     {
                         swallowed = None;
                     } else if let Some(input) = to_input(event) {
-                        let _ = guest.out.send(Message::Input(input)).await;
+                        let _ = guest.out.send((to, Message::Input(input))).await;
                     }
                 }
             },
         }
     }
 
-    if *guest.visiting.borrow() {
-        let _ = guest.out.send(Message::Leave).await;
+    if let Some(to) = visiting {
+        let _ = guest.out.send((to, Message::Leave)).await;
         release(&mut capture, &guest).await;
     }
     if let Some(mut c) = capture {

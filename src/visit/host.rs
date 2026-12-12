@@ -7,7 +7,7 @@
 //! the visitor. Keys go to whichever window has focus.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -25,7 +25,7 @@ use super::{
 use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
-    protocol::{HomeReason, Input, Message},
+    protocol::{HomeReason, Input, Message, Outbox},
 };
 
 /// A visitor holding a button this long without sending anything gets their
@@ -42,24 +42,42 @@ const FLICK_FRAME: Duration = Duration::from_millis(16);
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostSettings {
     pub door_open: bool,
-    /// The edge of my desktop that leads to the friend (where they enter).
-    pub edge: Edge,
-    pub friend_name: String,
-    pub friend_color: Color,
     /// Gun shots leave holes and go bang (the owner's "Allow effects").
     pub effects: bool,
+    /// My neighbors, by the edge of my desktop that leads to each (where
+    /// they enter).
+    pub neighbors: Vec<(Edge, Visitor)>,
+}
+
+/// How a neighbor's cursor looks on my screen.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Visitor {
+    pub name: String,
+    pub color: Color,
+}
+
+impl HostSettings {
+    fn visitor(&self, edge: Edge) -> Visitor {
+        self.neighbors
+            .iter()
+            .find(|(e, _)| *e == edge)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug)]
 pub enum HostEvent {
-    /// `Enter`, `Input` or `Leave` from the friend.
-    Message(Message),
-    Disconnected,
+    /// `Enter`, `Input` or `Leave` from the neighbor behind that edge.
+    Message(Edge, Message),
+    Disconnected(Edge),
     /// The owner pressed the eject key.
     Flick,
 }
 
 struct Visit {
+    /// The edge leading to the visitor's own computer: where they came in.
+    from: Edge,
     bounds: Rect,
     /// The monitors, for the visitor's bubble (it shows the one they're on).
     monitors: Vec<Rect>,
@@ -81,11 +99,12 @@ pub struct Host {
     emulator: Emulator,
     overlay: Option<Overlay>,
     settings: watch::Receiver<HostSettings>,
-    out: mpsc::Sender<Message>,
+    out: Outbox,
     visitor_here: watch::Sender<bool>,
     bubble: Option<Streamer>,
     visit: Option<Visit>,
-    flicked_until: Option<Instant>,
+    /// Flicked visitors, by where they come from, and when they may return.
+    flicked_until: HashMap<Edge, Instant>,
     effects: Effects,
 }
 
@@ -95,7 +114,7 @@ impl Host {
         emulator: Emulator,
         overlay: Option<Overlay>,
         settings: watch::Receiver<HostSettings>,
-        out: mpsc::Sender<Message>,
+        out: Outbox,
         visitor_here: watch::Sender<bool>,
         bubble: Option<Streamer>,
     ) -> Self {
@@ -108,7 +127,7 @@ impl Host {
             visitor_here,
             bubble,
             visit: None,
-            flicked_until: None,
+            flicked_until: HashMap::new(),
             effects: Effects::default(),
         }
     }
@@ -125,12 +144,13 @@ impl Host {
         let gun = visit.gun && settings.effects;
         let (x, y) = visit.pos;
         if redraw || gun != visit.showing_gun {
+            let visitor = settings.visitor(visit.from);
             if gun {
                 overlay.hide_cursor();
-                overlay.show_gun(x, y, settings.friend_color);
+                overlay.show_gun(x, y, visitor.color);
             } else {
                 overlay.hide_gun();
-                overlay.show_cursor(x, y, settings.friend_color, &settings.friend_name);
+                overlay.show_cursor(x, y, visitor.color, &visitor.name);
             }
             visit.showing_gun = gun;
         } else if gun {
@@ -147,7 +167,7 @@ impl Host {
         if !self.settings.borrow().effects {
             return;
         }
-        let (x, y) = visit.pos;
+        let (from, (x, y)) = (visit.from, visit.pos);
         if let Some(overlay) = &self.overlay {
             self.effects.shoot(overlay, x, y);
         }
@@ -155,15 +175,15 @@ impl Host {
         if matches!(self.emulator, Emulator::Native { .. }) {
             crate::sound::bang();
         }
-        let _ = self.out.send(Message::Shot).await;
+        let _ = self.out.send((from, Message::Shot)).await;
     }
 
     /// Points the bubble at the visitor (or stops it).
     fn follow(&self) {
         let Some(bubble) = &self.bubble else { return };
-        let edge = self.settings.borrow().edge;
         bubble.follow(self.visit.as_ref().map(|visit| {
             Target {
+                to: visit.from,
                 bounds: visit.bounds,
                 screen: visit
                     .monitors
@@ -173,7 +193,7 @@ impl Host {
                     .unwrap_or(visit.bounds),
                 x: visit.pos.0,
                 y: visit.pos.1,
-                along: visit.bounds.along(edge, visit.pos.0, visit.pos.1),
+                along: visit.bounds.along(visit.from, visit.pos.0, visit.pos.1),
             }
         }));
     }
@@ -184,8 +204,12 @@ impl Host {
             tokio::select! {
                 event = events.recv() => match event {
                     None => break,
-                    Some(HostEvent::Message(message)) => self.on_message(message).await,
-                    Some(HostEvent::Disconnected) => self.end_visit().await,
+                    Some(HostEvent::Message(from, message)) => self.on_message(from, message).await,
+                    Some(HostEvent::Disconnected(from)) => {
+                        if self.visit.as_ref().is_some_and(|v| v.from == from) {
+                            self.end_visit().await;
+                        }
+                    }
                     Some(HostEvent::Flick) => self.flick().await,
                 },
                 changed = self.settings.changed() => {
@@ -206,9 +230,14 @@ impl Host {
         self.end_visit().await;
     }
 
-    async fn on_message(&mut self, message: Message) {
+    async fn on_message(&mut self, from: Edge, message: Message) {
+        if let Message::Enter { along } = message {
+            return self.on_enter(from, along).await;
+        }
+        if self.visit.as_ref().is_none_or(|v| v.from != from) {
+            return debug!(?from, "not visiting from there: ignored {message:?}");
+        }
         match message {
-            Message::Enter { along } => self.on_enter(along).await,
             Message::Input(input) => {
                 if self.visit.is_some()
                     && let Err(e) = self.on_input(input).await
@@ -236,49 +265,47 @@ impl Host {
         }
     }
 
-    async fn on_enter(&mut self, along: f64) {
+    async fn on_enter(&mut self, from: Edge, along: f64) {
+        let refuse = |reason| (from, Message::SendHome { reason });
         if self
             .flicked_until
-            .is_some_and(|until| Instant::now() < until)
+            .get(&from)
+            .is_some_and(|until| Instant::now() < *until)
         {
             debug!("flicked visitor came back too soon");
-            let _ = self
-                .out
-                .send(Message::SendHome {
-                    reason: HomeReason::Flicked,
-                })
-                .await;
+            let _ = self.out.send(refuse(HomeReason::Flicked)).await;
             return;
         }
         let settings = self.settings.borrow().clone();
         if !settings.door_open {
             debug!("visitor knocked on a closed door");
-            let _ = self
-                .out
-                .send(Message::SendHome {
-                    reason: HomeReason::DoorClosed,
-                })
-                .await;
+            let _ = self.out.send(refuse(HomeReason::DoorClosed)).await;
             return;
+        }
+        match self.visit.as_ref().map(|v| v.from) {
+            // Their cursor came back after a hiccup: start over.
+            Some(current) if current == from => self.end_visit().await,
+            Some(_) => {
+                debug!(?from, "someone else is visiting");
+                let _ = self.out.send(refuse(HomeReason::Busy)).await;
+                return;
+            }
+            None => {}
         }
         let bounds = match self.desktop.bounds() {
             Ok(bounds) => bounds,
             Err(e) => {
                 warn!("cannot host a visitor: {e:#}");
-                let _ = self
-                    .out
-                    .send(Message::SendHome {
-                        reason: HomeReason::DoorClosed,
-                    })
-                    .await;
+                let _ = self.out.send(refuse(HomeReason::DoorClosed)).await;
                 return;
             }
         };
-        let pos = bounds.point_on(settings.edge, along);
-        info!("{} is visiting", settings.friend_name);
+        let pos = bounds.point_on(from, along);
+        info!("{} is visiting", settings.visitor(from).name);
         let now = Instant::now();
         let monitors = self.desktop.monitors().unwrap_or_else(|_| vec![bounds]);
         self.visit = Some(Visit {
+            from,
             bounds,
             monitors,
             pos,
@@ -296,10 +323,10 @@ impl Host {
     }
 
     async fn on_input(&mut self, input: Input) -> Result<()> {
-        let edge = self.settings.borrow().edge;
         let Some(visit) = self.visit.as_mut() else {
             return Ok(());
         };
+        let edge = visit.from;
         visit.last_input = Instant::now();
         match input {
             Input::Motion { dx, dy } => {
@@ -377,25 +404,33 @@ impl Host {
             debug!("eject key, but nobody is visiting");
             return;
         };
-        let (from, bounds) = (visit.pos, visit.bounds);
-        let settings = self.settings.borrow().clone();
-        info!("flicking {} out", settings.friend_name);
-        self.flicked_until = Some(Instant::now() + FLICK_COOLDOWN);
+        let (side, from, bounds) = (visit.from, visit.pos, visit.bounds);
+        info!("flicking {} out", self.settings.borrow().visitor(side).name);
+        self.flicked_until
+            .insert(side, Instant::now() + FLICK_COOLDOWN);
         let _ = self
             .out
-            .send(Message::SendHome {
-                reason: HomeReason::Flicked,
-            })
+            .send((
+                side,
+                Message::SendHome {
+                    reason: HomeReason::Flicked,
+                },
+            ))
             .await;
         self.finish_visit(false).await;
         if let Some(overlay) = self.overlay.clone() {
-            tokio::spawn(animate_flick(overlay, from, settings.edge, bounds));
+            tokio::spawn(animate_flick(overlay, from, side, bounds));
         }
     }
 
     async fn send_home(&mut self, reason: HomeReason) {
         debug!(?reason, "sending visitor home");
-        let _ = self.out.send(Message::SendHome { reason }).await;
+        if let Some(visit) = &self.visit {
+            let _ = self
+                .out
+                .send((visit.from, Message::SendHome { reason }))
+                .await;
+        }
         self.end_visit().await;
     }
 
@@ -435,13 +470,8 @@ impl Host {
                 overlay.hide_cursor();
             } else if visit.showing_gun {
                 // The flick animates the arrow: bring it back for that.
-                let settings = self.settings.borrow();
-                overlay.show_cursor(
-                    visit.pos.0,
-                    visit.pos.1,
-                    settings.friend_color,
-                    &settings.friend_name,
-                );
+                let visitor = self.settings.borrow().visitor(visit.from);
+                overlay.show_cursor(visit.pos.0, visit.pos.1, visitor.color, &visitor.name);
             }
         }
         self.follow();

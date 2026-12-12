@@ -17,7 +17,7 @@ use crate::{
     app::{self, AppState, Command, GuestKind, Visiting},
     config::{Color, Config, Edge, Friend, Profile, Store},
     link::{AbortOnDrop, bind_local_endpoint},
-    protocol::{Input, Message},
+    protocol::{Input, Message, Outbox},
     visit::guest::GuestEvent,
 };
 
@@ -89,7 +89,7 @@ pub async fn start() -> Result<FakeFriend> {
             if let Err(e) = app::run(
                 fake_endpoint,
                 fake_store,
-                Some(real_addr),
+                vec![real_addr],
                 Visiting::fake(GuestKind::Scripted),
                 commands_rx,
                 state_tx,
@@ -134,7 +134,7 @@ async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Rece
             () = async { tokio::time::sleep_until(lend_at.expect("armed")).await }, if lend_at.is_some() => {
                 next_lend = None;
                 info!("fake friend lends you a window");
-                let _ = commands.send(Command::Lend);
+                let _ = commands.send(Command::Lend(None));
             }
             changed = state.changed() => {
                 if changed.is_err() {
@@ -142,7 +142,7 @@ async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Rece
                 }
                 let (your_door, lending) = {
                     let now = state.borrow_and_update();
-                    let door = now.friend.as_ref().filter(|f| f.connected).map(|f| f.door_open);
+                    let door = now.friends.first().filter(|f| f.connected).map(|f| f.door_open);
                     (door, now.lending > 0)
                 };
                 let now = tokio::time::Instant::now();
@@ -173,9 +173,9 @@ async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Rece
 /// [`VISIT_EVERY`] they cross onto your screen, draw a circle and walk back
 /// out over the edge. They never click or type.
 pub async fn visit_script(
-    mut permit: watch::Receiver<Option<Edge>>,
-    mut events: mpsc::Receiver<GuestEvent>,
-    out: mpsc::Sender<Message>,
+    mut permit: watch::Receiver<Vec<Edge>>,
+    mut events: mpsc::Receiver<(Edge, GuestEvent)>,
+    out: Outbox,
     visiting: watch::Sender<bool>,
 ) {
     let mut every = tokio::time::interval(VISIT_EVERY);
@@ -193,14 +193,14 @@ pub async fn visit_script(
                 }
             }
             _ = every.tick() => {
-                let Some(edge) = *permit.borrow() else { continue };
+                let Some(edge) = permit.borrow().first().copied() else { continue };
                 info!("fake friend visits your screen");
                 visiting.send_replace(true);
-                let _ = out.send(Message::Enter { along: 0.4 }).await;
+                let _ = out.send((edge, Message::Enter { along: 0.4 })).await;
                 let (sent_home, frames, shots) = walk(edge, &mut events, &out).await;
                 info!(frames, shots, "fake friend saw your screen in their bubble");
                 if !sent_home {
-                    let _ = out.send(Message::Leave).await;
+                    let _ = out.send((edge, Message::Leave)).await;
                 }
                 visiting.send_replace(false);
                 info!("fake friend went home");
@@ -214,9 +214,10 @@ pub async fn visit_script(
 /// frames came and how many shots landed.
 async fn walk(
     edge: Edge,
-    events: &mut mpsc::Receiver<GuestEvent>,
-    out: &mpsc::Sender<Message>,
+    events: &mut mpsc::Receiver<(Edge, GuestEvent)>,
+    out: &Outbox,
 ) -> (bool, u32, u32) {
+    let send = |message| out.send((edge, message));
     const BTN_LEFT: u32 = 0x110;
     let (mut frames, mut shots) = (0, 0);
     // Moving toward `edge` (on my side) goes deeper into your screen.
@@ -231,16 +232,16 @@ async fn walk(
         tokio::select! {
             _ = frame.tick() => {}
             event = events.recv() => match event {
-                Some(GuestEvent::Bubble { .. }) => {
+                Some((_, GuestEvent::Bubble { .. })) => {
                     frames += 1;
-                    let _ = out.send(Message::BubbleAck).await;
+                    let _ = send(Message::BubbleAck).await;
                     continue;
                 }
-                Some(GuestEvent::Shot) => {
+                Some((_, GuestEvent::Shot)) => {
                     shots += 1;
                     continue;
                 }
-                Some(GuestEvent::Home(_)) | None => return (true, frames, shots),
+                Some((_, GuestEvent::Home(_))) | None => return (true, frames, shots),
             },
         }
         let gun = match step.checked_sub(WALK_IN) {
@@ -249,16 +250,15 @@ async fn walk(
             _ => None,
         };
         if let Some(gun) = gun {
-            let _ = out.send(gun).await;
+            let _ = send(gun).await;
         }
         if step > WALK_IN && step < WALK_IN + CIRCLE && (step - WALK_IN).is_multiple_of(70) {
             for pressed in [true, false] {
-                let _ = out
-                    .send(Message::Input(Input::Button {
-                        button: BTN_LEFT,
-                        pressed,
-                    }))
-                    .await;
+                let _ = send(Message::Input(Input::Button {
+                    button: BTN_LEFT,
+                    pressed,
+                }))
+                .await;
             }
         }
         let (dx, dy) = if step < WALK_IN {
@@ -270,8 +270,7 @@ async fn walk(
         } else {
             (-inward.0 * 6.0, -inward.1 * 6.0)
         };
-        if out
-            .send(Message::Input(Input::Motion { dx, dy }))
+        if send(Message::Input(Input::Motion { dx, dy }))
             .await
             .is_err()
         {

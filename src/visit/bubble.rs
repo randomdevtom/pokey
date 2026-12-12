@@ -17,11 +17,15 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 use super::screen::{Image, Screen};
-use crate::{desktop::Rect, protocol::Message};
+use crate::{
+    config::Edge,
+    desktop::Rect,
+    protocol::{Message, Outbox},
+};
 
 pub const WIDTH: f64 = 480.0;
 pub const HEIGHT: f64 = 300.0;
@@ -35,6 +39,8 @@ pub const STALL: Duration = Duration::from_secs(1);
 /// it is (0..1), on the owner's desktop.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Target {
+    /// The neighbor the visitor came from: where frames go.
+    pub to: Edge,
     pub bounds: Rect,
     /// The monitor the visitor is on: what the bubble shows.
     pub screen: Rect,
@@ -55,7 +61,7 @@ impl Streamer {
     /// arrives.
     pub fn spawn(
         screen: impl FnOnce() -> Result<Box<dyn Screen>> + Send + 'static,
-        out: mpsc::Sender<Message>,
+        out: Outbox,
     ) -> Streamer {
         let (target, target_rx) = watch::channel(None);
         let in_flight = Arc::new(AtomicUsize::new(0));
@@ -88,7 +94,7 @@ fn stream(
     screen: impl FnOnce() -> Result<Box<dyn Screen>>,
     target: watch::Receiver<Option<Target>>,
     in_flight: Arc<AtomicUsize>,
-    out: mpsc::Sender<Message>,
+    out: Outbox,
 ) {
     let mut screen = Some(screen);
     let mut grabber: Option<Box<dyn Screen>> = None;
@@ -123,7 +129,7 @@ fn stream(
                     Ok(Some(message)) => {
                         in_flight.fetch_add(1, Ordering::Relaxed);
                         last_sent = Instant::now();
-                        if out.blocking_send(message).is_err() {
+                        if out.blocking_send((target.to, message)).is_err() {
                             return;
                         }
                     }
@@ -221,6 +227,7 @@ mod tests {
 
     fn target(x: f64, y: f64) -> Target {
         Target {
+            to: Edge::Right,
             bounds: Rect {
                 w: 3840.0,
                 ..SCREEN

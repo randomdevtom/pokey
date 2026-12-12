@@ -67,14 +67,21 @@ enum Cmd {
         #[command(flatten)]
         profile: ProfileArgs,
     },
-    /// Show this computer's id, the paired friend and the door settings.
+    /// Show this computer's id, your neighbors and the door settings.
     Status,
-    /// Forget the paired friend.
-    Forget,
+    /// Forget a paired friend: the one behind that edge, or everyone.
+    Forget {
+        #[arg(long)]
+        edge: Option<Edge>,
+    },
     /// Flick your visitor off your screen (what Ctrl+Alt+Q runs).
     Flick,
-    /// Lend the focused window to your friend (what Ctrl+Alt+S runs).
-    Lend,
+    /// Lend the focused window (what Ctrl+Alt+S runs): to the neighbor
+    /// behind that edge, or the nearest one.
+    Lend {
+        #[arg(long)]
+        edge: Option<Edge>,
+    },
     /// Install the latest Pokey release now, if it is newer.
     Update,
     /// Bring every lent window home.
@@ -121,12 +128,24 @@ fn main() -> Result<()> {
         Some(Cmd::Join { code, profile }) => runtime.block_on(join(&code, profile)),
         Some(Cmd::Status) => status(),
         Some(Cmd::Flick) => pokey::eject::send_flick(),
-        Some(Cmd::Lend) => pokey::eject::send_lend(),
+        Some(Cmd::Lend { edge }) => pokey::eject::send_lend(edge),
         Some(Cmd::BringBack) => pokey::eject::send_bring_back(),
         Some(Cmd::Door { state }) => pokey::eject::send_door(matches!(state, DoorState::Open)),
-        Some(Cmd::Forget) => {
-            Store::default_location()?.update(|c| c.forget_friend())?;
-            println!("Friend forgotten.");
+        Some(Cmd::Forget { edge }) => {
+            let store = Store::default_location()?;
+            match edge {
+                Some(edge) => {
+                    let Some(friend) = store.load_config()?.friend_on(edge).cloned() else {
+                        anyhow::bail!("nobody sits on your {edge} side");
+                    };
+                    store.update(|c| c.forget_friend(friend.id))?;
+                    println!("Forgot {}.", friend.name);
+                }
+                None => {
+                    store.update(|c| c.forget_all_friends())?;
+                    println!("Forgot everyone.");
+                }
+            }
             Ok(())
         }
     }
@@ -289,7 +308,7 @@ async fn start_core(start: Start, window: bool) -> Result<Core> {
         (
             fake.endpoint.clone(),
             fake.store.clone(),
-            Some(fake.friend_addr.clone()),
+            vec![fake.friend_addr.clone()],
             Some(fake),
         )
     } else {
@@ -298,7 +317,7 @@ async fn start_core(start: Start, window: bool) -> Result<Core> {
         pokey::update::clean_up();
         updates_from = Some(store.clone());
         let endpoint = link::bind_endpoint(store.secret_key()?).await?;
-        (endpoint, store, None, None)
+        (endpoint, store, Vec::new(), None)
     };
 
     let mut visiting = app::Visiting::native_or_unsupported();
@@ -454,10 +473,13 @@ async fn console(commands: mpsc::UnboundedSender<Command>, state: watch::Receive
                 println!("Keep door open: {}", if keep { "on" } else { "off" });
                 Command::SetKeepDoorOpen(keep)
             }
-            "forget" => Command::ForgetFriend,
+            "forget left" => Command::ForgetFriend(Edge::Left),
+            "forget right" => Command::ForgetFriend(Edge::Right),
             "quit" | "exit" => Command::Quit,
             other => {
-                println!("Unknown command {other:?}. Try open, close, keep, forget or quit.");
+                println!(
+                    "Unknown command {other:?}. Try open, close, keep, forget left, forget right or quit."
+                );
                 continue;
             }
         };
@@ -508,10 +530,10 @@ fn finish_pairing(store: &Store, friend: pokey::config::Friend) -> Result<()> {
     );
     if let Some(old) = store
         .load_config()?
-        .friend()
+        .friend_on(friend.edge)
         .filter(|old| old.id != friend.id)
     {
-        info!("replacing previous friend {}", old.name);
+        info!("replacing {}, who sat there before", old.name);
     }
     store.update(|c| c.set_friend(friend))?;
     println!("{message}");
@@ -524,12 +546,14 @@ fn status() -> Result<()> {
     println!("Config:     {}", store.config_path().display());
     println!("This computer: {}", store.secret_key()?.public());
     println!("You:        {} ({})", config.me.name, config.me.color);
-    match config.friend() {
-        Some(f) => println!(
+    if config.friends.is_empty() {
+        println!("Friends:    not paired");
+    }
+    for f in &config.friends {
+        println!(
             "Friend:     {} ({}), on your {} side\n            {}",
             f.name, f.color, f.edge, f.id
-        ),
-        None => println!("Friend:     not paired"),
+        );
     }
     println!(
         "Door:       {}",

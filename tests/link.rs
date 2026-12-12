@@ -6,7 +6,7 @@ use iroh::{Endpoint, EndpointAddr, SecretKey};
 use pokey::{
     app::{self, AppState, Command, GuestKind, Visiting},
     config::{Color, Config, Edge, Friend, Profile, Store},
-    link::{self, FriendTarget, LinkEvent, Local, bind_local_endpoint},
+    link::{self, Doorman, FriendTarget, LinkEvent, Local, bind_local_endpoint},
     protocol::{ALPN, Message},
 };
 use tokio::sync::{mpsc, watch};
@@ -59,8 +59,24 @@ async fn friends_connect_and_share_changes() {
     };
     let (a_out, a_out_rx) = mpsc::channel(16);
     let (_b_out, b_out_rx) = mpsc::channel(16);
-    tokio::spawn(link::run(a.clone(), target_b, local_a_rx, a_out_rx, a_tx));
-    tokio::spawn(link::run(b.clone(), target_a, local_b_rx, b_out_rx, b_tx));
+    let (doorman_a, _accept_a) = Doorman::spawn(&a);
+    let (doorman_b, _accept_b) = Doorman::spawn(&b);
+    tokio::spawn(link::run(
+        a.clone(),
+        doorman_a,
+        target_b,
+        local_a_rx,
+        a_out_rx,
+        a_tx,
+    ));
+    tokio::spawn(link::run(
+        b.clone(),
+        doorman_b,
+        target_a,
+        local_b_rx,
+        b_out_rx,
+        b_tx,
+    ));
 
     assert_eq!(
         next(&mut a_events).await,
@@ -128,8 +144,10 @@ async fn strangers_are_rejected() {
     let (_local, local_rx) = watch::channel(local("A", true));
     let (tx, _events) = mpsc::channel(16);
     let (_out, out_rx) = mpsc::channel(16);
+    let (doorman, _accept) = Doorman::spawn(&a);
     tokio::spawn(link::run(
         a,
+        doorman,
         FriendTarget::by_id(friend),
         local_rx,
         out_rx,
@@ -200,7 +218,7 @@ async fn apps_see_each_others_door_and_remember_it_when_asked() {
     let a_app = tokio::spawn(app::run(
         a,
         a_store.clone(),
-        Some(b_addr),
+        vec![b_addr],
         Visiting::fake(GuestKind::Off),
         a_cmd_rx,
         a_state_tx,
@@ -208,22 +226,22 @@ async fn apps_see_each_others_door_and_remember_it_when_asked() {
     tokio::spawn(app::run(
         b,
         b_store,
-        Some(a_addr),
+        vec![a_addr],
         Visiting::fake(GuestKind::Off),
         b_cmd_rx,
         b_state_tx,
     ));
 
     wait_for(&mut b_state, "B to connect", |s| {
-        s.friend.as_ref().is_some_and(|f| f.connected)
+        s.friends.first().is_some_and(|f| f.connected)
     })
     .await;
     assert!(!a_state.borrow().door_open, "door must start closed");
-    assert_eq!(b_state.borrow().friend.as_ref().unwrap().name, "A");
+    assert_eq!(b_state.borrow().friends[0].name, "A");
 
     a_cmd.send(Command::SetDoor(true)).unwrap();
     wait_for(&mut b_state, "B to see A's door open", |s| {
-        s.friend.as_ref().is_some_and(|f| f.door_open)
+        s.friends.first().is_some_and(|f| f.door_open)
     })
     .await;
 
@@ -232,14 +250,23 @@ async fn apps_see_each_others_door_and_remember_it_when_asked() {
     let saved = a_store.load_config().unwrap();
     assert!(saved.keep_door_open && saved.door_open && saved.door_on_launch());
 
-    a_cmd.send(Command::SetEdge(Edge::Top)).unwrap();
+    a_cmd
+        .send(Command::MoveFriend {
+            from: Edge::Right,
+            to: Edge::Left,
+        })
+        .unwrap();
     wait_for(&mut b_state, "B to get the mirrored edge", |s| {
-        s.friend.as_ref().is_some_and(|f| f.edge == Edge::Bottom)
+        s.friends.first().is_some_and(|f| f.edge == Edge::Right)
+    })
+    .await;
+    wait_for(&mut a_state, "A to see B moved", |s| {
+        s.friends.first().is_some_and(|f| f.edge == Edge::Left)
     })
     .await;
     assert_eq!(
         a_store.load_config().unwrap().friend().unwrap().edge,
-        Edge::Top
+        Edge::Left
     );
 
     let pink: Color = "#e93d82".parse().unwrap();
@@ -250,16 +277,16 @@ async fn apps_see_each_others_door_and_remember_it_when_asked() {
         }))
         .unwrap();
     wait_for(&mut b_state, "B to see A's new name", |s| {
-        s.friend
-            .as_ref()
+        s.friends
+            .first()
             .is_some_and(|f| f.name == "Ana" && f.color == pink)
     })
     .await;
 
-    b_cmd.send(Command::ForgetFriend).unwrap();
-    wait_for(&mut b_state, "B to forget A", |s| s.friend.is_none()).await;
+    b_cmd.send(Command::ForgetFriend(Edge::Right)).unwrap();
+    wait_for(&mut b_state, "B to forget A", |s| s.friends.is_empty()).await;
     wait_for(&mut a_state, "A to see B go", |s| {
-        s.friend.as_ref().is_some_and(|f| !f.connected)
+        s.friends.first().is_some_and(|f| !f.connected)
     })
     .await;
 
@@ -269,4 +296,92 @@ async fn apps_see_each_others_door_and_remember_it_when_asked() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+/// Builds a store with these neighbors.
+fn row_store(dir: &std::path::Path, me: &str, neighbors: &[(&Endpoint, Edge)]) -> Store {
+    let store = Store::at(dir);
+    store
+        .save_config(&Config {
+            me: profile(me),
+            friends: neighbors
+                .iter()
+                .map(|(endpoint, edge)| Friend {
+                    id: endpoint.id(),
+                    name: "someone".into(),
+                    color: Color::DEFAULT,
+                    edge: *edge,
+                })
+                .collect(),
+            ..Config::default()
+        })
+        .unwrap();
+    store
+}
+
+#[tokio::test]
+async fn the_middle_of_a_row_is_connected_both_ways() {
+    let dir = tempfile::tempdir().unwrap();
+    let dirs: Vec<_> = ["a", "b", "c"].iter().map(|n| dir.path().join(n)).collect();
+    let mut endpoints = Vec::new();
+    for d in &dirs {
+        endpoints.push(
+            bind_local_endpoint(Store::at(d).secret_key().unwrap())
+                .await
+                .unwrap(),
+        );
+    }
+    let [(a, a_addr), (b, b_addr), (c, c_addr)] = <[_; 3]>::try_from(endpoints).unwrap();
+    // A | B | C: B has A on the left and C on the right.
+    let stores = [
+        row_store(&dirs[0], "A", &[(&b, Edge::Right)]),
+        row_store(&dirs[1], "B", &[(&a, Edge::Left), (&c, Edge::Right)]),
+        row_store(&dirs[2], "C", &[(&b, Edge::Left)]),
+    ];
+    let addrs = vec![a_addr, b_addr, c_addr];
+    let mut commands = Vec::new();
+    let mut states = Vec::new();
+    for (endpoint, store) in [a, b, c].into_iter().zip(stores) {
+        let (cmd, cmd_rx) = mpsc::unbounded_channel();
+        let (state_tx, state) = watch::channel(AppState::default());
+        tokio::spawn(app::run(
+            endpoint,
+            store,
+            addrs.clone(),
+            Visiting::fake(GuestKind::Off),
+            cmd_rx,
+            state_tx,
+        ));
+        commands.push(cmd);
+        states.push(state);
+    }
+
+    wait_for(&mut states[1], "B to see both neighbors", |s| {
+        s.friends.len() == 2 && s.friends.iter().all(|f| f.connected)
+    })
+    .await;
+    assert_eq!(states[1].borrow().friend_on(Edge::Left).unwrap().name, "A");
+    assert_eq!(states[1].borrow().friend_on(Edge::Right).unwrap().name, "C");
+
+    // Each side's door reaches B separately.
+    commands[2].send(Command::SetDoor(true)).unwrap();
+    wait_for(&mut states[1], "B to see C's door open", |s| {
+        s.friend_on(Edge::Right).is_some_and(|f| f.door_open)
+            && s.friend_on(Edge::Left).is_some_and(|f| !f.door_open)
+    })
+    .await;
+
+    // B forgets A; C stays.
+    commands[1].send(Command::ForgetFriend(Edge::Left)).unwrap();
+    wait_for(&mut states[1], "B to keep only C", |s| {
+        s.friends.len() == 1 && s.friend_on(Edge::Right).is_some_and(|f| f.connected)
+    })
+    .await;
+    wait_for(&mut states[0], "A to lose B", |s| {
+        s.friends.first().is_some_and(|f| !f.connected)
+    })
+    .await;
+    for cmd in &commands {
+        let _ = cmd.send(Command::Quit);
+    }
 }

@@ -144,9 +144,12 @@ struct Ui {
     name: String,
     /// The "enter their code" field.
     code: String,
-    /// Where the friend will sit, chosen before getting a code.
-    pair_edge: Edge,
-    confirm_forget: bool,
+    /// The empty seat being filled: shows the pairing card for that side.
+    adding: Option<Edge>,
+    /// The neighbor whose details show.
+    selected: Option<Edge>,
+    /// Asking "forget them?" about the neighbor behind that edge.
+    confirm_forget: Option<Edge>,
     /// Proxy windows of my friend's lent windows.
     proxies: HashMap<window::Id, proxy::Proxy>,
     /// Lent window id to its proxy window.
@@ -170,13 +173,15 @@ enum Message {
     NameChanged(String),
     SaveName,
     ColorPicked(Color),
-    EdgePicked(Edge),
-    PairEdgePicked(Edge),
+    SelectSeat(Edge),
+    AddFriend(Edge),
+    CloseAdd,
+    MoveFriend { from: Edge, to: Edge },
     GetCode,
     CodeChanged(String),
     Join,
     CancelPairing,
-    Forget,
+    Forget(Edge),
     ConfirmForget(bool),
     CopyCode(String),
 }
@@ -191,8 +196,9 @@ impl Ui {
             window: None,
             has_tray: handles.has_tray,
             code: String::new(),
-            pair_edge: Edge::Right,
-            confirm_forget: false,
+            adding: None,
+            selected: None,
+            confirm_forget: None,
             proxies: HashMap::new(),
             proxy_windows: HashMap::new(),
         };
@@ -235,10 +241,34 @@ impl Ui {
                 if state.me.name != self.state.me.name {
                     self.name = state.me.name.clone();
                 }
-                if state.friend.is_none() {
-                    self.confirm_forget = false;
-                } else {
+                // A pairing finished: show who joined, close the pairing card.
+                let new_friend = state
+                    .friends
+                    .iter()
+                    .find(|f| {
+                        !self
+                            .state
+                            .friends
+                            .iter()
+                            .any(|old| old.name == f.name && old.edge == f.edge)
+                    })
+                    .map(|f| f.edge);
+                let paired = matches!(
+                    self.state.pairing,
+                    Pairing::ShowingCode(_) | Pairing::Joining | Pairing::Contacting
+                ) && state.pairing == Pairing::Idle;
+                if paired || new_friend.is_some() && self.adding.is_some() {
+                    self.adding = None;
                     self.code.clear();
+                    if new_friend.is_some() {
+                        self.selected = new_friend;
+                    }
+                }
+                if self
+                    .confirm_forget
+                    .is_some_and(|edge| state.friend_on(edge).is_none())
+                {
+                    self.confirm_forget = None;
                 }
                 self.state = state;
             }
@@ -289,10 +319,21 @@ impl Ui {
                 name: self.state.me.name.clone(),
                 color,
             })),
-            Message::EdgePicked(edge) => self.send(Command::SetEdge(edge)),
-            Message::PairEdgePicked(edge) => self.pair_edge = edge,
+            Message::SelectSeat(edge) => {
+                self.selected = Some(edge);
+                self.adding = None;
+            }
+            Message::AddFriend(edge) => {
+                self.adding = Some(edge);
+                self.confirm_forget = None;
+            }
+            Message::CloseAdd => self.adding = None,
+            Message::MoveFriend { from, to } => {
+                self.selected = Some(to);
+                self.send(Command::MoveFriend { from, to });
+            }
             Message::GetCode => self.send(Command::StartPairing {
-                edge: self.pair_edge,
+                edge: self.adding.unwrap_or(Edge::Right),
             }),
             Message::CodeChanged(code) => self.code = code,
             Message::Join => {
@@ -304,13 +345,13 @@ impl Ui {
                 }
             }
             Message::CancelPairing => self.send(Command::CancelPairing),
-            Message::Forget => self.confirm_forget = true,
+            Message::Forget(edge) => self.confirm_forget = Some(edge),
             Message::ReturnLent => self.send(Command::ReturnLent),
             Message::ConfirmForget(yes) => {
-                self.confirm_forget = false;
-                if yes {
-                    self.send(Command::ForgetFriend);
+                if let (true, Some(edge)) = (yes, self.confirm_forget) {
+                    self.send(Command::ForgetFriend(edge));
                 }
+                self.confirm_forget = None;
             }
             Message::CopyCode(code) => return iced::clipboard::write(code),
         }
@@ -376,26 +417,157 @@ impl Ui {
         if let Some(proxy) = self.proxies.get(&window) {
             return proxy.view();
         }
-        let friend_card = match &self.state.friend {
-            Some(friend) => self.friend_card(friend),
-            None => self.pairing_card(),
-        };
-        let content = column![header(), self.door_card(), friend_card, self.me_card()]
+        let mut content = column![header(), self.row_card(), self.door_card()]
             .spacing(16)
             .padding(24)
-            .max_width(560);
+            .max_width(600);
+        let pairing_busy = !matches!(self.state.pairing, Pairing::Idle);
+        if let Some(edge) = self.adding.or(pairing_busy.then_some(Edge::Right)) {
+            content = content.push(self.pairing_card(edge));
+        } else if let Some(friend) = self.selected_friend() {
+            content = content.push(self.friend_card(friend));
+        }
+        content = content.push(self.me_card()).push(shortcuts_card());
         scrollable(container(content).center_x(Length::Fill)).into()
+    }
+
+    /// The neighbor whose details show: the one picked, else the first.
+    fn selected_friend(&self) -> Option<&FriendState> {
+        self.selected
+            .and_then(|edge| self.state.friend_on(edge))
+            .or_else(|| self.state.friends.first())
+    }
+
+    /// Everyone in the row: left neighbor, me, right neighbor. Empty seats
+    /// offer to pair someone there.
+    fn row_card(&self) -> Element<'_, Message> {
+        let selected = self.selected_friend().map(|f| f.edge);
+        let me = container(
+            column![
+                dot(to_iced(self.state.me.color), 30.0),
+                text(&self.state.me.name).size(15).font(BOLD),
+                text("You").size(12).color(MUTED),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        )
+        .padding([14, 10])
+        .width(Length::FillPortion(1))
+        .center_x(Length::FillPortion(1))
+        .style(|_| container::Style {
+            background: Some(BACKGROUND.into()),
+            border: Border {
+                color: ORANGE,
+                width: 2.0,
+                radius: 14.0.into(),
+            },
+            ..Default::default()
+        });
+        let strip = row![
+            self.seat(Edge::Left, selected),
+            arrow(self.state.friend_on(Edge::Left)),
+            me,
+            arrow(self.state.friend_on(Edge::Right)),
+            self.seat(Edge::Right, selected),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let mut body = column![section_title("Your row"), strip].spacing(12);
+        // Someone paired above or below (from before the row): still shown.
+        for friend in self
+            .state
+            .friends
+            .iter()
+            .filter(|f| matches!(f.edge, Edge::Top | Edge::Bottom))
+        {
+            body = body.push(
+                button(
+                    row![
+                        dot(to_iced(friend.color), 12.0),
+                        text(format!("{} (sits {})", friend.name, side_name(friend.edge))).size(14),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .style(secondary_button)
+                .on_press(Message::SelectSeat(friend.edge)),
+            );
+        }
+        let hint = if self.state.friends.is_empty() {
+            "Pair a friend on either side. Your cursor crosses to them over that edge of your screen."
+        } else {
+            "Click someone to see more. Your cursor crosses to a neighbor over that edge of your screen."
+        };
+        body = body.push(text(hint).size(12).color(MUTED));
+        card(body)
+    }
+
+    fn seat(&self, edge: Edge, selected: Option<Edge>) -> Element<'_, Message> {
+        let Some(friend) = self.state.friend_on(edge) else {
+            let adding = self.adding == Some(edge);
+            return button(
+                column![
+                    text("+")
+                        .size(26)
+                        .color(if adding { ORANGE } else { MUTED }),
+                    text("Add a friend").size(13).color(MUTED),
+                    text(side_name(edge)).size(12).color(MUTED),
+                ]
+                .spacing(4)
+                .align_x(Alignment::Center)
+                .width(Length::Fill),
+            )
+            .padding([14, 6])
+            .width(Length::FillPortion(1))
+            .style(move |theme, status| {
+                let mut style = secondary_button(theme, status);
+                style.border.color = if adding { ORANGE } else { CARD_BORDER };
+                style
+            })
+            .on_press(Message::AddFriend(edge))
+            .into();
+        };
+        let (status, color) = friend_status(friend);
+        let picked = selected == Some(edge);
+        button(
+            column![
+                dot(to_iced(friend.color), 30.0),
+                text(&friend.name).size(15).font(BOLD),
+                text(status).size(12).color(color),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .padding([14, 6])
+        .width(Length::FillPortion(1))
+        .style(move |theme, status| {
+            let mut style = secondary_button(theme, status);
+            style.border.color = if picked {
+                to_iced(friend.color)
+            } else {
+                CARD_BORDER
+            };
+            style.border.width = if picked { 2.0 } else { 1.0 };
+            style
+        })
+        .on_press(Message::SelectSeat(edge))
+        .into()
     }
 
     fn door_card(&self) -> Element<'_, Message> {
         let open = self.state.door_open;
-        let visitor = self
-            .state
-            .friend
-            .as_ref()
-            .map_or_else(|| "Your friend".to_string(), |f| f.name.clone());
+        let who = match self.state.friends.as_slice() {
+            [] => "Your friends".to_string(),
+            [one] => one.name.clone(),
+            [a, b] => format!("{} and {}", a.name, b.name),
+            _ => "Your neighbors".to_string(),
+        };
         let (title, detail) = if open {
-            ("Door open", format!("{visitor} can visit your computer."))
+            (
+                "Door open",
+                format!("{who} can visit your computer and lend you windows."),
+            )
         } else {
             ("Door closed", "Nobody can visit your computer.".to_string())
         };
@@ -439,99 +611,126 @@ impl Ui {
             keep,
         ]
         .spacing(16);
+        if self.state.visitor_here {
+            body = body.push(
+                text("Someone is on your screen right now. Ctrl+Alt+Q flicks them out.")
+                    .size(14)
+                    .color(ORANGE),
+            );
+        }
         if self.state.keep_door_open {
             body = body.push(
                 text(format!(
-                    "{visitor} can visit even while you're away from your computer."
+                    "{who} can visit even while you're away from your computer."
                 ))
                 .size(13)
                 .color(YELLOW),
+            );
+        }
+        if self.state.borrowed > 0 {
+            body = body.push(
+                text(match self.state.borrowed {
+                    1 => "1 window is lent to you. Close it to give it back.".to_string(),
+                    n => format!("{n} windows are lent to you. Close one to give it back."),
+                })
+                .size(13)
+                .color(MUTED),
             );
         }
         card(body)
     }
 
     fn friend_card<'a>(&'a self, friend: &'a FriendState) -> Element<'a, Message> {
-        let status = if self.state.visiting {
-            pill("Visiting", ORANGE)
-        } else if friend.connected {
-            pill("Connected", GREEN)
-        } else {
-            pill("Offline", MUTED)
-        };
+        let (status, color) = friend_status(friend);
+        let side = side_name(friend.edge);
         let detail = if let Some(theirs) = friend.mismatch {
             if theirs < crate::protocol::PROTOCOL_VERSION {
                 format!(
-                    "{} runs an older Pokey. They need to update: run the install command again.",
+                    "{} runs an older Pokey. They need to update: Pokey updates itself within a few hours, or run the install command again.",
                     friend.name
                 )
             } else {
                 format!(
-                    "{} runs a newer Pokey. Update yours: run the install command again, or wait for the automatic update.",
+                    "{} runs a newer Pokey. Yours updates itself soon, or run the install command again.",
                     friend.name
                 )
             }
         } else if self.state.flicked {
-            format!(
-                "{} flicked you out! You can visit again in a few seconds.",
-                friend.name
-            )
-        } else if self.state.visiting {
-            format!(
-                "You're on {}'s screen. Ctrl+Alt+Q brings you back.",
-                friend.name
-            )
+            "You got flicked out! You can visit again in a few seconds.".to_string()
         } else if friend.connected && friend.door_open {
             format!(
-                "Their door is open: move your cursor past the {} edge to visit.",
-                friend.edge
+                "Their door is open: push your cursor past the {} edge of your screen to visit.",
+                side
             )
         } else if friend.connected {
-            "Their door is closed.".to_string()
+            "Their door is closed: you can't visit right now.".to_string()
         } else {
             format!("Waiting for {} to start Pokey.", friend.name)
         };
-        let lent: Element<'_, Message> = if self.state.lending > 0 {
+        let mut body = column![
             row![
-                text(match self.state.lending {
-                    1 => format!("1 of your windows is on {}'s screen.", friend.name),
-                    n => format!("{n} of your windows are on {}'s screen.", friend.name),
-                })
-                .size(14),
+                dot(to_iced(friend.color), 14.0),
+                text(&friend.name).size(22).font(BOLD),
                 space().width(Length::Fill),
-                button(text("Bring back").size(13))
-                    .style(secondary_button)
-                    .on_press(Message::ReturnLent),
+                pill(status, color),
             ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
-        } else if friend.connected && friend.door_open {
-            text("Ctrl+Alt+S lends the window you're using.")
-                .size(13)
-                .color(MUTED)
-                .into()
-        } else {
-            space().height(0).into()
-        };
-        let visitor: Element<'_, Message> = if self.state.visitor_here {
-            row![
-                dot(to_iced(friend.color), 10.0),
+            .spacing(10)
+            .align_y(Alignment::Center),
+            text(detail).size(14).color(MUTED),
+        ]
+        .spacing(12);
+
+        if self.state.lending > 0 {
+            body = body.push(
+                row![
+                    text(match self.state.lending {
+                        1 => "1 of your windows is lent out.".to_string(),
+                        n => format!("{n} of your windows are lent out."),
+                    })
+                    .size(14),
+                    space().width(Length::Fill),
+                    button(text("Bring back").size(13))
+                        .style(secondary_button)
+                        .on_press(Message::ReturnLent),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        if friend.connected && friend.door_open {
+            body = body.push(
                 text(format!(
-                    "{} is on your screen. Ctrl+Alt+Q flicks them out.",
+                    "Ctrl+Alt+S lends {} the window you're using (with neighbors on both sides, it goes to the side the window is nearer).",
                     friend.name
                 ))
-                .size(14)
-                .color(to_iced(friend.color)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
-        } else {
-            space().height(0).into()
-        };
+                .size(13)
+                .color(MUTED),
+            );
+        }
 
-        let forget: Element<'_, Message> = if self.confirm_forget {
+        let other = match friend.edge {
+            Edge::Left => Edge::Right,
+            _ => Edge::Left,
+        };
+        if self.state.friend_on(other).is_none() {
+            body = body.push(
+                button(
+                    text(format!(
+                        "Move {} to your {} side",
+                        friend.name,
+                        side_name(other)
+                    ))
+                    .size(13),
+                )
+                .style(secondary_button)
+                .on_press(Message::MoveFriend {
+                    from: friend.edge,
+                    to: other,
+                }),
+            );
+        }
+
+        let forget: Element<'_, Message> = if self.confirm_forget == Some(friend.edge) {
             column![
                 text(format!(
                     "Forget {}? You'll need a new code to pair again.",
@@ -552,53 +751,38 @@ impl Ui {
             .spacing(8)
             .into()
         } else {
-            button(text("Forget friend").size(13).color(MUTED))
-                .padding(0)
-                .style(button::text)
-                .on_press(Message::Forget)
-                .into()
+            button(
+                text(format!("Forget {}", friend.name))
+                    .size(13)
+                    .color(MUTED),
+            )
+            .padding(0)
+            .style(button::text)
+            .on_press(Message::Forget(friend.edge))
+            .into()
         };
-
-        card(
-            column![
-                section_title("Your friend"),
-                row![
-                    dot(to_iced(friend.color), 14.0),
-                    text(&friend.name).size(22).font(BOLD),
-                    space().width(Length::Fill),
-                    status,
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                text(detail).size(14).color(MUTED),
-                visitor,
-                lent,
-                text(format!("{} sits on your", friend.name)).size(14),
-                edge_picker(friend.edge, Message::EdgePicked),
-                forget,
-            ]
-            .spacing(12),
-        )
+        card(body.push(forget))
     }
 
-    fn pairing_card(&self) -> Element<'_, Message> {
+    /// Pairing someone who will sit behind `edge`.
+    fn pairing_card(&self, edge: Edge) -> Element<'_, Message> {
         let cancel = button(text("Cancel").size(14))
             .style(secondary_button)
             .on_press(Message::CancelPairing);
-
+        let title = format!("Add a friend on your {} side", side_name(edge));
         let body = match &self.state.pairing {
             Pairing::Contacting => column![
-                section_title("Pair with a friend"),
+                section_title_owned(title),
                 text("Contacting the pairing server…").size(15),
                 cancel,
             ],
             Pairing::Joining => column![
-                section_title("Pair with a friend"),
-                text("Pairing…").size(15),
+                section_title_owned("Joining…".into()),
+                text("Pairing with the code you typed…").size(15),
                 cancel,
             ],
             Pairing::ShowingCode(code) => column![
-                section_title("Your code"),
+                section_title_owned("Your code".into()),
                 container(text(code).size(30).font(Font::MONOSPACE).color(ORANGE))
                     .padding(18)
                     .center_x(Length::Fill)
@@ -611,7 +795,7 @@ impl Ui {
                         },
                         ..Default::default()
                     }),
-                text("Tell your friend to type this code into their Pokey.").size(14),
+                text("Tell your friend to type this code into their Pokey (\"Add a friend\", then the code box).").size(14),
                 text("Waiting for your friend…").size(13).color(MUTED),
                 row![
                     button(text("Copy code").size(14))
@@ -626,19 +810,18 @@ impl Ui {
                     .padding([10, 18])
                     .style(primary_button)
                     .on_press_maybe((!self.code.trim().is_empty()).then_some(Message::Join));
+                let replacing = self.state.friend_on(edge).map(|f| f.name.clone());
                 let mut body = column![
-                    section_title("Pair with a friend"),
+                    section_title_owned(title),
                     text("One of you gets a code, the other types it in. You only do this once.")
                         .size(14)
                         .color(MUTED),
-                    text("Your friend sits on your").size(14),
-                    edge_picker(self.pair_edge, Message::PairEdgePicked),
                     button(text("Get a code").size(15).width(Length::Fill).center())
                         .padding([12, 20])
                         .width(Length::Fill)
                         .style(primary_button)
                         .on_press(Message::GetCode),
-                    row![line(), text("or").size(13).color(MUTED), line()]
+                    row![line(), text("or type theirs").size(13).color(MUTED), line()]
                         .spacing(10)
                         .align_y(Alignment::Center),
                     row![
@@ -651,10 +834,26 @@ impl Ui {
                         join,
                     ]
                     .spacing(8),
+                    text("With their code, they decide where you sit: you end up on the side they picked.")
+                        .size(12)
+                        .color(MUTED),
                 ];
+                if let Some(name) = replacing {
+                    body = body.push(
+                        text(format!("{name} sits there now and would be replaced."))
+                            .size(13)
+                            .color(YELLOW),
+                    );
+                }
                 if let Pairing::Failed(error) = &self.state.pairing {
                     body = body.push(text(error).size(13).color(RED));
                 }
+                body = body.push(
+                    button(text("Close").size(13).color(MUTED))
+                        .padding(0)
+                        .style(button::text)
+                        .on_press(Message::CloseAdd),
+                );
                 body
             }
         };
@@ -747,7 +946,7 @@ fn header<'a>() -> Element<'a, Message> {
         row![dot(ORANGE, 16.0), text("Pokey").size(30).font(BOLD)]
             .spacing(10)
             .align_y(Alignment::Center),
-        text("Two friends, two computers, one shared desktop.")
+        text("Friends in a row, one shared desktop.")
             .size(14)
             .color(MUTED),
     ]
@@ -770,6 +969,83 @@ fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
             ..Default::default()
         })
         .into()
+}
+
+/// What a neighbor is up to, in a word or two, and its color.
+fn friend_status(friend: &FriendState) -> (&'static str, iced::Color) {
+    if friend.mismatch.is_some() {
+        ("Needs update", YELLOW)
+    } else if !friend.connected {
+        ("Offline", MUTED)
+    } else if friend.door_open {
+        ("Door open", GREEN)
+    } else {
+        ("Door closed", MUTED)
+    }
+}
+
+fn side_name(edge: Edge) -> &'static str {
+    match edge {
+        Edge::Left => "left",
+        Edge::Right => "right",
+        Edge::Top => "top",
+        Edge::Bottom => "bottom",
+    }
+}
+
+/// Between seats: whether my cursor can cross that way.
+fn arrow<'a>(friend: Option<&FriendState>) -> Element<'a, Message> {
+    let open = friend.is_some_and(|f| f.connected && f.door_open);
+    text("⇄")
+        .size(18)
+        .color(if open { GREEN } else { CARD_BORDER })
+        .into()
+}
+
+fn section_title_owned<'a>(title: String) -> Element<'a, Message> {
+    text(title.to_uppercase())
+        .size(12)
+        .font(BOLD)
+        .color(MUTED)
+        .into()
+}
+
+/// The keys, so nobody has to remember them.
+fn shortcuts_card<'a>() -> Element<'a, Message> {
+    let key = |keys: &'static str, what: &'static str| {
+        row![
+            container(text(keys).size(13).font(Font::MONOSPACE))
+                .padding([4, 8])
+                .width(130)
+                .style(|_| container::Style {
+                    background: Some(BACKGROUND.into()),
+                    border: Border {
+                        color: CARD_BORDER,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..Default::default()
+                }),
+            text(what).size(13).color(MUTED),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+    };
+    card(
+        column![
+            section_title("Keys"),
+            key(
+                "Ctrl+Alt+Q",
+                "Come home, or flick a visitor off your screen"
+            ),
+            key("Ctrl+Alt+S", "Lend the window you're using to a neighbor"),
+            key(
+                "Ctrl+Alt+G",
+                "While visiting: pull out the gun (again: put it away)"
+            ),
+        ]
+        .spacing(10),
+    )
 }
 
 fn section_title<'a>(title: &'a str) -> Element<'a, Message> {
@@ -832,31 +1108,6 @@ fn line<'a>() -> Element<'a, Message> {
         .style(|_| container::Style {
             background: Some(CARD_BORDER.into()),
             ..Default::default()
-        })
-        .into()
-}
-
-fn edge_picker<'a>(selected: Edge, on_pick: fn(Edge) -> Message) -> Element<'a, Message> {
-    let options = [
-        (Edge::Left, "← Left"),
-        (Edge::Top, "↑ Top"),
-        (Edge::Bottom, "↓ Bottom"),
-        (Edge::Right, "Right →"),
-    ];
-    options
-        .into_iter()
-        .fold(row![].spacing(6), |picker, (edge, label)| {
-            picker.push(
-                button(text(label).size(13).width(Length::Fill).center())
-                    .padding([8, 4])
-                    .width(Length::Fill)
-                    .style(if edge == selected {
-                        primary_button
-                    } else {
-                        secondary_button
-                    })
-                    .on_press(on_pick(edge)),
-            )
         })
         .into()
 }

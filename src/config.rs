@@ -14,7 +14,9 @@ use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
 /// Which edge of my desktop the friend's desktop is attached to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Edge {
     Left,
@@ -155,8 +157,7 @@ pub struct Friend {
 #[serde(default)]
 pub struct Config {
     pub me: Profile,
-    /// Paired friends. v1 supports exactly one; stored as a list so more can
-    /// be added later without migrating.
+    /// Paired friends: my neighbors in the row, one per edge.
     pub friends: Vec<Friend>,
     /// When set, the door keeps its last state across launches.
     pub keep_door_open: bool,
@@ -169,16 +170,30 @@ pub struct Config {
 }
 
 impl Config {
+    /// The first paired friend, if any.
     pub fn friend(&self) -> Option<&Friend> {
         self.friends.first()
     }
 
-    /// Replaces the paired friend (v1 has only one).
-    pub fn set_friend(&mut self, friend: Friend) {
-        self.friends = vec![friend];
+    /// The friend behind that edge of my desktop.
+    pub fn friend_on(&self, edge: Edge) -> Option<&Friend> {
+        self.friends.iter().find(|f| f.edge == edge)
     }
 
-    pub fn forget_friend(&mut self) {
+    /// Seats a newly paired friend: they replace whoever sat behind the same
+    /// edge, and an earlier pairing with them.
+    pub fn set_friend(&mut self, friend: Friend) {
+        self.friends
+            .retain(|f| f.id != friend.id && f.edge != friend.edge);
+        self.friends.push(friend);
+        self.friends.sort_by_key(|f| f.edge);
+    }
+
+    pub fn forget_friend(&mut self, id: EndpointId) {
+        self.friends.retain(|f| f.id != id);
+    }
+
+    pub fn forget_all_friends(&mut self) {
         self.friends.clear();
     }
 

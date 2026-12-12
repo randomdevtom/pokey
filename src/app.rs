@@ -1,12 +1,12 @@
-//! The running app: owns the door, the link to the friend, pairing and the
-//! config.
+//! The running app: owns the door, the links to my neighbors in the row,
+//! pairing and the config.
 //!
 //! UIs (window, tray, console) send [`Command`]s and watch [`AppState`].
 
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::sync::{mpsc, watch};
 use tracing::{Instrument, debug, info, warn};
 
@@ -15,14 +15,14 @@ use crate::{
     desktop::{self, Desktop, FakeDesktop},
     fake_friend,
     lend::{self, Lender, LenderEvent},
-    link::{self, AbortOnDrop, FriendTarget, LinkEvent, Local},
+    link::{self, AbortOnDrop, Doorman, FriendTarget, LinkEvent, Local},
     pairing,
-    protocol::{Input, Message, PROTOCOL_VERSION},
+    protocol::{Input, Message, Outbox, PROTOCOL_VERSION},
     visit::{
         Emulator,
         bubble::Streamer,
         guest::{self, Colors, Guest, GuestEvent},
-        host::{Host, HostEvent, HostSettings},
+        host::{Host, HostEvent, HostSettings, Visitor},
         overlay::Overlay,
         screen::{self, FakeScreen, Screen},
     },
@@ -41,18 +41,26 @@ pub struct AppState {
     /// A visitor's gun leaves holes and goes bang on my screen.
     pub effects: bool,
     pub me: Profile,
-    pub friend: Option<FriendState>,
+    /// My neighbors in the row, ordered by edge (left first).
+    pub friends: Vec<FriendState>,
     pub pairing: Pairing,
-    /// My cursor is on my friend's screen.
+    /// My cursor is on a neighbor's screen.
     pub visiting: bool,
-    /// My friend's cursor is on my screen.
+    /// A neighbor's cursor is on my screen.
     pub visitor_here: bool,
-    /// My friend flicked me out; I can't visit for a few seconds.
+    /// A neighbor flicked me out; I can't visit them for a few seconds.
     pub flicked: bool,
-    /// How many of my windows are on my friend's screen.
+    /// How many of my windows are on my neighbors' screens.
     pub lending: usize,
-    /// How many of my friend's windows are on mine.
+    /// How many of my neighbors' windows are on mine.
     pub borrowed: usize,
+}
+
+impl AppState {
+    /// The neighbor behind that edge of my desktop.
+    pub fn friend_on(&self, edge: Edge) -> Option<&FriendState> {
+        self.friends.iter().find(|f| f.edge == edge)
+    }
 }
 
 /// How this app visits and hosts.
@@ -199,9 +207,13 @@ pub enum Command {
     SetDoor(bool),
     SetKeepDoorOpen(bool),
     SetProfile(Profile),
-    /// Moves the edge that leads to the friend (mirrored on their side).
-    SetEdge(Edge),
-    /// Gets a code to give the friend; `edge` is where they will sit.
+    /// Moves the neighbor behind `from` to the `to` edge (mirrored on their
+    /// side). Refused when someone already sits there.
+    MoveFriend {
+        from: Edge,
+        to: Edge,
+    },
+    /// Gets a code to give a friend; `edge` is where they will sit.
     StartPairing {
         edge: Edge,
     },
@@ -210,18 +222,20 @@ pub enum Command {
         code: String,
     },
     CancelPairing,
-    ForgetFriend,
+    /// Unpairs the neighbor behind that edge.
+    ForgetFriend(Edge),
     /// The eject key at home: flick the visitor off my screen.
     Flick,
-    /// Lend the focused window to my friend (Ctrl+Alt+S).
-    Lend,
+    /// Lend the focused window (Ctrl+Alt+S): to the neighbor behind that
+    /// edge, or with `None` to the nearest neighbor whose door is open.
+    Lend(Option<Edge>),
     /// Bring every lent window home.
     ReturnLent,
     /// Install new releases automatically, or not.
     SetAutoUpdate(bool),
     /// "Allow effects": gun shots on my screen.
     SetEffects(bool),
-    /// Pokey window → core: input on a proxy of my friend's window; `at` is
+    /// Pokey window → core: input on a proxy of a neighbor's window; `at` is
     /// the pointer as a fraction of the window.
     BorrowedInput {
         id: u32,
@@ -249,14 +263,108 @@ enum PairingEvent {
     Done(Result<Friend>),
 }
 
+/// A paired friend sitting behind one edge of my desktop, and the link to
+/// them.
+struct Neighbor {
+    id: EndpointId,
+    /// Which link this is: events from an older one are ignored.
+    generation: u64,
+    state: FriendState,
+    /// What the link tells them about me.
+    local: watch::Sender<Local>,
+    /// Messages to them.
+    out: mpsc::Sender<Message>,
+    _link: AbortOnDrop<()>,
+}
+
+/// Starts links to neighbors; their events arrive tagged with the friend's
+/// id and the link's generation.
+struct Links {
+    endpoint: Endpoint,
+    doorman: Doorman,
+    _doorman_task: AbortOnDrop<()>,
+    /// Overrides how friends are dialed (fake-friend mode, tests).
+    friend_addrs: Vec<EndpointAddr>,
+    events: mpsc::Sender<(EndpointId, u64, LinkEvent)>,
+    next_generation: u64,
+}
+
+impl Links {
+    fn start(&mut self, friend: &Friend, door_open: bool, profile: &Profile) -> Neighbor {
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        let (local, local_rx) = watch::channel(Local {
+            door_open,
+            profile: profile.clone(),
+            edge: friend.edge,
+            edge_moves: 0,
+        });
+        let (out, out_rx) = mpsc::channel(1024);
+        let (tx, mut rx) = mpsc::channel(256);
+        let target = match self.friend_addrs.iter().find(|a| a.id == friend.id) {
+            Some(addr) => FriendTarget {
+                id: friend.id,
+                addr: addr.clone(),
+            },
+            None => FriendTarget::by_id(friend.id),
+        };
+        let run = link::run(
+            self.endpoint.clone(),
+            self.doorman.clone(),
+            target,
+            local_rx,
+            out_rx,
+            tx,
+        );
+        let events = self.events.clone();
+        let id = friend.id;
+        let forward = async move {
+            while let Some(event) = rx.recv().await {
+                if events.send((id, generation, event)).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let task = tokio::spawn(
+            async move {
+                tokio::join!(run, forward);
+            }
+            .in_current_span(),
+        );
+        Neighbor {
+            id: friend.id,
+            generation,
+            state: friend_state(friend),
+            local,
+            out,
+            _link: AbortOnDrop(task),
+        }
+    }
+}
+
+/// The parts that act for every neighbor at once; told when a neighbor
+/// leaves an edge so nothing of theirs lingers there.
+struct Parts {
+    host: mpsc::Sender<HostEvent>,
+    lender: mpsc::Sender<LenderEvent>,
+}
+
+impl Parts {
+    async fn neighbor_gone(&self, edge: Edge, borrowed: &mut Borrowed) {
+        let _ = self.host.send(HostEvent::Disconnected(edge)).await;
+        let _ = self.lender.send(LenderEvent::ReturnFrom(edge)).await;
+        borrowed.clear(Some(edge));
+    }
+}
+
 /// Runs until [`Command::Quit`] or until every command sender is dropped.
 ///
-/// `friend_addr` overrides how the friend is dialed (used by fake-friend
-/// mode); normally the friend is found by endpoint id.
+/// `friend_addrs` override how those friends are dialed (fake-friend mode,
+/// tests); normally friends are found by endpoint id.
 pub async fn run(
     endpoint: Endpoint,
     store: Store,
-    friend_addr: Option<EndpointAddr>,
+    friend_addrs: Vec<EndpointAddr>,
     visiting: Visiting,
     mut commands: mpsc::UnboundedReceiver<Command>,
     state: watch::Sender<AppState>,
@@ -265,28 +373,32 @@ pub async fn run(
     let mut pairing = Pairing::Idle;
     let mut pairing_task: Option<AbortOnDrop<()>> = None;
     let (pairing_tx, mut pairing_events) = mpsc::unbounded_channel();
-    let (local, _) = watch::channel(Local {
-        door_open: config.door_on_launch(),
-        profile: config.me.clone(),
-        edge: config.friend().map(|f| f.edge).unwrap_or_default(),
-        edge_moves: 0,
-    });
-    let mut friend = friend_state(&config);
-    let (mut _link, mut events, mut link_out) =
-        start_link(&endpoint, &config, friend_addr.as_ref(), &local);
+    let mut door_open = config.door_on_launch();
+    let (doorman, doorman_task) = Doorman::spawn(&endpoint);
+    let (link_tx, mut link_events) = mpsc::channel(512);
+    let mut links = Links {
+        endpoint: endpoint.clone(),
+        doorman,
+        _doorman_task: doorman_task,
+        friend_addrs,
+        events: link_tx,
+        next_generation: 0,
+    };
+    let mut neighbors: Vec<Neighbor> = config
+        .friends
+        .iter()
+        .map(|f| links.start(f, door_open, &config.me))
+        .collect();
 
     // Visiting: the host shows a visitor on my screen, the guest takes my
-    // cursor to my friend's. Both talk to the friend through `out`.
-    let (out_tx, mut out_rx) = mpsc::channel::<Message>(1024);
+    // cursor to a neighbor's. Both talk to neighbors through `out`.
+    let (out_tx, mut out_rx) = mpsc::channel::<(Edge, Message)>(1024);
     let (host_tx, host_rx) = mpsc::channel::<HostEvent>(1024);
-    let (guest_tx, guest_rx) = mpsc::channel::<GuestEvent>(8);
-    let (colors, colors_rx) = watch::channel(colors_for(&config, &friend));
-    let (host_settings, host_settings_rx) = watch::channel(host_settings_for(
-        &config,
-        &friend,
-        local.borrow().door_open,
-    ));
-    let (permit, permit_rx) = watch::channel::<Option<Edge>>(None);
+    let (guest_tx, guest_rx) = mpsc::channel::<(Edge, GuestEvent)>(8);
+    let (colors, colors_rx) = watch::channel(colors_for(&config, &neighbors));
+    let (host_settings, host_settings_rx) =
+        watch::channel(host_settings_for(&config, &neighbors, door_open));
+    let (permit, permit_rx) = watch::channel::<Vec<Edge>>(Vec::new());
     let (visitor_here_tx, mut visitor_here) = watch::channel(false);
     let (visiting_tx, mut visiting_now) = watch::channel(false);
     let (flicked_tx, mut flicked) = watch::channel(false);
@@ -316,7 +428,7 @@ pub async fn run(
     );
     let host_task = tokio::spawn(host.run(host_rx).in_current_span());
 
-    // Lending: my windows on my friend's screen.
+    // Lending: my windows on my neighbors' screens.
     let (lender_tx, lender_rx) = mpsc::channel::<LenderEvent>(256);
     let (lending_tx, mut lending_now) = watch::channel(0usize);
     let parking: Option<LendingParts> = match visiting.lending {
@@ -345,6 +457,10 @@ pub async fn run(
         );
         tokio::spawn(lender.run(lender_rx).in_current_span())
     });
+    let parts = Parts {
+        host: host_tx.clone(),
+        lender: lender_tx.clone(),
+    };
     let mut borrowed = Borrowed::new(visiting.borrowing, out_tx.clone());
     let (guest_done_tx, guest_done) = tokio::sync::oneshot::channel::<()>();
     match visiting.guest {
@@ -389,29 +505,26 @@ pub async fn run(
     let mut poll = tokio::time::interval(CONFIG_POLL);
     poll.tick().await;
 
-    info!(
-        door_open = local.borrow().door_open,
-        paired = config.friend().is_some(),
-        "pokey is running"
-    );
+    info!(door_open, friends = neighbors.len(), "pokey is running");
 
     loop {
-        let door_open = local.borrow().door_open;
-        let can_visit = friend
-            .as_ref()
-            .filter(|f| f.connected && f.door_open)
-            .map(|f| f.edge);
-        permit.send_if_modified(|p| replace(p, can_visit));
-        let settings = host_settings_for(&config, &friend, door_open);
+        neighbors.sort_by_key(|n| n.state.edge);
+        let open_edges: Vec<Edge> = neighbors
+            .iter()
+            .filter(|n| n.state.connected && n.state.door_open)
+            .map(|n| n.state.edge)
+            .collect();
+        permit.send_if_modified(|p| replace(p, open_edges.clone()));
+        let settings = host_settings_for(&config, &neighbors, door_open);
         host_settings.send_if_modified(|s| replace(s, settings));
-        colors.send_if_modified(|c| replace(c, colors_for(&config, &friend)));
+        colors.send_if_modified(|c| replace(c, colors_for(&config, &neighbors)));
         state.send_replace(AppState {
             door_open,
             keep_door_open: config.keep_door_open,
             auto_update: !config.auto_update_off,
             effects: !config.effects_off,
             me: config.me.clone(),
-            friend: friend.clone(),
+            friends: neighbors.iter().map(|n| n.state.clone()).collect(),
             pairing: pairing.clone(),
             visiting: *visiting_now.borrow(),
             visitor_here: *visitor_here.borrow(),
@@ -427,15 +540,17 @@ pub async fn run(
                     if !open {
                         borrowed.give_all_back().await;
                     }
-                    local.send_modify(|l| l.door_open = open);
+                    door_open = open;
+                    for n in &neighbors {
+                        n.local.send_modify(|l| l.door_open = open);
+                    }
                     info!("door {}", if open { "opened" } else { "closed" });
                     save(&store, &mut config, |c| c.door_open = open);
                 }
                 Some(Command::SetKeepDoorOpen(keep)) => {
-                    let open = local.borrow().door_open;
                     save(&store, &mut config, |c| {
                         c.keep_door_open = keep;
-                        c.door_open = open;
+                        c.door_open = door_open;
                     });
                 }
                 Some(Command::SetAutoUpdate(on)) => {
@@ -445,17 +560,23 @@ pub async fn run(
                     save(&store, &mut config, |c| c.effects_off = !on);
                 }
                 Some(Command::SetProfile(profile)) => {
-                    local.send_modify(|l| l.profile = profile.clone());
+                    for n in &neighbors {
+                        n.local.send_modify(|l| l.profile = profile.clone());
+                    }
                     save(&store, &mut config, |c| c.me = profile.clone());
                 }
-                Some(Command::SetEdge(edge)) => {
-                    if config.friend().is_some() {
-                        local.send_modify(|l| {
-                            l.edge = edge;
+                Some(Command::MoveFriend { from, to }) => {
+                    if from == to || neighbors.iter().any(|n| n.state.edge == to) {
+                        info!(%to, "someone already sits there");
+                    } else if let Some(n) = neighbors.iter_mut().find(|n| n.state.edge == from) {
+                        parts.neighbor_gone(from, &mut borrowed).await;
+                        n.state.edge = to;
+                        n.local.send_modify(|l| {
+                            l.edge = to;
                             l.edge_moves += 1;
                         });
-                        save(&store, &mut config, |c| set_friend_edge(c, edge));
-                        friend = friend_state(&config).map(|f| keep_live(f, friend.as_ref()));
+                        let id = n.id;
+                        save(&store, &mut config, |c| set_friend_edge(c, id, to));
                     }
                 }
                 Some(Command::StartPairing { edge }) => {
@@ -473,34 +594,46 @@ pub async fn run(
                 Some(Command::Flick) => {
                     let _ = host_tx.send(HostEvent::Flick).await;
                 }
-                Some(Command::Lend) => {
-                    let allowed = friend.as_ref().is_some_and(|f| f.connected && f.door_open);
-                    if !allowed {
-                        info!("your friend's door is closed: nothing to lend to");
+                Some(Command::Lend(to)) => {
+                    let candidates: Vec<Edge> = match to {
+                        Some(edge) => open_edges.iter().copied().filter(|e| *e == edge).collect(),
+                        None => open_edges.clone(),
+                    };
+                    if candidates.is_empty() {
+                        info!("no neighbor's door is open there: nothing to lend to");
                     } else if lender_task.is_none() {
                         info!("lending windows is not supported here yet");
                     } else {
-                        let _ = lender_tx.send(LenderEvent::LendFocused).await;
+                        let _ = lender_tx.send(LenderEvent::LendFocused(candidates)).await;
                     }
                 }
                 Some(Command::ReturnLent) => {
                     let _ = lender_tx.send(LenderEvent::ReturnAll).await;
                 }
                 Some(Command::BorrowedInput { id, at, input }) => {
-                    let _ = out_tx.try_send(Message::LendInput { id, at, input });
+                    if let Some((edge, id)) = borrowed.remote(id) {
+                        let _ = out_tx.try_send((edge, Message::LendInput { id, at, input }));
+                    }
                 }
                 Some(Command::BorrowedResize { id, size }) => {
-                    let _ = out_tx.try_send(Message::LendResize { id, size });
+                    if let Some((edge, id)) = borrowed.remote(id) {
+                        let _ = out_tx.try_send((edge, Message::LendResize { id, size }));
+                    }
                 }
                 Some(Command::BorrowedFrameShown { id }) => {
-                    let _ = out_tx.try_send(Message::LendFrameAck { id });
+                    if let Some((edge, id)) = borrowed.remote(id) {
+                        let _ = out_tx.try_send((edge, Message::LendFrameAck { id }));
+                    }
                 }
                 Some(Command::BorrowedClosed { id }) => borrowed.give_back(id).await,
-                Some(Command::ForgetFriend) => {
-                    info!("forgetting friend");
-                    save(&store, &mut config, Config::forget_friend);
-                    friend = friend_state(&config);
-                    (_link, events, link_out) = start_link(&endpoint, &config, friend_addr.as_ref(), &local);
+                Some(Command::ForgetFriend(edge)) => {
+                    if let Some(n) = neighbors.iter().find(|n| n.state.edge == edge) {
+                        info!(friend = %n.state.name, "forgetting friend");
+                        let id = n.id;
+                        parts.neighbor_gone(edge, &mut borrowed).await;
+                        neighbors.retain(|n| n.id != id);
+                        save(&store, &mut config, |c| c.forget_friend(id));
+                    }
                 }
             },
             Some(event) = pairing_events.recv() => match event {
@@ -510,14 +643,11 @@ pub async fn run(
                     }
                 }
                 PairingEvent::Done(Ok(new_friend)) => {
-                    info!(friend = %new_friend.name, "paired");
+                    info!(friend = %new_friend.name, edge = %new_friend.edge, "paired");
                     pairing_task = None;
                     pairing = Pairing::Idle;
-                    let edge = new_friend.edge;
                     save(&store, &mut config, |c| c.set_friend(new_friend.clone()));
-                    local.send_modify(|l| l.edge = edge);
-                    friend = friend_state(&config);
-                    (_link, events, link_out) = start_link(&endpoint, &config, friend_addr.as_ref(), &local);
+                    sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
                 }
                 PairingEvent::Done(Err(e)) => {
                     warn!("pairing failed: {e:#}");
@@ -525,31 +655,43 @@ pub async fn run(
                     pairing = Pairing::Failed(format!("{e:#}"));
                 }
             },
-            Some(message) = out_rx.recv() => {
+            Some((edge, message)) = out_rx.recv() => {
                 // Dropped when disconnected or congested: input is live, not queued.
-                let _ = link_out.try_send(message);
+                if let Some(n) = neighbors.iter().find(|n| n.state.edge == edge) {
+                    let _ = n.out.try_send(message);
+                }
             }
             Ok(()) = visitor_here.changed() => {}
             Ok(()) = visiting_now.changed() => {}
             Ok(()) = flicked.changed() => {}
             Ok(()) = lending_now.changed() => {}
             () = borrowed.tick() => {}
-            Some(event) = events.recv() => {
+            Some((id, generation, event)) = link_events.recv() => {
+                let Some(n) = neighbors
+                    .iter_mut()
+                    .find(|n| n.id == id && n.generation == generation)
+                else {
+                    continue;
+                };
+                let edge = n.state.edge;
                 match &event {
                     LinkEvent::Visit(Message::SendHome { reason }) => {
-                        let _ = guest_tx.send(GuestEvent::Home(*reason)).await;
+                        let _ = guest_tx.send((edge, GuestEvent::Home(*reason))).await;
                     }
                     LinkEvent::Visit(Message::Shot) => {
-                        let _ = guest_tx.try_send(GuestEvent::Shot);
+                        let _ = guest_tx.try_send((edge, GuestEvent::Shot));
                     }
                     LinkEvent::Visit(Message::Bubble { along, cursor, jpeg }) => {
                         // Dropped when the visitor's side is busy: the next
                         // frame is newer anyway.
-                        let _ = guest_tx.try_send(GuestEvent::Bubble {
-                            along: *along,
-                            cursor: *cursor,
-                            jpeg: jpeg.clone(),
-                        });
+                        let _ = guest_tx.try_send((
+                            edge,
+                            GuestEvent::Bubble {
+                                along: *along,
+                                cursor: *cursor,
+                                jpeg: jpeg.clone(),
+                            },
+                        ));
                     }
                     LinkEvent::Visit(
                         message @ (Message::LendInput { .. }
@@ -557,61 +699,67 @@ pub async fn run(
                         | Message::LendFrameAck { .. }
                         | Message::LendReturn { .. }),
                     ) => {
-                        let _ = lender_tx.send(LenderEvent::FromFriend(message.clone())).await;
+                        let _ = lender_tx.send(LenderEvent::FromFriend(edge, message.clone())).await;
                     }
                     LinkEvent::Visit(
                         message @ (Message::Lend { .. }
                         | Message::LendFrame { .. }
                         | Message::LendEnded { .. }),
                     ) => {
-                        let door_open = local.borrow().door_open;
-                        let owner = friend.as_ref().map(|f| (f.name.clone(), f.color));
-                        borrowed.on_message(message.clone(), door_open, owner).await;
+                        let owner = (n.state.name.clone(), n.state.color);
+                        borrowed.on_message(edge, message.clone(), door_open, owner).await;
                     }
                     LinkEvent::FriendDoor { open: false } => {
-                        let _ = lender_tx.send(LenderEvent::ReturnAll).await;
+                        let _ = lender_tx.send(LenderEvent::ReturnFrom(edge)).await;
                     }
                     LinkEvent::Visit(message) => {
-                        let _ = host_tx.send(HostEvent::Message(message.clone())).await;
+                        let _ = host_tx.send(HostEvent::Message(edge, message.clone())).await;
                     }
                     LinkEvent::Disconnected => {
-                        let _ = host_tx.send(HostEvent::Disconnected).await;
-                        let _ = lender_tx.send(LenderEvent::Disconnected).await;
-                        borrowed.clear();
+                        let _ = host_tx.send(HostEvent::Disconnected(edge)).await;
+                        let _ = lender_tx.send(LenderEvent::ReturnFrom(edge)).await;
+                        borrowed.clear(Some(edge));
                     }
                     _ => {}
                 }
-                if let Some(live) = friend.as_mut() {
-                    match event {
-                        LinkEvent::Visit(_) => {}
-                        LinkEvent::VersionMismatch { theirs } => {
-                            warn!(theirs, ours = PROTOCOL_VERSION, "your friend runs another version of Pokey");
-                            live.mismatch = Some(theirs);
+                let live = &mut n.state;
+                match event {
+                    LinkEvent::Visit(_) => {}
+                    LinkEvent::VersionMismatch { theirs } => {
+                        warn!(theirs, ours = PROTOCOL_VERSION, "{} runs another version of Pokey", live.name);
+                        live.mismatch = Some(theirs);
+                    }
+                    LinkEvent::Connected { name, color, door_open } => {
+                        live.connected = true;
+                        live.mismatch = None;
+                        live.door_open = door_open;
+                        save_friend_profile(&store, &mut config, id, live, name, color);
+                    }
+                    LinkEvent::FriendDoor { open } => {
+                        info!("{}'s door {}", live.name, if open { "opened" } else { "closed" });
+                        live.door_open = open;
+                    }
+                    LinkEvent::FriendProfile { name, color } => {
+                        save_friend_profile(&store, &mut config, id, live, name, color);
+                    }
+                    LinkEvent::FriendEdge { edge: theirs } => {
+                        let mine = theirs.mirror();
+                        let taken = mine != edge
+                            && neighbors.iter().any(|other| other.id != id && other.state.edge == mine);
+                        if taken {
+                            warn!(%mine, "a neighbor wants to sit where someone already is: ignored");
+                        } else if mine != edge {
+                            parts.neighbor_gone(edge, &mut borrowed).await;
+                            let n = neighbors.iter_mut().find(|n| n.id == id).expect("found above");
+                            info!("{} moved: they now sit on your {mine} side", n.state.name);
+                            n.state.edge = mine;
+                            n.local.send_modify(|l| l.edge = mine);
+                            save(&store, &mut config, |c| set_friend_edge(c, id, mine));
                         }
-                        LinkEvent::Connected { name, color, door_open } => {
-                            live.connected = true;
-                            live.mismatch = None;
-                            live.door_open = door_open;
-                            save_friend_profile(&store, &mut config, live, name, color);
-                        }
-                        LinkEvent::FriendDoor { open } => {
-                            info!("{}'s door {}", live.name, if open { "opened" } else { "closed" });
-                            live.door_open = open;
-                        }
-                        LinkEvent::FriendProfile { name, color } => {
-                            save_friend_profile(&store, &mut config, live, name, color);
-                        }
-                        LinkEvent::FriendEdge { edge } => {
-                            let mine = edge.mirror();
-                            info!("{} moved the border: they now sit on your {mine} side", live.name);
-                            live.edge = mine;
-                            local.send_modify(|l| l.edge = mine);
-                            save(&store, &mut config, |c| set_friend_edge(c, mine));
-                        }
-                        LinkEvent::Disconnected => {
-                            live.connected = false;
-                            live.door_open = false;
-                        }
+                    }
+                    LinkEvent::Disconnected => {
+                        live.connected = false;
+                        live.door_open = false;
                     }
                 }
             }
@@ -621,12 +769,10 @@ pub async fn run(
                         info!("pairing changed on disk, reconnecting");
                         config.friends = on_disk.friends;
                         config.me = on_disk.me;
-                        local.send_modify(|l| {
-                            l.profile = config.me.clone();
-                            l.edge = config.friend().map(|f| f.edge).unwrap_or_default();
-                        });
-                        friend = friend_state(&config);
-                        (_link, events, link_out) = start_link(&endpoint, &config, friend_addr.as_ref(), &local);
+                        for n in &neighbors {
+                            n.local.send_modify(|l| l.profile = config.me.clone());
+                        }
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
                     }
                     Ok(_) => {}
                     Err(e) => warn!("could not re-read config: {e:#}"),
@@ -637,7 +783,15 @@ pub async fn run(
 
     // Closing the channels lets the guest give the cursor back and the host
     // release anything the visitor holds.
-    drop((permit, host_tx, guest_tx, host_settings, colors, lender_tx));
+    drop((
+        permit,
+        host_tx,
+        guest_tx,
+        host_settings,
+        colors,
+        lender_tx,
+        parts,
+    ));
     let stop = async {
         let _ = host_task.await;
         let _ = guest_done.await;
@@ -654,27 +808,82 @@ pub async fn run(
     Ok(())
 }
 
-fn colors_for(config: &Config, friend: &Option<FriendState>) -> Colors {
-    Colors {
-        me: config.me.color,
-        friend: friend.as_ref().map(|f| f.color).unwrap_or_default(),
+/// Makes `neighbors` match the friends in `config`: links to new friends
+/// start, links to forgotten ones stop, and friends who moved keep their
+/// link at the new edge.
+async fn sync_neighbors(
+    neighbors: &mut Vec<Neighbor>,
+    config: &Config,
+    links: &mut Links,
+    door_open: bool,
+    parts: &Parts,
+    borrowed: &mut Borrowed,
+) {
+    let mut gone = Vec::new();
+    neighbors.retain(|n| {
+        let keep = config.friends.iter().any(|f| f.id == n.id);
+        if !keep {
+            gone.push(n.state.edge);
+        }
+        keep
+    });
+    for friend in &config.friends {
+        match neighbors.iter_mut().find(|n| n.id == friend.id) {
+            Some(n) => {
+                if n.state.edge != friend.edge {
+                    gone.push(n.state.edge);
+                    n.state.edge = friend.edge;
+                    n.local.send_modify(|l| l.edge = friend.edge);
+                }
+                n.state.name = friend.name.clone();
+                n.state.color = friend.color;
+            }
+            None => neighbors.push(links.start(friend, door_open, &config.me)),
+        }
+    }
+    for edge in gone {
+        parts.neighbor_gone(edge, borrowed).await;
     }
 }
 
-/// Windows my friend lent me.
+fn colors_for(config: &Config, neighbors: &[Neighbor]) -> Colors {
+    let mut colors = Colors {
+        me: config.me.color,
+        ..Colors::default()
+    };
+    for n in neighbors {
+        colors.set_neighbor(n.state.edge, n.state.color);
+    }
+    colors
+}
+
+/// One of a neighbor's windows, lent to me.
+struct BorrowedWindow {
+    /// The id the Pokey window knows it by.
+    local: u32,
+    /// Who lent it: the edge leading to them.
+    from: Edge,
+    /// Its id on their side.
+    remote: u32,
+    /// For the fake friend: when to give it back.
+    back: Option<tokio::time::Instant>,
+}
+
+/// Windows my neighbors lent me.
 struct Borrowed {
     kind: Borrowing,
-    out: mpsc::Sender<Message>,
-    /// Id and, for the fake friend, when to give it back.
-    windows: Vec<(u32, Option<tokio::time::Instant>)>,
+    out: Outbox,
+    windows: Vec<BorrowedWindow>,
+    next_local: u32,
 }
 
 impl Borrowed {
-    fn new(kind: Borrowing, out: mpsc::Sender<Message>) -> Self {
+    fn new(kind: Borrowing, out: Outbox) -> Self {
         Borrowed {
             kind,
             out,
             windows: Vec::new(),
+            next_local: 1,
         }
     }
 
@@ -682,38 +891,59 @@ impl Borrowed {
         self.windows.len()
     }
 
-    fn has(&self, id: u32) -> bool {
-        self.windows.iter().any(|(w, _)| *w == id)
+    /// Who lent the window the Pokey window knows as `local`, and its id
+    /// there.
+    fn remote(&self, local: u32) -> Option<(Edge, u32)> {
+        self.windows
+            .iter()
+            .find(|w| w.local == local)
+            .map(|w| (w.from, w.remote))
+    }
+
+    fn local(&self, from: Edge, remote: u32) -> Option<u32> {
+        self.windows
+            .iter()
+            .find(|w| w.from == from && w.remote == remote)
+            .map(|w| w.local)
     }
 
     /// Forgets the window and closes its proxy.
-    fn forget(&mut self, id: u32) {
-        self.windows.retain(|(w, _)| *w != id);
+    fn forget(&mut self, local: u32) {
+        self.windows.retain(|w| w.local != local);
         if let Borrowing::Proxies(proxies) = &self.kind {
-            let _ = proxies.send(ProxyEvent::Close { id });
+            let _ = proxies.send(ProxyEvent::Close { id: local });
         }
     }
 
-    /// Gives the window back to my friend.
-    async fn give_back(&mut self, id: u32) {
-        if self.has(id) {
-            self.forget(id);
-            let _ = self.out.send(Message::LendReturn { id }).await;
+    /// Gives the window back to whoever lent it.
+    async fn give_back(&mut self, local: u32) {
+        if let Some((from, remote)) = self.remote(local) {
+            self.forget(local);
+            let _ = self
+                .out
+                .send((from, Message::LendReturn { id: remote }))
+                .await;
         }
     }
 
     /// My door closed: borrowing needs it open.
     async fn give_all_back(&mut self) {
-        let ids: Vec<u32> = self.windows.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<u32> = self.windows.iter().map(|w| w.local).collect();
         for id in ids {
-            info!("door closed: giving your friend's window back");
+            info!("door closed: giving a neighbor's window back");
             self.give_back(id).await;
         }
     }
 
-    /// The connection went away: the windows went home on their own.
-    fn clear(&mut self) {
-        let ids: Vec<u32> = self.windows.iter().map(|(id, _)| *id).collect();
+    /// A neighbor went away (or all did): their windows went home on their
+    /// own.
+    fn clear(&mut self, from: Option<Edge>) {
+        let ids: Vec<u32> = self
+            .windows
+            .iter()
+            .filter(|w| from.is_none_or(|edge| w.from == edge))
+            .map(|w| w.local)
+            .collect();
         for id in ids {
             self.forget(id);
         }
@@ -721,61 +951,81 @@ impl Borrowed {
 
     async fn on_message(
         &mut self,
+        from: Edge,
         message: Message,
         door_open: bool,
-        owner: Option<(String, Color)>,
+        (owner, color): (String, Color),
     ) {
         match message {
             Message::Lend { id, title, size } => {
+                let refuse = (from, Message::LendReturn { id });
                 if !door_open {
-                    info!(%title, "your door is closed: sending your friend's window back");
-                    let _ = self.out.send(Message::LendReturn { id }).await;
+                    info!(%title, "your door is closed: sending {owner}'s window back");
+                    let _ = self.out.send(refuse).await;
                     return;
                 }
+                let local = self.next_local;
                 match &self.kind {
                     Borrowing::Fake => {
                         info!(%title, "fake friend borrows your window for 8 s");
                         let back = tokio::time::Instant::now() + Duration::from_secs(8);
-                        self.windows.push((id, Some(back)));
+                        self.windows.push(BorrowedWindow {
+                            local,
+                            from,
+                            remote: id,
+                            back: Some(back),
+                        });
                     }
                     Borrowing::Refuse => {
-                        info!(%title, "your friend lent you a window, but there's no Pokey window to show it in: sending it back");
-                        let _ = self.out.send(Message::LendReturn { id }).await;
+                        info!(%title, "{owner} lent you a window, but there's no Pokey window to show it in: sending it back");
+                        let _ = self.out.send(refuse).await;
+                        return;
                     }
                     Borrowing::Proxies(proxies) => {
-                        let (owner, color) =
-                            owner.unwrap_or_else(|| ("Your friend".into(), Color::DEFAULT));
-                        info!(%title, "your friend lent you a window");
+                        info!(%title, "{owner} lent you a window");
                         let opened = proxies.send(ProxyEvent::Open {
-                            id,
+                            id: local,
                             title,
                             size,
                             owner,
                             color,
                         });
-                        if opened.is_ok() {
-                            self.windows.push((id, None));
-                        } else {
-                            let _ = self.out.send(Message::LendReturn { id }).await;
+                        if opened.is_err() {
+                            let _ = self.out.send(refuse).await;
+                            return;
                         }
+                        self.windows.push(BorrowedWindow {
+                            local,
+                            from,
+                            remote: id,
+                            back: None,
+                        });
+                    }
+                }
+                self.next_local += 1;
+            }
+            Message::LendFrame { id, jpeg } => {
+                let Some(local) = self.local(from, id) else {
+                    return;
+                };
+                match &self.kind {
+                    Borrowing::Proxies(proxies) => {
+                        let _ = proxies.send(ProxyEvent::Frame {
+                            id: local,
+                            jpeg: Arc::new(jpeg),
+                        });
+                    }
+                    _ => {
+                        debug!(id, bytes = jpeg.len(), "lent window frame");
+                        let _ = self.out.send((from, Message::LendFrameAck { id })).await;
                     }
                 }
             }
-            Message::LendFrame { id, jpeg } if self.has(id) => match &self.kind {
-                Borrowing::Proxies(proxies) => {
-                    let _ = proxies.send(ProxyEvent::Frame {
-                        id,
-                        jpeg: Arc::new(jpeg),
-                    });
+            Message::LendEnded { id } => {
+                if let Some(local) = self.local(from, id) {
+                    info!("{owner}'s window went home");
+                    self.forget(local);
                 }
-                _ => {
-                    debug!(id, bytes = jpeg.len(), "lent window frame");
-                    let _ = self.out.send(Message::LendFrameAck { id }).await;
-                }
-            },
-            Message::LendEnded { id } if self.has(id) => {
-                info!("your friend's window went home");
-                self.forget(id);
             }
             _ => {}
         }
@@ -783,7 +1033,7 @@ impl Borrowed {
 
     /// Resolves when a borrowed window is due back (the fake friend's).
     async fn tick(&mut self) {
-        let next = self.windows.iter().filter_map(|(_, back)| *back).min();
+        let next = self.windows.iter().filter_map(|w| w.back).min();
         match next {
             Some(at) => tokio::time::sleep_until(at).await,
             None => std::future::pending().await,
@@ -792,8 +1042,8 @@ impl Borrowed {
         let due: Vec<u32> = self
             .windows
             .iter()
-            .filter(|(_, back)| back.is_some_and(|b| b <= now))
-            .map(|(id, _)| *id)
+            .filter(|w| w.back.is_some_and(|b| b <= now))
+            .map(|w| w.local)
             .collect();
         for id in due {
             info!("giving a borrowed window back");
@@ -821,20 +1071,22 @@ fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {
     true
 }
 
-fn host_settings_for(
-    config: &Config,
-    friend: &Option<FriendState>,
-    door_open: bool,
-) -> HostSettings {
+fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -> HostSettings {
     HostSettings {
         door_open,
-        edge: friend.as_ref().map(|f| f.edge).unwrap_or_default(),
-        friend_name: friend.as_ref().map_or_else(
-            || config.friend().map(|f| f.name.clone()).unwrap_or_default(),
-            |f| f.name.clone(),
-        ),
-        friend_color: friend.as_ref().map(|f| f.color).unwrap_or_default(),
         effects: !config.effects_off,
+        neighbors: neighbors
+            .iter()
+            .map(|n| {
+                (
+                    n.state.edge,
+                    Visitor {
+                        name: n.state.name.clone(),
+                        color: n.state.color,
+                    },
+                )
+            })
+            .collect(),
     }
 }
 
@@ -879,8 +1131,8 @@ fn save(store: &Store, config: &mut Config, change: impl Fn(&mut Config)) {
     }
 }
 
-fn set_friend_edge(config: &mut Config, edge: Edge) {
-    if let Some(friend) = config.friends.first_mut() {
+fn set_friend_edge(config: &mut Config, id: EndpointId, edge: Edge) {
+    if let Some(friend) = config.friends.iter_mut().find(|f| f.id == id) {
         friend.edge = edge;
     }
 }
@@ -888,6 +1140,7 @@ fn set_friend_edge(config: &mut Config, edge: Edge) {
 fn save_friend_profile(
     store: &Store,
     config: &mut Config,
+    id: EndpointId,
     live: &mut FriendState,
     name: String,
     color: Color,
@@ -898,61 +1151,20 @@ fn save_friend_profile(
     live.name = name.clone();
     live.color = color;
     save(store, config, |c| {
-        if let Some(friend) = c.friends.first_mut() {
+        if let Some(friend) = c.friends.iter_mut().find(|f| f.id == id) {
             friend.name = name.clone();
             friend.color = color;
         }
     });
 }
 
-fn friend_state(config: &Config) -> Option<FriendState> {
-    config.friend().map(|f| FriendState {
-        name: f.name.clone(),
-        color: f.color,
-        edge: f.edge,
+fn friend_state(friend: &Friend) -> FriendState {
+    FriendState {
+        name: friend.name.clone(),
+        color: friend.color,
+        edge: friend.edge,
         connected: false,
         door_open: false,
         mismatch: None,
-    })
-}
-
-/// Keeps the connection status of `previous` on a freshly built state.
-fn keep_live(mut fresh: FriendState, previous: Option<&FriendState>) -> FriendState {
-    if let Some(previous) = previous {
-        fresh.connected = previous.connected;
-        fresh.door_open = previous.door_open;
-        fresh.mismatch = previous.mismatch;
     }
-    fresh
-}
-
-fn start_link(
-    endpoint: &Endpoint,
-    config: &Config,
-    friend_addr: Option<&EndpointAddr>,
-    local: &watch::Sender<Local>,
-) -> (
-    AbortOnDrop<()>,
-    mpsc::Receiver<LinkEvent>,
-    mpsc::Sender<Message>,
-) {
-    let (tx, rx) = mpsc::channel(256);
-    let (out_tx, out_rx) = mpsc::channel(1024);
-    let task = match config.friend() {
-        Some(friend) => {
-            let target = match friend_addr {
-                Some(addr) if addr.id == friend.id => FriendTarget {
-                    id: friend.id,
-                    addr: addr.clone(),
-                },
-                _ => FriendTarget::by_id(friend.id),
-            };
-            tokio::spawn(
-                link::run(endpoint.clone(), target, local.subscribe(), out_rx, tx)
-                    .in_current_span(),
-            )
-        }
-        None => tokio::spawn(link::reject_strangers(endpoint.clone()).in_current_span()),
-    };
-    (AbortOnDrop(task), rx, out_tx)
 }

@@ -20,23 +20,40 @@ impl PokeyTray {
         let _ = self.commands.send(command);
     }
 
-    fn status_line(&self) -> String {
-        match &self.state.friend {
-            None => "Not paired yet".into(),
-            Some(f) if self.state.visiting => {
-                format!("Visiting {} (Ctrl+Alt+Q to come back)", f.name)
-            }
-            Some(f) if self.state.flicked => format!("{} flicked you out", f.name),
-            Some(f) if self.state.visitor_here => {
-                format!("{} is on your screen (Ctrl+Alt+Q flicks)", f.name)
-            }
-            Some(f) if !f.connected => format!("{}: offline", f.name),
-            Some(f) => format!(
-                "{}: connected, their door {}",
-                f.name,
-                if f.door_open { "open" } else { "closed" }
-            ),
+    /// What's going on, one line per neighbor.
+    fn status_lines(&self) -> Vec<String> {
+        let state = &self.state;
+        if state.friends.is_empty() {
+            return vec!["Not paired yet".into()];
         }
+        let mut lines = Vec::new();
+        if state.visiting {
+            lines.push("Visiting (Ctrl+Alt+Q to come back)".into());
+        }
+        if state.flicked {
+            lines.push("You got flicked out".into());
+        }
+        if state.visitor_here {
+            lines.push("Someone is on your screen (Ctrl+Alt+Q flicks)".into());
+        }
+        for f in &state.friends {
+            let side = match f.edge {
+                crate::config::Edge::Left => "left",
+                crate::config::Edge::Right => "right",
+                crate::config::Edge::Top => "top",
+                crate::config::Edge::Bottom => "bottom",
+            };
+            lines.push(if !f.connected {
+                format!("{} ({side}): offline", f.name)
+            } else {
+                format!(
+                    "{} ({side}): door {}",
+                    f.name,
+                    if f.door_open { "open" } else { "closed" }
+                )
+            });
+        }
+        lines
     }
 }
 
@@ -67,14 +84,21 @@ impl ksni::Tray for PokeyTray {
                     "closed"
                 }
             ),
-            description: self.status_line(),
+            description: self.status_lines().join("\n"),
             ..Default::default()
         }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let paired = self.state.friend.is_some();
-        vec![
+        let status = self.status_lines().into_iter().map(|line| {
+            StandardItem {
+                label: line,
+                enabled: false,
+                ..Default::default()
+            }
+            .into()
+        });
+        let mut items: Vec<MenuItem<Self>> = vec![
             StandardItem {
                 label: "Open Pokey".into(),
                 activate: Box::new(|this: &mut Self| {
@@ -83,12 +107,9 @@ impl ksni::Tray for PokeyTray {
                 ..Default::default()
             }
             .into(),
-            StandardItem {
-                label: self.status_line(),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
+        ];
+        items.extend(status);
+        items.extend([
             MenuItem::Separator,
             CheckmarkItem {
                 label: "Door open".into(),
@@ -117,19 +138,13 @@ impl ksni::Tray for PokeyTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Forget friend".into(),
-                enabled: paired,
-                activate: Box::new(|this: &mut Self| this.send(Command::ForgetFriend)),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
                 label: "Quit".into(),
                 activate: Box::new(|this: &mut Self| this.send(Command::Quit)),
                 ..Default::default()
             }
             .into(),
-        ]
+        ]);
+        items
     }
 }
 
