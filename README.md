@@ -68,7 +68,7 @@ The connection is peer-to-peer and end-to-end encrypted.
 ### Cross the border with your cursor
 
 - Move your mouse past the edge of your screen and it becomes a **visitor** on your friend's computer.
-- A small preview **bubble** on your own screen shows what your visitor is doing over there.
+- While you visit, a preview **bubble** on your own screen shows your friend's whole screen, shrunk, with your cursor on it.
 - Press `Ctrl+Alt+Q` to snap your cursor back to your own computer.
 
 ### Act on the other computer

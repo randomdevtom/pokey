@@ -143,6 +143,33 @@ Before phase 4, build a throwaway spike on both platforms: capture and control a
 
 Windows: not spiked yet (no local Windows machine); try with the friend.
 
+## The row (group mode)
+
+Decided 2026-12-12; replaces "one friend" from the first interview.
+
+- **Everyone sits in a row.** Each person has at most a left and a right neighbor and pairs only with them. A row can be as long as people like; nobody needs to know everyone.
+- **One door for everyone**, plus a **block** switch per friend that keeps just them out.
+- **Cursors walk the row:** crossing your neighbor's far edge takes you on to *their* neighbor. The neighbor relays (your input and the far screen's bubble frames go through them).
+- **Windows travel the row:** `Ctrl+Alt+S` then ← or → hands the focused window to that neighbor. Whoever holds a lent window can hand it on the same way; each hop relays frames and input. Closing it anywhere sends it straight home.
+- **The window shows the row**: everyone in order, you highlighted, who is connected, whose door is open, where your cursor is.
+- Edges are left and right only from now on.
+
+## Gun and effects
+
+- **Gun cursor** (off by default): `Ctrl+Alt+G` switches the visitor's cursor between the arrow and a gun. While it's a gun, a click **shoots** instead of clicking: a bullet hole on the owner's screen, a muzzle flash, a "bang". Holes fade after 10 seconds.
+- **Allow effects** (owner's toggle, on by default): with it off, shots do nothing on that screen.
+- The bang plays on both computers, through the system's own sound player (`pw-play`/`paplay` on Linux, `PlaySound` on Windows); no audio library.
+
+## Files
+
+- **Send:** drop a file onto a friend in the row picture, or `pokey send <file>` (to the right neighbor; `--left` for the other side).
+- **Receive:** "Sam sent you photo.png (2 MB)" with **Accept** / **Decline**; accepted files go to `Downloads/Pokey`.
+- Files can be handed on down the row like windows.
+
+## Preview, take two
+
+The bubble now shows the friend's **whole screen, shrunk** (about a third of my screen's width, their screen's shape), with my cursor marked on it. Readable text was traded for seeing everything.
+
 ## UI
 
 - **Window** (iced, `src/ui.rs`), run as an iced daemon so closing the window does not quit:

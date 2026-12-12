@@ -1,8 +1,9 @@
-//! The bubble: a live view of the friend's screen around your cursor while
-//! you visit.
+//! The bubble: a live view of the friend's whole screen, shrunk, while you
+//! visit.
 //!
-//! The owner's side grabs [`WIDTH`]×[`HEIGHT`] around the visitor up to
-//! [`FPS`] times a second, skips unchanged frames, and sends JPEGs. The
+//! The owner's side grabs the monitor the visitor is on, shrinks it to fit
+//! [`WIDTH`]×[`HEIGHT`] up to [`FPS`] times a second, skips unchanged frames
+//! (unless the visitor moved), and sends JPEGs. The
 //! visitor acknowledges each frame; at most [`IN_FLIGHT`] are unacknowledged,
 //! so a slow connection gets fewer frames instead of a growing delay.
 
@@ -24,7 +25,7 @@ use crate::{desktop::Rect, protocol::Message};
 
 pub const WIDTH: f64 = 480.0;
 pub const HEIGHT: f64 = 300.0;
-const FPS: u64 = 15;
+const FPS: u64 = 10;
 const IN_FLIGHT: usize = 2;
 const QUALITY: u8 = 60;
 /// Frames not acknowledged after this long count as lost.
@@ -35,6 +36,8 @@ pub const STALL: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Target {
     pub bounds: Rect,
+    /// The monitor the visitor is on: what the bubble shows.
+    pub screen: Rect,
     pub x: f64,
     pub y: f64,
     pub along: f64,
@@ -135,13 +138,14 @@ fn stream(
 }
 
 /// The region shown around the visitor, kept on the desktop.
+/// What the bubble shows: the whole monitor the visitor is on.
 pub fn region(target: &Target) -> Rect {
-    let b = target.bounds;
-    let w = WIDTH.min(b.w);
-    let h = HEIGHT.min(b.h);
+    let b = target.screen;
+    let w = b.w;
+    let h = b.h;
     Rect {
-        x: (target.x - w / 2.0).clamp(b.x, b.right() - w),
-        y: (target.y - h / 2.0).clamp(b.y, b.bottom() - h),
+        x: b.x,
+        y: b.y,
         w,
         h,
     }
@@ -157,12 +161,16 @@ fn frame(
     let image = screen.grab(rect)?;
     let mut hasher = DefaultHasher::new();
     image.rgb.hash(&mut hasher);
+    // The arrow is drawn from `cursor`, so a moved visitor is a new frame
+    // even over a still screen.
+    target.x.to_bits().hash(&mut hasher);
+    target.y.to_bits().hash(&mut hasher);
     let hash = hasher.finish();
     if *last == Some((hash, rect)) {
         return Ok(None);
     }
     *last = Some((hash, rect));
-    let jpeg = encode(&image)?;
+    let jpeg = encode(&image.shrunk_to_fit(WIDTH as u32, HEIGHT as u32))?;
     Ok(Some(Message::Bubble {
         along: target.along,
         // Where the visitor is inside the frame, so the visitor's side can
@@ -204,14 +212,20 @@ mod tests {
     use super::*;
     use crate::visit::screen::FakeScreen;
 
+    const SCREEN: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1920.0,
+        h: 1080.0,
+    };
+
     fn target(x: f64, y: f64) -> Target {
         Target {
             bounds: Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 1920.0,
-                h: 1080.0,
+                w: 3840.0,
+                ..SCREEN
             },
+            screen: SCREEN,
             x,
             y,
             along: 0.5,
@@ -219,11 +233,9 @@ mod tests {
     }
 
     #[test]
-    fn region_stays_on_the_desktop() {
+    fn the_bubble_shows_the_visitors_whole_monitor() {
         let r = region(&target(5.0, 1075.0));
-        assert_eq!((r.x, r.y, r.w, r.h), (0.0, 780.0, 480.0, 300.0));
-        let r = region(&target(960.0, 540.0));
-        assert_eq!((r.x, r.y), (720.0, 390.0));
+        assert_eq!((r.x, r.y, r.w, r.h), (0.0, 0.0, 1920.0, 1080.0));
     }
 
     #[test]
@@ -238,12 +250,19 @@ mod tests {
         assert_eq!(cursor, (0.5, 0.5));
         assert!(jpeg.len() < 60_000, "frame is {} bytes", jpeg.len());
         let image = decode(&jpeg).unwrap();
-        assert_eq!((image.width, image.height), (480, 300));
+        // 16:9 shrunk into 480x300 keeps its shape.
+        assert_eq!((image.width, image.height), (480, 270));
         assert!(
             frame(&mut screen, target(960.0, 540.0), &mut last)
                 .unwrap()
                 .is_none(),
             "same picture, same place: no frame"
+        );
+        assert!(
+            frame(&mut screen, target(100.0, 540.0), &mut last)
+                .unwrap()
+                .is_some(),
+            "the visitor moved: a frame, so the arrow follows"
         );
     }
 }

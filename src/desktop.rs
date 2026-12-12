@@ -87,6 +87,10 @@ impl Rect {
 pub trait Desktop: Send + Sync {
     /// Bounding box of all monitors.
     fn bounds(&self) -> Result<Rect>;
+    /// Each monitor (the whole desktop if that's all a system can tell).
+    fn monitors(&self) -> Result<Vec<Rect>> {
+        Ok(vec![self.bounds()?])
+    }
     /// The real pointer position.
     fn cursor(&self) -> Result<(f64, f64)>;
     /// Moves the real pointer.
@@ -275,8 +279,15 @@ pub mod hyprland {
 
     impl Desktop for Hyprland {
         fn bounds(&self) -> Result<Rect> {
+            self.monitors()?
+                .into_iter()
+                .reduce(|a, b| a.union(&b))
+                .context("Hyprland reports no monitors")
+        }
+
+        fn monitors(&self) -> Result<Vec<Rect>> {
             let monitors = self.json("j/monitors")?;
-            let mut bounds: Option<Rect> = None;
+            let mut rects = Vec::new();
             for monitor in monitors.as_array().context("monitors is not a list")? {
                 // Pokey's hidden monitor for lent windows is not part of the desktop.
                 if number(monitor, "x")? >= PARKING_X {
@@ -296,9 +307,9 @@ pub mod hyprland {
                     w,
                     h,
                 };
-                bounds = Some(bounds.map_or(rect, |b| b.union(&rect)));
+                rects.push(rect);
             }
-            bounds.context("Hyprland reports no monitors")
+            Ok(rects)
         }
 
         fn cursor(&self) -> Result<(f64, f64)> {

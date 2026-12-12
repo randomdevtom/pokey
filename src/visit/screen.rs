@@ -35,6 +35,49 @@ impl Image {
     }
 }
 
+impl Image {
+    /// Scaled down (never up) to fit `max_w`×`max_h`, keeping its shape.
+    /// Each pixel averages the ones it covers, so text doesn't shimmer.
+    pub fn shrunk_to_fit(&self, max_w: u32, max_h: u32) -> Image {
+        let scale = (f64::from(max_w) / f64::from(self.width))
+            .min(f64::from(max_h) / f64::from(self.height))
+            .min(1.0);
+        let w = ((f64::from(self.width) * scale).round() as u32).max(1);
+        let h = ((f64::from(self.height) * scale).round() as u32).max(1);
+        if (w, h) == (self.width, self.height) {
+            return self.clone();
+        }
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            let y0 = (u64::from(y) * u64::from(self.height) / u64::from(h)) as u32;
+            let y1 =
+                ((u64::from(y + 1) * u64::from(self.height) / u64::from(h)) as u32).max(y0 + 1);
+            for x in 0..w {
+                let x0 = (u64::from(x) * u64::from(self.width) / u64::from(w)) as u32;
+                let x1 =
+                    ((u64::from(x + 1) * u64::from(self.width) / u64::from(w)) as u32).max(x0 + 1);
+                let mut sum = [0u32; 3];
+                for sy in y0..y1 {
+                    let row = (sy * self.width) as usize * 3;
+                    for sx in x0..x1 {
+                        let i = row + sx as usize * 3;
+                        sum[0] += u32::from(self.rgb[i]);
+                        sum[1] += u32::from(self.rgb[i + 1]);
+                        sum[2] += u32::from(self.rgb[i + 2]);
+                    }
+                }
+                let n = (x1 - x0) * (y1 - y0);
+                rgb.extend(sum.map(|c| ((c + n / 2) / n) as u8));
+            }
+        }
+        Image {
+            width: w,
+            height: h,
+            rgb,
+        }
+    }
+}
+
 /// Grabs regions of the screen. Lives on one thread.
 pub trait Screen {
     /// The pixels of `rect` (desktop coordinates, logical pixels), scaled to
@@ -425,5 +468,32 @@ mod windows {
                 rgb,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod shrink_tests {
+    use super::Image;
+
+    #[test]
+    fn shrinking_averages_and_keeps_the_shape() {
+        // 4x2 of black/white columns shrinks to 2x1 mid-grey.
+        let mut rgb = Vec::new();
+        for _ in 0..2 {
+            for x in 0..4 {
+                let v = if x % 2 == 0 { 0 } else { 254 };
+                rgb.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let image = Image {
+            width: 4,
+            height: 2,
+            rgb,
+        };
+        let small = image.shrunk_to_fit(2, 2);
+        assert_eq!((small.width, small.height), (2, 1));
+        assert!(small.rgb.iter().all(|&c| c == 127));
+        // Never scaled up.
+        assert_eq!(image.shrunk_to_fit(100, 100).width, 4);
     }
 }

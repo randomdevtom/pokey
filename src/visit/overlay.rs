@@ -311,25 +311,28 @@ pub fn cursor_sprite(color: Color) -> Vec<u8> {
 pub fn bubble_sprite(frame: &Image, cursor: (f32, f32), border: Color, arrow: Color) -> Vec<u8> {
     let (w, h) = (BUBBLE_W, BUBBLE_H);
     let mut pixels = vec![0u8; (w * h * 4) as usize];
-    // Frames smaller than the inside (clamped at a screen edge) are centered.
+    // The frame (a whole screen, shrunk to fit) sits centered; the bubble's
+    // frame hugs it, and the rest of the sprite stays transparent.
     let inside = (w - 2 * BUBBLE_BORDER, h - 2 * BUBBLE_BORDER);
     let fw = (frame.width as i32).min(inside.0);
     let fh = (frame.height as i32).min(inside.1);
     let fx = BUBBLE_BORDER + (inside.0 - fw) / 2;
     let fy = BUBBLE_BORDER + (inside.1 - fh) / 2;
+    let (bx, by) = (fx - BUBBLE_BORDER, fy - BUBBLE_BORDER);
+    let (bw, bh) = (fw + 2 * BUBBLE_BORDER, fh + 2 * BUBBLE_BORDER);
     let background = [24u8, 18, 20]; // BGR of the app's dark background
 
     for py in 0..h {
         for px in 0..w {
-            let coverage = rounded_rect_coverage(px, py, w, h, BUBBLE_RADIUS);
+            let coverage = rounded_rect_coverage(px - bx, py - by, bw, bh, BUBBLE_RADIUS);
             if coverage <= 0.0 {
                 continue;
             }
             let inner = rounded_rect_coverage(
-                px - BUBBLE_BORDER + 1,
-                py - BUBBLE_BORDER + 1,
-                w - 2 * BUBBLE_BORDER + 2,
-                h - 2 * BUBBLE_BORDER + 2,
+                px - bx - BUBBLE_BORDER + 1,
+                py - by - BUBBLE_BORDER + 1,
+                bw - 2 * BUBBLE_BORDER + 2,
+                bh - 2 * BUBBLE_BORDER + 2,
                 BUBBLE_RADIUS - BUBBLE_BORDER as f64 + 1.0,
             );
             let content = if px >= fx && px < fx + fw && py >= fy && py < fy + fh {
@@ -359,11 +362,7 @@ pub fn bubble_sprite(frame: &Image, cursor: (f32, f32), border: Color, arrow: Co
     for sy in 0..SPRITE_H {
         for sx in 0..SPRITE_W {
             let (px, py) = (tip_x.round() as i32 + sx, tip_y.round() as i32 + sy);
-            if px < BUBBLE_BORDER
-                || py < BUBBLE_BORDER
-                || px >= w - BUBBLE_BORDER
-                || py >= h - BUBBLE_BORDER
-            {
+            if px < fx || py < fy || px >= fx + fw || py >= fy + fh {
                 continue;
             }
             let s = ((sy * SPRITE_W + sx) * 4) as usize;

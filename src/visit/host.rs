@@ -58,6 +58,8 @@ pub enum HostEvent {
 
 struct Visit {
     bounds: Rect,
+    /// The monitors, for the visitor's bubble (it shows the one they're on).
+    monitors: Vec<Rect>,
     pos: (f64, f64),
     buttons: HashSet<u32>,
     keys: HashSet<u32>,
@@ -106,11 +108,19 @@ impl Host {
     fn follow(&self) {
         let Some(bubble) = &self.bubble else { return };
         let edge = self.settings.borrow().edge;
-        bubble.follow(self.visit.as_ref().map(|visit| Target {
-            bounds: visit.bounds,
-            x: visit.pos.0,
-            y: visit.pos.1,
-            along: visit.bounds.along(edge, visit.pos.0, visit.pos.1),
+        bubble.follow(self.visit.as_ref().map(|visit| {
+            Target {
+                bounds: visit.bounds,
+                screen: visit
+                    .monitors
+                    .iter()
+                    .find(|m| m.contains(visit.pos.0, visit.pos.1))
+                    .copied()
+                    .unwrap_or(visit.bounds),
+                x: visit.pos.0,
+                y: visit.pos.1,
+                along: visit.bounds.along(edge, visit.pos.0, visit.pos.1),
+            }
         }));
     }
 
@@ -206,8 +216,10 @@ impl Host {
             overlay.show_cursor(pos.0, pos.1, settings.friend_color, &settings.friend_name);
         }
         let now = Instant::now();
+        let monitors = self.desktop.monitors().unwrap_or_else(|_| vec![bounds]);
         self.visit = Some(Visit {
             bounds,
+            monitors,
             pos,
             buttons: HashSet::new(),
             keys: HashSet::new(),
