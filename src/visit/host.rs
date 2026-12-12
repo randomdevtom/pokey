@@ -50,6 +50,8 @@ pub struct HostSettings {
     /// Neighbors who are connected with their door open: a visitor walking
     /// past that edge goes on to them.
     pub open: Vec<Edge>,
+    /// Neighbors I keep out, door open or not.
+    pub blocked: Vec<Edge>,
 }
 
 /// How a neighbor's cursor looks on my screen.
@@ -255,14 +257,22 @@ impl Host {
                     if changed.is_err() {
                         break;
                     }
-                    let door_open = self.settings.borrow_and_update().door_open;
-                    if !door_open && let Some(relay) = self.end_relay(true).await {
+                    let (door_open, blocked) = {
+                        let s = self.settings.borrow_and_update();
+                        (s.door_open, s.blocked.clone())
+                    };
+                    let relay_from = self.relay.as_ref().map(|r| r.from);
+                    if (!door_open || relay_from.is_some_and(|e| blocked.contains(&e)))
+                        && let Some(relay) = self.end_relay(true).await
+                    {
                         let _ = self
                             .out
                             .send((relay.from, Message::SendHome { reason: HomeReason::DoorClosed }))
                             .await;
                     }
-                    if !door_open && self.visit.is_some() {
+                    let visitor_blocked =
+                        self.visit.as_ref().is_some_and(|v| blocked.contains(&v.from));
+                    if (!door_open || visitor_blocked) && self.visit.is_some() {
                         self.send_home(HomeReason::DoorClosed).await;
                     } else {
                         // "Allow effects" may have changed: gun or arrow.
@@ -332,7 +342,7 @@ impl Host {
             return;
         }
         let settings = self.settings.borrow().clone();
-        if !settings.door_open {
+        if !settings.door_open || settings.blocked.contains(&from) {
             debug!("visitor knocked on a closed door");
             let _ = self.out.send(refuse(HomeReason::DoorClosed)).await;
             return;

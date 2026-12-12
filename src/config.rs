@@ -151,6 +151,9 @@ pub struct Friend {
     pub color: Color,
     /// The edge of my desktop that leads to this friend.
     pub edge: Edge,
+    /// Kept out: my door stays closed to them alone.
+    #[serde(default)]
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -390,6 +393,7 @@ mod tests {
             name: "Alex".into(),
             color: "#00ff88".parse().unwrap(),
             edge: Edge::Left,
+            blocked: false,
         });
         store.save_config(&config).unwrap();
 

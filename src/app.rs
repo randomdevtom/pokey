@@ -206,6 +206,8 @@ pub struct FriendState {
     pub door_open: bool,
     /// Their protocol version, when it isn't mine: one of us must update.
     pub mismatch: Option<u16>,
+    /// Kept out: my door stays closed to them alone.
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -286,6 +288,11 @@ pub enum Command {
         id: u32,
         focused: bool,
     },
+    /// Keep the neighbor behind `edge` out (or let them back in).
+    SetBlocked {
+        edge: Edge,
+        blocked: bool,
+    },
     /// Offer a file to the neighbor behind `to` (or the only one).
     SendFile {
         path: PathBuf,
@@ -338,7 +345,7 @@ impl Links {
         let generation = self.next_generation;
         self.next_generation += 1;
         let (local, local_rx) = watch::channel(Local {
-            door_open,
+            door_open: door_open && !friend.blocked,
             profile: profile.clone(),
             edge: friend.edge,
             edge_moves: 0,
@@ -658,7 +665,7 @@ pub async fn run(
                     }
                     door_open = open;
                     for n in &neighbors {
-                        n.local.send_modify(|l| l.door_open = open);
+                        n.local.send_modify(|l| l.door_open = open && !n.state.blocked);
                     }
                     info!("door {}", if open { "opened" } else { "closed" });
                     save(&store, &mut config, |c| c.door_open = open);
@@ -762,6 +769,17 @@ pub async fn run(
                             let _ = files_tx.send(FilesEvent::Send { path, to }).await;
                         }
                         None => info!("send a file to whom? Say which side (nobody connected there, or more than one neighbor)"),
+                    }
+                }
+                Some(Command::SetBlocked { edge, blocked }) => {
+                    if let Some(id) = neighbors.iter().find(|n| n.state.edge == edge).map(|n| n.id) {
+                        save(&store, &mut config, |c| {
+                            if let Some(f) = c.friends.iter_mut().find(|f| f.id == id) {
+                                f.blocked = blocked;
+                            }
+                        });
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                        info!(%edge, blocked, "block switch");
                     }
                 }
                 Some(Command::AcceptFile(id)) => {
@@ -880,7 +898,12 @@ pub async fn run(
                         | Message::LendEnded { .. }),
                     ) => {
                         let owner = (n.state.name.clone(), n.state.color);
-                        borrowed.on_message(edge, message.clone(), door_open, owner).await;
+                        let open = door_open && !n.state.blocked;
+                        borrowed.on_message(edge, message.clone(), open, owner).await;
+                    }
+                    LinkEvent::Visit(Message::FileOffer { id, name, .. }) if n.state.blocked => {
+                        info!(%name, "{} is blocked: their file is declined", n.state.name);
+                        let _ = n.out.try_send(Message::FileAnswer { id: *id, accept: false });
                     }
                     LinkEvent::Visit(
                         message @ (Message::FileOffer { .. }
@@ -1042,6 +1065,14 @@ async fn sync_neighbors(
                 }
                 n.state.name = friend.name.clone();
                 n.state.color = friend.color;
+                if n.state.blocked != friend.blocked {
+                    n.state.blocked = friend.blocked;
+                    n.local
+                        .send_modify(|l| l.door_open = door_open && !friend.blocked);
+                    if friend.blocked {
+                        borrowed.give_back_from(n.state.edge).await;
+                    }
+                }
             }
             None => neighbors.push(links.start(friend, door_open, &config.me)),
         }
@@ -1229,6 +1260,19 @@ impl Borrowed {
                 from: window.from,
             })
             .is_ok()
+    }
+
+    /// Gives back everything the neighbor behind `from` lent me.
+    async fn give_back_from(&mut self, from: Edge) {
+        let ids: Vec<u32> = self
+            .windows
+            .iter()
+            .filter(|w| w.from == from)
+            .map(|w| w.local)
+            .collect();
+        for id in ids {
+            self.give_back(id).await;
+        }
     }
 
     /// My door closed: borrowing needs it open.
@@ -1488,6 +1532,11 @@ fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -
     HostSettings {
         door_open,
         effects: !config.effects_off,
+        blocked: neighbors
+            .iter()
+            .filter(|n| n.state.blocked)
+            .map(|n| n.state.edge)
+            .collect(),
         open: neighbors
             .iter()
             .filter(|n| n.state.connected && n.state.door_open)
@@ -1584,5 +1633,6 @@ fn friend_state(friend: &Friend) -> FriendState {
         connected: false,
         door_open: false,
         mismatch: None,
+        blocked: friend.blocked,
     }
 }

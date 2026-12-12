@@ -177,6 +177,7 @@ fn paired_store(dir: &std::path::Path, me: &str, friend: &Endpoint, config: Conf
                 name: "someone".into(),
                 color: Color::DEFAULT,
                 edge: Edge::Right,
+                blocked: false,
             }],
             ..config
         })
@@ -313,6 +314,7 @@ fn row_store(dir: &std::path::Path, me: &str, neighbors: &[(&Endpoint, Edge)]) -
                     name: "someone".into(),
                     color: Color::DEFAULT,
                     edge: *edge,
+                    blocked: false,
                 })
                 .collect(),
             ..Config::default()
@@ -786,6 +788,71 @@ async fn a_file_offer_from_a_neighbor_who_leaves_goes_away() {
     a.command.send(Command::Quit).unwrap();
     wait_for(&mut b.state, "the offer gone", |s| {
         s.files.offers.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_blocked_neighbor_is_kept_out_but_the_other_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut a, b, c) = lending_row(dir.path()).await;
+    // B keeps A out.
+    b.command
+        .send(Command::SetBlocked {
+            edge: Edge::Left,
+            blocked: true,
+        })
+        .unwrap();
+    wait_for(&mut a.state, "A to see B's door closed", |s| {
+        s.friends
+            .first()
+            .is_some_and(|f| f.connected && !f.door_open)
+    })
+    .await;
+    // C still sees it open.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(c.state.borrow().friends[0].door_open);
+    let mut b_state = b.state.clone();
+    assert!(b_state.borrow().friend_on(Edge::Left).unwrap().blocked);
+
+    // A's file offer is turned down without asking B.
+    let path = dir.path().join("spam.txt");
+    std::fs::write(&path, "spam").unwrap();
+    a.command
+        .send(Command::SendFile {
+            path,
+            to: Some(Edge::Right),
+        })
+        .unwrap();
+    wait_for(&mut a.state, "A's offer declined", |s| {
+        s.files.recent.first().map(|f| &f.outcome) == Some(&Outcome::Declined)
+    })
+    .await;
+    assert!(b_state.borrow().files.offers.is_empty());
+
+    // And it sticks.
+    let config = Store::at(dir.path().join("b")).load_config().unwrap();
+    assert!(
+        config
+            .friends
+            .iter()
+            .find(|f| f.edge == Edge::Left)
+            .unwrap()
+            .blocked
+    );
+
+    b.command
+        .send(Command::SetBlocked {
+            edge: Edge::Left,
+            blocked: false,
+        })
+        .unwrap();
+    wait_for(&mut a.state, "A to see B's door open again", |s| {
+        s.friends.first().is_some_and(|f| f.door_open)
+    })
+    .await;
+    wait_for(&mut b_state, "B unblocked", |s| {
+        s.friend_on(Edge::Left).is_some_and(|f| !f.blocked)
     })
     .await;
 }

@@ -65,6 +65,7 @@ pub async fn start() -> Result<FakeFriend> {
             name: FAKE_NAME.into(),
             color: FAKE_COLOR,
             edge: Edge::Right,
+            blocked: false,
         }],
         ..Config::default()
     })?;
@@ -78,6 +79,7 @@ pub async fn start() -> Result<FakeFriend> {
             name: Profile::default().name,
             color: Color::DEFAULT,
             edge: Edge::Left,
+            blocked: false,
         }],
         ..Config::default()
     })?;

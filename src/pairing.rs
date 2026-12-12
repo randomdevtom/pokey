@@ -113,6 +113,7 @@ fn friend_from(theirs: Offer, my_id: EndpointId, edge: Edge) -> Result<Friend> {
         name: theirs.name,
         color: theirs.color,
         edge,
+        blocked: false,
     })
 }
 

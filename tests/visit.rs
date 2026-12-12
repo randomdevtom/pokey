@@ -37,6 +37,7 @@ fn host(door_open: bool) -> Harness {
             },
         )],
         open: vec![Edge::Right],
+        blocked: Vec::new(),
     });
     let (out_tx, out) = mpsc::channel(64);
     let (here_tx, here) = watch::channel(false);
@@ -393,4 +394,16 @@ async fn flicked_on_the_next_screen_means_flicked_home() {
     assert_eq!(h.sent_home().await, HomeReason::Flicked);
     assert_eq!(*h.relaying.borrow(), None);
     assert!(!*h.here.borrow());
+}
+
+#[tokio::test]
+async fn a_blocked_neighbor_is_turned_away_and_sent_home() {
+    let mut h = host(true);
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    h.settings.send_modify(|s| s.blocked.push(Edge::Right));
+    assert_eq!(h.sent_home().await, HomeReason::DoorClosed);
+    h.wait_here(false).await;
+    h.send(Message::Enter { along: 0.5 }).await;
+    assert_eq!(h.sent_home().await, HomeReason::DoorClosed);
 }

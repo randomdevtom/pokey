@@ -199,6 +199,10 @@ enum Message {
     },
     SendDropped(Edge),
     ForgetDropped,
+    SetBlocked {
+        edge: Edge,
+        blocked: bool,
+    },
     AcceptFile(u32),
     DeclineFile(u32),
     PassFile {
@@ -323,6 +327,9 @@ impl Ui {
                 }
             }
             Message::ForgetDropped => self.dropped = None,
+            Message::SetBlocked { edge, blocked } => {
+                self.send(Command::SetBlocked { edge, blocked })
+            }
             Message::AcceptFile(id) => self.send(Command::AcceptFile(id)),
             Message::DeclineFile(id) => self.send(Command::DeclineFile(id)),
             Message::PassFile { id, to } => self.send(Command::PassFile { id, to }),
@@ -977,6 +984,17 @@ impl Ui {
             );
         }
 
+        let edge = friend.edge;
+        body = body.push(
+            toggler(friend.blocked)
+                .label(format!(
+                    "Keep {} out (my door stays closed to them alone)",
+                    friend.name
+                ))
+                .text_size(14)
+                .on_toggle(move |blocked| Message::SetBlocked { edge, blocked }),
+        );
+
         let forget: Element<'_, Message> = if self.confirm_forget == Some(friend.edge) {
             column![
                 text(format!(
@@ -1222,6 +1240,8 @@ fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
 fn friend_status(friend: &FriendState) -> (&'static str, iced::Color) {
     if friend.mismatch.is_some() {
         ("Needs update", YELLOW)
+    } else if friend.blocked {
+        ("Kept out", RED)
     } else if !friend.connected {
         ("Offline", MUTED)
     } else if friend.door_open {
