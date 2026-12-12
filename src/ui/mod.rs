@@ -174,6 +174,7 @@ enum Message {
     ToggleDoor,
     KeepDoorOpen(bool),
     AutoUpdate(bool),
+    StartAtLogin(bool),
     Effects(bool),
     NameChanged(String),
     SaveName,
@@ -405,6 +406,7 @@ impl Ui {
             Message::ToggleDoor => self.send(Command::SetDoor(!self.state.door_open)),
             Message::KeepDoorOpen(keep) => self.send(Command::SetKeepDoorOpen(keep)),
             Message::AutoUpdate(on) => self.send(Command::SetAutoUpdate(on)),
+            Message::StartAtLogin(on) => self.send(Command::SetStartAtLogin(on)),
             Message::Effects(on) => self.send(Command::SetEffects(on)),
             Message::NameChanged(name) => self.name = name,
             Message::SaveName => {
@@ -1278,6 +1280,18 @@ impl Ui {
                 text("New versions install in the background and Pokey restarts into them when nothing is going on. Everyone in the row needs the same version (Pokey catches up within minutes when a neighbor is newer).")
                     .size(12)
                     .color(MUTED),
+                toggler(self.state.start_at_login)
+                    .label("Start Pokey when you log in")
+                    .text_size(14)
+                    .on_toggle(Message::StartAtLogin),
+                text(
+                    self.state
+                        .start_at_login_note
+                        .clone()
+                        .unwrap_or_else(|| "It starts in the tray. With Keep door open, your row stays connected without anyone opening Pokey.".into()),
+                )
+                .size(12)
+                .color(MUTED),
             ]
             .spacing(10),
         )

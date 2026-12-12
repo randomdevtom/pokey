@@ -50,7 +50,7 @@ No friend around? `pokey --fake-friend` runs against a simulated one: it visits 
 
 Other ways to run it:
 
-- `pokey --hidden` starts in the tray, without the window (for starting at login).
+- `pokey --hidden` starts in the tray, without the window. **Start Pokey when you log in** (in the You card) sets that up for you on Windows and on desktops that run `~/.config/autostart` (GNOME, KDE, uwsm sessions); on plain Hyprland, run `pokey --hidden` from your config instead.
 - `pokey --headless` has no window or tray: type `open`, `close`, `keep`, `forget` or `quit` in the terminal.
 - `pokey pair`, `pokey join <code>`, `pokey status` and `pokey forget` do the same from the command line.
 - `pokey flick` flicks your visitor out and `pokey lend` lends the window you're using. On Hyprland, Pokey binds `Ctrl+Alt+Q` and `Ctrl+Alt+S` to them while it runs.

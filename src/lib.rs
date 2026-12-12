@@ -3,6 +3,7 @@
 //! See `docs/DESIGN.md` for the design.
 
 pub mod app;
+pub mod autostart;
 pub mod config;
 pub mod desktop;
 pub mod eject;

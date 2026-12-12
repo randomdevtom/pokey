@@ -41,6 +41,11 @@ pub struct AppState {
     pub auto_update: bool,
     /// A visitor's gun leaves holes and goes bang on my screen.
     pub effects: bool,
+    /// Pokey starts (hidden) when I log in.
+    pub start_at_login: bool,
+    /// Why starting at login may not work here, or why turning it on
+    /// failed.
+    pub start_at_login_note: Option<String>,
     pub me: Profile,
     /// My neighbors in the row, ordered by edge (left first).
     pub friends: Vec<FriendState>,
@@ -259,6 +264,7 @@ pub enum Command {
     ReturnLent,
     /// Install new releases automatically, or not.
     SetAutoUpdate(bool),
+    SetStartAtLogin(bool),
     /// "Allow effects": gun shots on my screen.
     SetEffects(bool),
     /// Pokey window → core: input on a proxy of a neighbor's window; `at` is
@@ -433,6 +439,9 @@ pub async fn run(
     let mut pairing_task: Option<AbortOnDrop<()>> = None;
     let (pairing_tx, mut pairing_events) = mpsc::unbounded_channel();
     let mut door_open = config.door_on_launch();
+    // Asked of the system once (on Windows it runs reg.exe), then kept.
+    let mut start_at_login = crate::autostart::enabled();
+    let mut start_at_login_note = crate::autostart::note().map(str::to_string);
     let (doorman, doorman_task) = Doorman::spawn(&endpoint);
     let (link_tx, mut link_events) = mpsc::channel(512);
     let mut links = Links {
@@ -636,6 +645,8 @@ pub async fn run(
             keep_door_open: config.keep_door_open,
             auto_update: !config.auto_update_off,
             effects: !config.effects_off,
+            start_at_login,
+            start_at_login_note: start_at_login_note.clone(),
             me: config.me.clone(),
             friends: neighbors.iter().map(|n| n.state.clone()).collect(),
             pairing: pairing.clone(),
@@ -698,6 +709,17 @@ pub async fn run(
                 Some(Command::SetAutoUpdate(on)) => {
                     save(&store, &mut config, |c| c.auto_update_off = !on);
                 }
+                Some(Command::SetStartAtLogin(on)) => match crate::autostart::set(on) {
+                    Ok(()) => {
+                        info!(on, "start at login");
+                        start_at_login = on;
+                        start_at_login_note = crate::autostart::note().map(str::to_string);
+                    }
+                    Err(e) => {
+                        warn!("cannot change starting at login: {e:#}");
+                        start_at_login_note = Some(format!("{e:#}"));
+                    }
+                },
                 Some(Command::SetEffects(on)) => {
                     save(&store, &mut config, |c| c.effects_off = !on);
                 }
