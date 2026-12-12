@@ -228,7 +228,7 @@ Phase 1:
 
 Still missing:
 - Windows tray icon (on Windows, closing the window quits Pokey).
-- An app icon (the logo is on the roadmap).
+- Logo: `assets/pokey.svg`, rendered to `pokey-256.png` (launcher, README), `pokey.ico` (embedded in the Windows .exe by `build.rs`) and `pokey-64.rgba` (window and tray icon; greyed while the door is closed).
 
 ## Development and testing
 

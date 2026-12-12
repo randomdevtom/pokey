@@ -1,3 +1,5 @@
+<img src="assets/pokey-256.png" alt="" width="96" align="right">
+
 # Pokey
 
 **Two friends, two computers, one shared desktop.**
@@ -116,7 +118,7 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [ ] Drag a window off the screen to lend it
 - [x] Windows `.exe` build
 - [x] Easy one-step install script
-- [ ] Logo
+- [x] Logo
 
 ## Building from source
 

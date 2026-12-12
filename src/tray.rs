@@ -9,8 +9,6 @@ use tokio::sync::{mpsc, watch};
 
 use crate::app::{AppState, Command};
 
-const ICON_SIZE: i32 = 22;
-
 struct PokeyTray {
     state: AppState,
     commands: mpsc::UnboundedSender<Command>,
@@ -160,29 +158,18 @@ pub async fn spawn(
     Ok(())
 }
 
-/// A filled orange circle when the door is open, a grey ring when closed.
+/// The logo, greyed out while the door is closed.
 fn door_icon(open: bool) -> Icon {
-    let size = ICON_SIZE;
-    let center = (size as f32 - 1.0) / 2.0;
-    let outer = size as f32 / 2.0 - 1.0;
-    let inner = outer - 3.0;
-    let mut data = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let d = ((x as f32 - center).powi(2) + (y as f32 - center).powi(2)).sqrt();
-            let inside = d <= outer && (open || d >= inner);
-            let [r, g, b] = if open {
-                [0xff, 0x6b, 0x1a]
-            } else {
-                [0x9a, 0x9a, 0x9a]
-            };
-            // ARGB32, network byte order.
-            data.extend_from_slice(&[if inside { 0xff } else { 0 }, r, g, b]);
-        }
-    }
+    // ksni wants ARGB32 in network byte order.
+    let data = crate::icon::rgba(!open)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b, a]| [a, r, g, b])
+        .collect();
     Icon {
-        width: size,
-        height: size,
+        width: crate::icon::SIZE as i32,
+        height: crate::icon::SIZE as i32,
         data,
     }
 }

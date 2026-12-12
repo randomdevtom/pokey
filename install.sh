@@ -45,6 +45,15 @@ cp "$tmp/pokey" "$BIN_DIR/.pokey.new"
 chmod 755 "$BIN_DIR/.pokey.new"
 mv -f "$BIN_DIR/.pokey.new" "$BIN_DIR/pokey"
 
+# The launcher icon (older releases have none: fall back to a stock one).
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
+icon=preferences-desktop-remote-desktop
+if curl -fsSL "https://github.com/$REPO/releases/latest/download/pokey.png" -o "$tmp/pokey.png" 2>/dev/null; then
+    mkdir -p "$ICON_DIR"
+    mv -f "$tmp/pokey.png" "$ICON_DIR/pokey.png"
+    icon=pokey
+fi
+
 cat >"$APP_DIR/pokey.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -52,7 +61,7 @@ Name=Pokey
 GenericName=Shared desktop
 Comment=Two friends, two computers, one shared desktop
 Exec=$BIN_DIR/pokey
-Icon=preferences-desktop-remote-desktop
+Icon=$icon
 Terminal=false
 Categories=Network;RemoteAccess;
 StartupWMClass=pokey

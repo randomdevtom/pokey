@@ -48,10 +48,13 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Add the launcher icon
+        run: cp assets/pokey-256.png dist/pokey.png
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}

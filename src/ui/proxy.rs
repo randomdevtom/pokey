@@ -58,6 +58,7 @@ impl Proxy {
         let mut settings = window::Settings {
             size: self.size,
             min_size: Some(Size::new(160.0, 120.0)),
+            icon: super::logo(),
             ..Default::default()
         };
         #[cfg(target_os = "linux")]

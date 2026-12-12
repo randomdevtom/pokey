@@ -723,6 +723,7 @@ fn window_settings() -> window::Settings {
     let mut settings = window::Settings {
         size: iced::Size::new(480.0, 760.0),
         min_size: Some(iced::Size::new(380.0, 480.0)),
+        icon: logo(),
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
@@ -730,6 +731,15 @@ fn window_settings() -> window::Settings {
         settings.platform_specific.application_id = "pokey".into();
     }
     settings
+}
+
+fn logo() -> Option<window::Icon> {
+    window::icon::from_rgba(
+        crate::icon::rgba(false),
+        crate::icon::SIZE,
+        crate::icon::SIZE,
+    )
+    .ok()
 }
 
 fn header<'a>() -> Element<'a, Message> {
