@@ -1,9 +1,14 @@
 //! The Pokey window, built with iced.
 //!
 //! Runs as an iced *daemon*: closing the window keeps Pokey running in the
-//! tray, which can open it again. Without a tray, closing the window quits.
+//! tray, which can open it again. Without a tray, closing it minimizes it.
+//!
+//! The look: the row is a street of front doors at night (see [`street`]).
+//! Warm porch light only shows where someone can come in: an open door, a
+//! path I can cross, a pairing code. Everything else stays quiet.
 
 mod proxy;
+mod street;
 
 use std::{collections::HashMap, sync::Mutex};
 
@@ -13,7 +18,8 @@ use iced::{
     futures::{StreamExt, stream},
     theme::Palette,
     widget::{
-        button, column, container, progress_bar, row, scrollable, space, text, text_input, toggler,
+        button, canvas, column, container, progress_bar, row, scrollable, space, text, text_input,
+        toggler,
     },
     window,
 };
@@ -56,25 +62,39 @@ pub fn run(handles: Handles) -> iced::Result {
         Ui::view,
     )
     .title(Ui::title)
+    .font(include_bytes!("../../assets/fonts/RecursiveSansCslSt-Regular.ttf").as_slice())
+    .font(include_bytes!("../../assets/fonts/RecursiveSansCslSt-Bold.ttf").as_slice())
+    .font(include_bytes!("../../assets/fonts/RecursiveMonoCslSt-Regular.ttf").as_slice())
+    .default_font(SANS)
     .theme(|_: &Ui, _| theme())
     .subscription(Ui::subscription)
     .run()
 }
 
-const BACKGROUND: iced::Color = rgb(0x14, 0x12, 0x18);
-const CARD: iced::Color = rgb(0x1e, 0x1b, 0x23);
-const CARD_BORDER: iced::Color = rgb(0x2d, 0x29, 0x33);
-const TEXT: iced::Color = rgb(0xf3, 0xef, 0xe8);
-const MUTED: iced::Color = rgb(0x9a, 0x94, 0xa3);
+/// The street at night.
+const BACKGROUND: iced::Color = rgb(0x1c, 0x1b, 0x29);
+/// The pavement: the street panel, inputs, notices.
+const CARD: iced::Color = rgb(0x26, 0x25, 0x3a);
+/// Curbs and door frames: borders and lines.
+const CARD_BORDER: iced::Color = rgb(0x3a, 0x39, 0x54);
+const TEXT: iced::Color = rgb(0xee, 0xea, 0xf6);
+const MUTED: iced::Color = rgb(0x9c, 0x98, 0xb3);
+/// Pokey's own color: the main button.
 const ORANGE: iced::Color = rgb(0xff, 0x6b, 0x1a);
-const GREEN: iced::Color = rgb(0x3d, 0xd6, 0x8c);
+/// Porch light: only where someone can come in.
+const PORCH: iced::Color = rgb(0xff, 0xd3, 0x7a);
+const GREEN: iced::Color = rgb(0x6f, 0xd3, 0xa0);
 const YELLOW: iced::Color = rgb(0xf5, 0xc5, 0x42);
-const RED: iced::Color = rgb(0xff, 0x5c, 0x5c);
+const RED: iced::Color = rgb(0xff, 0x6b, 0x6b);
 
+/// Recursive, in its casual voice (OFL, assets/fonts).
+const SANS: Font = Font::with_name("Recursive Sans Casual Static");
 const BOLD: Font = Font {
     weight: Weight::Bold,
-    ..Font::DEFAULT
+    ..SANS
 };
+/// For keys and pairing codes.
+const MONO: Font = Font::with_name("Recursive Mono Casual Static");
 
 /// Colors offered for "your color".
 const SWATCHES: [Color; 8] = [
@@ -217,6 +237,9 @@ enum Message {
     },
     CancelFile(u32),
     ShowFile(std::path::PathBuf),
+    /// "Send Sam a file…": pick one for that neighbor.
+    PickFileFor(Edge),
+    PickedFor(Edge, Option<std::path::PathBuf>),
 }
 
 impl Ui {
@@ -365,6 +388,30 @@ impl Ui {
                     self.dropped = path;
                 }
             }
+            Message::PickFileFor(edge) => {
+                let name = self
+                    .state
+                    .friend_on(edge)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_default();
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .set_title(format!("Send {name} a file"))
+                            .pick_file()
+                            .await
+                            .map(|file| file.path().to_path_buf())
+                    },
+                    move |path| Message::PickedFor(edge, path),
+                );
+            }
+            Message::PickedFor(edge, Some(path)) => {
+                self.send(Command::SendFile {
+                    path,
+                    to: Some(edge),
+                });
+            }
+            Message::PickedFor(_, None) => {}
             Message::SetBlocked { edge, blocked } => {
                 self.send(Command::SetBlocked { edge, blocked })
             }
@@ -436,7 +483,7 @@ impl Ui {
                 self.send(Command::MoveFriend { from, to });
             }
             Message::GetCode => self.send(Command::StartPairing {
-                edge: self.adding.unwrap_or(Edge::Right),
+                edge: self.adding_seat().unwrap_or(Edge::Right),
             }),
             Message::CodeChanged(code) => self.code = code,
             Message::Join => {
@@ -533,7 +580,7 @@ impl Ui {
             };
             return proxy.view(open(Edge::Left), open(Edge::Right));
         }
-        let mut top = row![header()].align_y(Alignment::Center);
+        let mut top = row![text("Pokey").size(28).font(BOLD)].align_y(Alignment::Center);
         if !self.has_tray {
             top = top.push(space::horizontal()).push(
                 button(text("Quit Pokey").size(13))
@@ -542,39 +589,201 @@ impl Ui {
                     .on_press(Message::QuitPokey),
             );
         }
-        let mut content = column![top, self.row_card()]
-            .spacing(16)
-            .padding(24)
-            .max_width(600);
-        if let Some(files) = self.files_card() {
-            content = content.push(files);
+        let mut content = column![top, self.street_panel()]
+            .spacing(18)
+            .padding([20, 24])
+            .max_width(560);
+        for notice in self.notices() {
+            content = content.push(notice);
         }
-        content = content.push(self.door_card());
         let pairing_busy = !matches!(self.state.pairing, Pairing::Idle);
-        if let Some(edge) = self.adding.or(pairing_busy.then_some(Edge::Right)) {
-            content = content.push(self.pairing_card(edge));
+        if let Some(edge) = self.adding_seat().or(pairing_busy.then_some(Edge::Right)) {
+            content = content.push(self.pairing_panel(edge));
         } else if let Some(friend) = self.selected_friend() {
-            content = content.push(self.friend_card(friend));
+            content = content.push(section(self.neighbor_section(friend)));
         }
-        content = content.push(self.me_card()).push(shortcuts_card());
+        if let Some(files) = self.files_section() {
+            content = content.push(section(files));
+        }
+        content = content
+            .push(section(self.you_section()))
+            .push(section(keys_section()));
         scrollable(container(content).center_x(Length::Fill)).into()
     }
 
-    /// Files: a dropped one to send, offers to answer, transfers going,
-    /// and what just finished. Nothing to show: no card.
-    fn files_card(&self) -> Option<Element<'_, Message>> {
-        let files = &self.state.files;
-        let anyone = self.state.friends.iter().any(|f| f.connected);
-        if !anyone
-            && self.dropped.is_none()
-            && files.offers.is_empty()
-            && files.transfers.is_empty()
-            && files.recent.is_empty()
-        {
-            return None;
+    /// The street, my door's state and the button that changes it.
+    fn street_panel(&self) -> Element<'_, Message> {
+        let selected = if self.adding_seat().is_some() {
+            None
+        } else {
+            self.selected_friend().map(|f| f.edge)
+        };
+        let seat = |edge| match self.state.friend_on(edge) {
+            None => street::Seat::Empty {
+                adding: self.adding_seat() == Some(edge),
+            },
+            Some(friend) => street::Seat::Door(neighbor_door(friend)),
+        };
+        let can_cross = |edge| {
+            self.state
+                .friend_on(edge)
+                .is_some_and(|f| f.connected && f.door_open && f.mismatch.is_none())
+        };
+        let street = canvas(street::Street {
+            left: seat(Edge::Left),
+            me: street::Door {
+                name: self.state.me.name.clone(),
+                color: to_iced(self.state.me.color),
+                open: self.state.door_open,
+                online: true,
+                boarded: false,
+                status: "you".into(),
+                status_color: MUTED,
+            },
+            right: seat(Edge::Right),
+            selected,
+            cross_left: can_cross(Edge::Left),
+            cross_right: can_cross(Edge::Right),
+        })
+        .width(Length::Fill)
+        .height(street::HEIGHT);
+
+        let open = self.state.door_open;
+        let who = match self.state.friends.as_slice() {
+            [] => "Your neighbors".to_string(),
+            [one] => one.name.clone(),
+            [a, b] => format!("{} and {}", a.name, b.name),
+            _ => "Your neighbors".to_string(),
+        };
+        let (title, detail) = if open {
+            (
+                "Your door is open",
+                format!("{who} can visit and lend you windows."),
+            )
+        } else {
+            ("Your door is closed", "Nobody can come in.".to_string())
+        };
+        let toggle = button(
+            text(if open {
+                "Close your door"
+            } else {
+                "Open your door"
+            })
+            .size(16)
+            .font(BOLD)
+            .width(Length::Fill)
+            .center(),
+        )
+        .padding([12, 20])
+        .width(Length::Fill)
+        // With nobody next door yet, pairing is the thing to do first.
+        .style(if open || self.state.friends.is_empty() {
+            secondary_button
+        } else {
+            primary_button
+        })
+        .on_press(Message::ToggleDoor);
+
+        let mut body = column![
+            street,
+            column![
+                text(title).size(20).font(BOLD),
+                text(detail).size(14).color(MUTED)
+            ]
+            .spacing(2),
+            toggle,
+            toggler(self.state.keep_door_open)
+                .label("Keep it as I leave it when Pokey restarts")
+                .text_size(13)
+                .on_toggle(Message::KeepDoorOpen),
+        ]
+        .spacing(14);
+
+        if self.state.keep_door_open && open {
+            body = body.push(
+                text(format!("{who} can visit even while you're away."))
+                    .size(13)
+                    .color(YELLOW),
+            );
         }
+        if self.state.visitor_here {
+            body = body.push(
+                text("Someone is on your screen right now. Ctrl+Alt+Q flicks them out.")
+                    .size(14)
+                    .color(ORANGE),
+            );
+        }
+        if self.state.borrowed > 0 {
+            body = body.push(
+                text(match self.state.borrowed {
+                    1 => "1 window is lent to you. Close it to give it back.".to_string(),
+                    n => format!("{n} windows are lent to you. Close one to give it back."),
+                })
+                .size(13)
+                .color(MUTED),
+            );
+        }
+        // Past my neighbors: who else is in the row.
+        for edge in [Edge::Left, Edge::Right] {
+            let Some(friend) = self.state.friend_on(edge) else {
+                continue;
+            };
+            if friend.beyond.is_empty() {
+                continue;
+            }
+            let mut past = row![text(format!("Past {}:", friend.name)).size(12).color(MUTED)]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            for person in &friend.beyond {
+                past = past.push(
+                    row![
+                        dot(to_iced(person.color), 8.0),
+                        text(person.name.clone()).size(12)
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                );
+            }
+            body = body.push(
+                scrollable(past).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                )),
+            );
+        }
+        // Someone paired above or below (from before the row): still shown.
+        for friend in self
+            .state
+            .friends
+            .iter()
+            .filter(|f| matches!(f.edge, Edge::Top | Edge::Bottom))
+        {
+            body = body.push(
+                button(
+                    row![
+                        dot(to_iced(friend.color), 12.0),
+                        text(format!("{} (sits {})", friend.name, side_name(friend.edge))).size(14),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .style(secondary_button)
+                .on_press(Message::SelectSeat(friend.edge)),
+            );
+        }
+        if self.state.friends.is_empty() {
+            body = body.push(
+                text("Nobody lives next door yet. Pair a friend below, or click the other doorway to seat them on that side.")
+                    .size(13)
+                    .color(MUTED),
+            );
+        }
+        panel(body)
+    }
+
+    /// What needs an answer now: a dropped file, file offers, a flick.
+    fn notices(&self) -> Vec<Element<'_, Message>> {
+        let mut notices = Vec::new();
         let connected = |edge: Edge| self.state.friend_on(edge).filter(|f| f.connected);
-        let mut body = column![section_title("Files")].spacing(12);
 
         if let Some(path) = &self.dropped {
             let name = path
@@ -587,33 +796,29 @@ impl Ui {
             let mut choices = row![].spacing(8);
             for edge in [Edge::Left, Edge::Right] {
                 if let Some(friend) = connected(edge) {
-                    let label = match edge {
-                        Edge::Left => format!("← {}", friend.name),
-                        _ => format!("{} →", friend.name),
-                    };
                     choices = choices.push(
-                        button(text(label).size(14))
+                        button(text(format!("To {}", friend.name)).size(14))
                             .padding([8, 14])
                             .style(primary_button)
                             .on_press(Message::SendDropped(edge)),
                     );
                 }
             }
-            let nobody = connected(Edge::Left).is_none() && connected(Edge::Right).is_none();
             choices = choices.push(
                 button(text("Cancel").size(14))
                     .padding([8, 14])
                     .style(secondary_button)
                     .on_press(Message::ForgetDropped),
             );
-            let mut ask = column![text(format!("Send {name}{size} to:")).size(15)].spacing(8);
-            if nobody {
+            let mut ask =
+                column![text(format!("Send {name}{size}")).size(16).font(BOLD)].spacing(10);
+            if connected(Edge::Left).is_none() && connected(Edge::Right).is_none() {
                 ask = ask.push(text("Nobody is connected right now.").size(13).color(MUTED));
             }
-            body = body.push(ask.push(choices));
+            notices.push(notice(ask.push(choices)));
         }
 
-        for offer in &files.offers {
+        for offer in &self.state.files.offers {
             let who = match &offer.via {
                 Some(via) => format!("{}'s file, passed on by {via}", offer.owner.name),
                 None => format!("{} sent you a file", offer.owner.name),
@@ -631,12 +836,8 @@ impl Ui {
             .spacing(8);
             let onward = offer.from.mirror();
             if let Some(next) = connected(onward) {
-                let label = match onward {
-                    Edge::Left => format!("← Pass to {}", next.name),
-                    _ => format!("Pass to {} →", next.name),
-                };
                 buttons = buttons.push(
-                    button(text(label).size(14))
+                    button(text(format!("Pass to {}", next.name)).size(14))
                         .padding([8, 14])
                         .style(secondary_button)
                         .on_press(Message::PassFile {
@@ -656,7 +857,7 @@ impl Ui {
                     .size(16)
                     .font(BOLD),
             ]
-            .spacing(4);
+            .spacing(6);
             if let Some(edge) = offer.declined_by
                 && let Some(friend) = self.state.friend_on(edge)
             {
@@ -666,9 +867,25 @@ impl Ui {
                         .color(YELLOW),
                 );
             }
-            body = body.push(item.push(buttons));
+            notices.push(notice(item.push(buttons).spacing(10)));
         }
 
+        if self.state.flicked {
+            notices.push(notice(
+                text("You got flicked out! You can visit again in a few seconds.").size(14),
+            ));
+        }
+        notices
+    }
+
+    /// Files on their way and just finished, and sending one.
+    fn files_section(&self) -> Option<Element<'_, Message>> {
+        let files = &self.state.files;
+        let anyone = self.state.friends.iter().any(|f| f.connected);
+        if !anyone && files.transfers.is_empty() && files.recent.is_empty() {
+            return None;
+        }
+        let mut body = column![heading("Files")].spacing(12);
         for transfer in &files.transfers {
             let verb = match (transfer.direction, transfer.waiting) {
                 (Direction::Sending, true) => "Waiting for a yes",
@@ -706,7 +923,6 @@ impl Ui {
                 .spacing(6),
             );
         }
-
         for finished in &files.recent {
             let (label, color) = match &finished.outcome {
                 Outcome::Saved(_) => ("Saved", GREEN),
@@ -746,7 +962,14 @@ impl Ui {
                 .align_y(Alignment::Center),
             );
         }
-        Some(card(body))
+        Some(body.into())
+    }
+
+    /// The empty seat being paired into. With nobody next door yet, the
+    /// pairing form shows straight away, for the right side.
+    fn adding_seat(&self) -> Option<Edge> {
+        self.adding
+            .or(self.state.friends.is_empty().then_some(Edge::Right))
     }
 
     /// The neighbor whose details show: the one picked, else the first.
@@ -756,280 +979,35 @@ impl Ui {
             .or_else(|| self.state.friends.first())
     }
 
-    /// Everyone in the row: left neighbor, me, right neighbor. Empty seats
-    /// offer to pair someone there.
-    fn row_card(&self) -> Element<'_, Message> {
-        let selected = self.selected_friend().map(|f| f.edge);
-        let me = container(
-            column![
-                dot(to_iced(self.state.me.color), 30.0),
-                text(&self.state.me.name).size(15).font(BOLD),
-                text("You").size(12).color(MUTED),
-            ]
-            .spacing(6)
-            .align_x(Alignment::Center),
-        )
-        .padding([14, 10])
-        .width(Length::FillPortion(1))
-        .center_x(Length::FillPortion(1))
-        .style(|_| container::Style {
-            background: Some(BACKGROUND.into()),
-            border: Border {
-                color: ORANGE,
-                width: 2.0,
-                radius: 14.0.into(),
-            },
-            ..Default::default()
-        });
-        let strip = row![
-            self.seat(Edge::Left, selected),
-            arrow(self.state.friend_on(Edge::Left)),
-            me,
-            arrow(self.state.friend_on(Edge::Right)),
-            self.seat(Edge::Right, selected),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-        let mut body = column![section_title("Your row"), strip].spacing(12);
-        // Past my neighbors: the rest of the row, end to end.
-        let left = self.state.friend_on(Edge::Left);
-        let right = self.state.friend_on(Edge::Right);
-        let past_left = left.map(|f| f.beyond.as_slice()).unwrap_or_default();
-        let past_right = right.map(|f| f.beyond.as_slice()).unwrap_or_default();
-        if !past_left.is_empty() || !past_right.is_empty() {
-            let chip = |name: String, color: Color, me: bool| -> Element<'_, Message> {
-                row![
-                    dot(to_iced(color), 8.0),
-                    text(name)
-                        .size(12)
-                        .color(if me { ORANGE } else { TEXT })
-                        .font(if me { BOLD } else { Font::DEFAULT }),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center)
-                .into()
-            };
-            let mut whole = row![text("Whole row:").size(12).color(MUTED)]
-                .spacing(8)
-                .align_y(Alignment::Center);
-            for p in past_left.iter().rev() {
-                whole = whole.push(chip(p.name.clone(), p.color, false));
-            }
-            if let Some(f) = left {
-                whole = whole.push(chip(f.name.clone(), f.color, false));
-            }
-            whole = whole.push(chip("You".into(), self.state.me.color, true));
-            if let Some(f) = right {
-                whole = whole.push(chip(f.name.clone(), f.color, false));
-            }
-            for p in past_right {
-                whole = whole.push(chip(p.name.clone(), p.color, false));
-            }
-            body = body.push(
-                scrollable(whole).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(4).scroller_width(4),
-                )),
-            );
-        }
-        // Someone paired above or below (from before the row): still shown.
-        for friend in self
-            .state
-            .friends
-            .iter()
-            .filter(|f| matches!(f.edge, Edge::Top | Edge::Bottom))
-        {
-            body = body.push(
-                button(
-                    row![
-                        dot(to_iced(friend.color), 12.0),
-                        text(format!("{} (sits {})", friend.name, side_name(friend.edge))).size(14),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .style(secondary_button)
-                .on_press(Message::SelectSeat(friend.edge)),
-            );
-        }
-        let hint = if self.state.friends.is_empty() {
-            "Pair a friend on either side. Your cursor crosses to them over that edge of your screen."
-        } else {
-            "Click someone to see more. Your cursor crosses to a neighbor over that edge of your screen."
-        };
-        body = body.push(text(hint).size(12).color(MUTED));
-        card(body)
-    }
-
-    fn seat(&self, edge: Edge, selected: Option<Edge>) -> Element<'_, Message> {
-        let Some(friend) = self.state.friend_on(edge) else {
-            let adding = self.adding == Some(edge);
-            return button(
-                column![
-                    text("+")
-                        .size(26)
-                        .color(if adding { ORANGE } else { MUTED }),
-                    text("Add a friend").size(13).color(MUTED),
-                    text(side_name(edge)).size(12).color(MUTED),
-                ]
-                .spacing(4)
-                .align_x(Alignment::Center)
-                .width(Length::Fill),
-            )
-            .padding([14, 6])
-            .width(Length::FillPortion(1))
-            .style(move |theme, status| {
-                let mut style = secondary_button(theme, status);
-                style.border.color = if adding { ORANGE } else { CARD_BORDER };
-                style
-            })
-            .on_press(Message::AddFriend(edge))
-            .into();
-        };
-        let (status, color) = friend_status(friend);
-        let picked = selected == Some(edge);
-        button(
-            column![
-                dot(to_iced(friend.color), 30.0),
-                text(&friend.name).size(15).font(BOLD),
-                text(status).size(12).color(color),
-            ]
-            .spacing(6)
-            .align_x(Alignment::Center)
-            .width(Length::Fill),
-        )
-        .padding([14, 6])
-        .width(Length::FillPortion(1))
-        .style(move |theme, status| {
-            let mut style = secondary_button(theme, status);
-            style.border.color = if picked {
-                to_iced(friend.color)
-            } else {
-                CARD_BORDER
-            };
-            style.border.width = if picked { 2.0 } else { 1.0 };
-            style
-        })
-        .on_press(Message::SelectSeat(edge))
-        .into()
-    }
-
-    fn door_card(&self) -> Element<'_, Message> {
-        let open = self.state.door_open;
-        let who = match self.state.friends.as_slice() {
-            [] => "Your friends".to_string(),
-            [one] => one.name.clone(),
-            [a, b] => format!("{} and {}", a.name, b.name),
-            _ => "Your neighbors".to_string(),
-        };
-        let (title, detail) = if open {
-            (
-                "Door open",
-                format!("{who} can visit your computer and lend you windows."),
-            )
-        } else {
-            ("Door closed", "Nobody can visit your computer.".to_string())
-        };
-
-        let toggle = button(
-            text(if open {
-                "Close the door"
-            } else {
-                "Open the door"
-            })
-            .size(16)
-            .width(Length::Fill)
-            .center(),
-        )
-        .padding([12, 20])
-        .width(Length::Fill)
-        .style(if open {
-            secondary_button
-        } else {
-            primary_button
-        })
-        .on_press(Message::ToggleDoor);
-
-        let keep = toggler(self.state.keep_door_open)
-            .label("Keep the door as I leave it when Pokey restarts")
-            .text_size(14)
-            .on_toggle(Message::KeepDoorOpen);
-
-        let mut body = column![
-            row![
-                door_badge(open),
-                column![
-                    text(title).size(22).font(BOLD),
-                    text(detail).size(14).color(MUTED)
-                ]
-                .spacing(2)
-            ]
-            .spacing(16)
-            .align_y(Alignment::Center),
-            toggle,
-            keep,
-        ]
-        .spacing(16);
-        if self.state.visitor_here {
-            body = body.push(
-                text("Someone is on your screen right now. Ctrl+Alt+Q flicks them out.")
-                    .size(14)
-                    .color(ORANGE),
-            );
-        }
-        if self.state.keep_door_open {
-            body = body.push(
-                text(format!(
-                    "{who} can visit even while you're away from your computer."
-                ))
-                .size(13)
-                .color(YELLOW),
-            );
-        }
-        if self.state.borrowed > 0 {
-            body = body.push(
-                text(match self.state.borrowed {
-                    1 => "1 window is lent to you. Close it to give it back.".to_string(),
-                    n => format!("{n} windows are lent to you. Close one to give it back."),
-                })
-                .size(13)
-                .color(MUTED),
-            );
-        }
-        card(body)
-    }
-
-    fn friend_card<'a>(&'a self, friend: &'a FriendState) -> Element<'a, Message> {
+    fn neighbor_section<'a>(&'a self, friend: &'a FriendState) -> Element<'a, Message> {
         let (status, color) = friend_status(friend);
         let side = side_name(friend.edge);
         let detail = if let Some(theirs) = friend.mismatch {
             if theirs < crate::protocol::PROTOCOL_VERSION {
                 format!(
-                    "{} runs an older Pokey. They need to update: Pokey updates itself within a few hours, or run the install command again.",
+                    "{} runs an older Pokey. Theirs updates itself within a few hours, or they can run the install command again.",
                     friend.name
                 )
             } else {
                 format!(
-                    "{} runs a newer Pokey. Yours updates itself soon, or run the install command again.",
+                    "{} runs a newer Pokey. Yours updates itself within minutes.",
                     friend.name
                 )
             }
-        } else if self.state.flicked {
-            "You got flicked out! You can visit again in a few seconds.".to_string()
         } else if friend.connected && friend.door_open {
             format!(
-                "Their door is open: push your cursor past the {} edge of your screen to visit.",
-                side
+                "Their door is open. Push your cursor past the {side} edge of your screen to visit."
             )
         } else if friend.connected {
-            "Their door is closed: you can't visit right now.".to_string()
+            "Their door is closed, so you can't visit right now.".to_string()
         } else {
             format!("Waiting for {} to start Pokey.", friend.name)
         };
         let mut body = column![
             row![
-                dot(to_iced(friend.color), 14.0),
-                text(&friend.name).size(22).font(BOLD),
-                space().width(Length::Fill),
+                dot(to_iced(friend.color), 12.0),
+                text(&friend.name).size(20).font(BOLD),
+                space::horizontal(),
                 pill(status, color),
             ]
             .spacing(10)
@@ -1046,8 +1024,9 @@ impl Ui {
                         n => format!("{n} of your windows are lent out."),
                     })
                     .size(14),
-                    space().width(Length::Fill),
-                    button(text("Bring back").size(13))
+                    space::horizontal(),
+                    button(text("Bring it back").size(13))
+                        .padding([6, 12])
                         .style(secondary_button)
                         .on_press(Message::ReturnLent),
                 ]
@@ -1055,49 +1034,41 @@ impl Ui {
                 .align_y(Alignment::Center),
             );
         }
-        if friend.connected && friend.door_open {
-            body = body.push(
-                text(format!(
-                    "Ctrl+Alt+S lends {} the window you're using (with neighbors on both sides, it goes to the side the window is nearer).",
-                    friend.name
-                ))
-                .size(13)
-                .color(MUTED),
+
+        let mut actions = row![].spacing(8);
+        if friend.connected {
+            actions = actions.push(
+                button(text(format!("Send {} a file…", friend.name)).size(13))
+                    .padding([7, 12])
+                    .style(secondary_button)
+                    .on_press(Message::PickFileFor(friend.edge)),
             );
         }
-
         let other = match friend.edge {
             Edge::Left => Edge::Right,
             _ => Edge::Left,
         };
         if self.state.friend_on(other).is_none() {
-            body = body.push(
-                button(
-                    text(format!(
-                        "Move {} to your {} side",
-                        friend.name,
-                        side_name(other)
-                    ))
-                    .size(13),
-                )
-                .style(secondary_button)
-                .on_press(Message::MoveFriend {
-                    from: friend.edge,
-                    to: other,
-                }),
+            actions = actions.push(
+                button(text(format!("Move to your {} side", side_name(other))).size(13))
+                    .padding([7, 12])
+                    .style(secondary_button)
+                    .on_press(Message::MoveFriend {
+                        from: friend.edge,
+                        to: other,
+                    }),
             );
         }
+        body = body.push(actions);
 
         let edge = friend.edge;
-        body = body.push(
+        body = body.push(setting(
             toggler(friend.blocked)
-                .label(format!(
-                    "Keep {} out (my door stays closed to them alone)",
-                    friend.name
-                ))
+                .label(format!("Keep {} out", friend.name))
                 .text_size(14)
                 .on_toggle(move |blocked| Message::SetBlocked { edge, blocked }),
-        );
+            "Your door stays closed to them alone; their door on the street is boarded up.",
+        ));
 
         let forget: Element<'_, Message> = if self.confirm_forget == Some(friend.edge) {
             column![
@@ -1109,9 +1080,11 @@ impl Ui {
                 .color(MUTED),
                 row![
                     button(text("Forget").size(14))
+                        .padding([7, 12])
                         .style(danger_button)
                         .on_press(Message::ConfirmForget(true)),
                     button(text("Keep").size(14))
+                        .padding([7, 12])
                         .style(secondary_button)
                         .on_press(Message::ConfirmForget(false)),
                 ]
@@ -1130,44 +1103,47 @@ impl Ui {
             .on_press(Message::Forget(friend.edge))
             .into()
         };
-        card(body.push(forget))
+        body.push(forget).into()
     }
 
     /// Pairing someone who will sit behind `edge`.
-    fn pairing_card(&self, edge: Edge) -> Element<'_, Message> {
+    fn pairing_panel(&self, edge: Edge) -> Element<'_, Message> {
         let cancel = button(text("Cancel").size(14))
+            .padding([8, 14])
             .style(secondary_button)
             .on_press(Message::CancelPairing);
-        let title = format!("Add a friend on your {} side", side_name(edge));
+        let title = format!("Add someone on your {} side", side_name(edge));
         let body = match &self.state.pairing {
             Pairing::Contacting => column![
-                section_title_owned(title),
+                heading(title),
                 text("Contacting the pairing server…").size(15),
                 cancel,
             ],
             Pairing::Joining => column![
-                section_title_owned("Joining…".into()),
+                heading("Joining"),
                 text("Pairing with the code you typed…").size(15),
                 cancel,
             ],
             Pairing::ShowingCode(code) => column![
-                section_title_owned("Your code".into()),
-                container(text(code).size(30).font(Font::MONOSPACE).color(ORANGE))
+                heading("Your code"),
+                container(text(code).size(30).font(MONO).color(PORCH))
                     .padding(18)
                     .center_x(Length::Fill)
                     .style(|_| container::Style {
                         background: Some(BACKGROUND.into()),
                         border: Border {
-                            color: CARD_BORDER,
-                            width: 1.0,
-                            radius: 12.0.into(),
+                            color: iced::Color { a: 0.5, ..PORCH },
+                            width: 1.5,
+                            radius: 14.0.into(),
                         },
                         ..Default::default()
                     }),
-                text("Tell your friend to type this code into their Pokey (\"Add a friend\", then the code box).").size(14),
+                text("Read it to your friend: they click a dashed doorway in their Pokey and type it in.")
+                    .size(14),
                 text("Waiting for your friend…").size(13).color(MUTED),
                 row![
                     button(text("Copy code").size(14))
+                        .padding([8, 14])
                         .style(primary_button)
                         .on_press(Message::CopyCode(code.clone())),
                     cancel,
@@ -1179,13 +1155,12 @@ impl Ui {
                     .padding([10, 18])
                     .style(primary_button)
                     .on_press_maybe((!self.code.trim().is_empty()).then_some(Message::Join));
-                let replacing = self.state.friend_on(edge).map(|f| f.name.clone());
                 let mut body = column![
-                    section_title_owned(title),
+                    heading(title),
                     text("One of you gets a code, the other types it in. You only do this once.")
                         .size(14)
                         .color(MUTED),
-                    button(text("Get a code").size(15).width(Length::Fill).center())
+                    button(text("Get a code").size(15).font(BOLD).width(Length::Fill).center())
                         .padding([12, 20])
                         .width(Length::Fill)
                         .style(primary_button)
@@ -1199,6 +1174,7 @@ impl Ui {
                             .on_submit(Message::Join)
                             .padding(10)
                             .size(15)
+                            .font(MONO)
                             .style(input_style),
                         join,
                     ]
@@ -1207,9 +1183,9 @@ impl Ui {
                         .size(12)
                         .color(MUTED),
                 ];
-                if let Some(name) = replacing {
+                if let Some(name) = self.state.friend_on(edge).map(|f| f.name.clone()) {
                     body = body.push(
-                        text(format!("{name} sits there now and would be replaced."))
+                        text(format!("{name} sits there now: move or forget them first."))
                             .size(13)
                             .color(YELLOW),
                     );
@@ -1217,19 +1193,22 @@ impl Ui {
                 if let Pairing::Failed(error) = &self.state.pairing {
                     body = body.push(text(error).size(13).color(RED));
                 }
-                body = body.push(
-                    button(text("Close").size(13).color(MUTED))
-                        .padding(0)
-                        .style(button::text)
-                        .on_press(Message::CloseAdd),
-                );
-                body
+                if self.state.friends.is_empty() {
+                    body
+                } else {
+                    body.push(
+                        button(text("Close").size(13).color(MUTED))
+                            .padding(0)
+                            .style(button::text)
+                            .on_press(Message::CloseAdd),
+                    )
+                }
             }
         };
-        card(body.spacing(12))
+        panel(body.spacing(12))
     }
 
-    fn me_card(&self) -> Element<'_, Message> {
+    fn you_section(&self) -> Element<'_, Message> {
         let changed = !self.name.trim().is_empty() && self.name.trim() != self.state.me.name;
         let mut name_row = row![
             text_input("Your name", &self.name)
@@ -1248,53 +1227,46 @@ impl Ui {
                     .on_press(Message::SaveName),
             );
         }
-
         let swatches = SWATCHES.iter().fold(row![].spacing(8), |swatches, &color| {
             swatches.push(swatch(color, color == self.state.me.color))
         });
-
-        card(
-            column![
-                section_title("You"),
-                text("Name").size(13).color(MUTED),
-                name_row,
-                text("Color").size(13).color(MUTED),
-                swatches,
-                text("Your cursor and the windows you lend show up in this color on your neighbors' screens.")
-                    .size(12)
-                    .color(MUTED),
+        let login_note = self
+            .state
+            .start_at_login_note
+            .clone()
+            .unwrap_or_else(|| "It starts hidden in the tray.".into());
+        column![
+            heading("You"),
+            name_row,
+            swatches,
+            text("Your door, your cursor and the windows you lend wear this color on your neighbors' screens.")
+                .size(12)
+                .color(MUTED),
+            space().height(4),
+            setting(
                 toggler(self.state.effects)
                     .label("Allow effects")
                     .text_size(14)
                     .on_toggle(Message::Effects),
-                text("A visitor can press Ctrl+Alt+G for a gun: clicks shoot holes in your screen, with a bang. Off: their shots do nothing here.")
-                    .size(12)
-                    .color(MUTED),
+                "A visitor's gun (Ctrl+Alt+G) shoots holes in your screen, with a bang.",
+            ),
+            setting(
                 toggler(self.state.auto_update)
-                    .label(format!(
-                        "Update automatically (Pokey {})",
-                        crate::update::CURRENT
-                    ))
+                    .label(format!("Update automatically (Pokey {})", crate::update::CURRENT))
                     .text_size(14)
                     .on_toggle(Message::AutoUpdate),
-                text("New versions install in the background and Pokey restarts into them when nothing is going on. Everyone in the row needs the same version (Pokey catches up within minutes when a neighbor is newer).")
-                    .size(12)
-                    .color(MUTED),
+                "New versions install when nothing is going on. Everyone in a row needs the same one.",
+            ),
+            setting(
                 toggler(self.state.start_at_login)
                     .label("Start Pokey when you log in")
                     .text_size(14)
                     .on_toggle(Message::StartAtLogin),
-                text(
-                    self.state
-                        .start_at_login_note
-                        .clone()
-                        .unwrap_or_else(|| "It starts in the tray. With Keep door open, your row stays connected without anyone opening Pokey.".into()),
-                )
-                .size(12)
-                .color(MUTED),
-            ]
-            .spacing(10),
-        )
+                login_note,
+            ),
+        ]
+        .spacing(12)
+        .into()
     }
 }
 
@@ -1325,34 +1297,77 @@ fn logo() -> Option<window::Icon> {
     .ok()
 }
 
-fn header<'a>() -> Element<'a, Message> {
-    column![
-        row![dot(ORANGE, 16.0), text("Pokey").size(30).font(BOLD)]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        text("Friends in a row, one shared desktop.")
-            .size(14)
-            .color(MUTED),
-    ]
-    .spacing(4)
-    .padding([8, 4])
-    .into()
-}
-
-fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+/// The one raised surface: the street, and the pairing form.
+fn panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content)
-        .padding(20)
+        .padding([16, 20])
         .width(Length::Fill)
         .style(|_| container::Style {
             background: Some(CARD.into()),
             border: Border {
                 color: CARD_BORDER,
                 width: 1.0,
-                radius: 16.0.into(),
+                radius: 20.0.into(),
             },
             ..Default::default()
         })
         .into()
+}
+
+/// Something waiting for an answer, lit like a porch.
+fn notice<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .padding([14, 16])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(CARD.into()),
+            border: Border {
+                color: iced::Color { a: 0.6, ..PORCH },
+                width: 1.5,
+                radius: 14.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// The quiet parts below the street: a line, then the content.
+fn section<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    column![line(), content.into()].spacing(18).into()
+}
+
+fn heading<'a>(title: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    text(title).size(17).font(BOLD).into()
+}
+
+/// A switch and one line saying what it does.
+fn setting<'a>(
+    switch: impl Into<Element<'a, Message>>,
+    what: impl text::IntoFragment<'a>,
+) -> Element<'a, Message> {
+    column![
+        switch.into(),
+        container(text(what).size(12).color(MUTED)).padding(iced::Padding {
+            left: 40.0,
+            ..Default::default()
+        }),
+    ]
+    .spacing(2)
+    .into()
+}
+
+/// A neighbor's door on the street.
+fn neighbor_door(friend: &FriendState) -> street::Door {
+    let (status, color) = friend_status(friend);
+    street::Door {
+        name: friend.name.clone(),
+        color: to_iced(friend.color),
+        open: friend.connected && friend.door_open,
+        online: friend.connected,
+        boarded: friend.blocked,
+        status: status.to_lowercase(),
+        status_color: color,
+    }
 }
 
 /// What a neighbor is up to, in a word or two, and its color.
@@ -1364,7 +1379,7 @@ fn friend_status(friend: &FriendState) -> (&'static str, iced::Color) {
     } else if !friend.connected {
         ("Offline", MUTED)
     } else if friend.door_open {
-        ("Door open", GREEN)
+        ("Door open", PORCH)
     } else {
         ("Door closed", MUTED)
     }
@@ -1379,32 +1394,15 @@ fn side_name(edge: Edge) -> &'static str {
     }
 }
 
-/// Between seats: whether my cursor can cross that way.
-fn arrow<'a>(friend: Option<&FriendState>) -> Element<'a, Message> {
-    let open = friend.is_some_and(|f| f.connected && f.door_open);
-    text("⇄")
-        .size(18)
-        .color(if open { GREEN } else { CARD_BORDER })
-        .into()
-}
-
-fn section_title_owned<'a>(title: String) -> Element<'a, Message> {
-    text(title.to_uppercase())
-        .size(12)
-        .font(BOLD)
-        .color(MUTED)
-        .into()
-}
-
 /// The keys, so nobody has to remember them.
-fn shortcuts_card<'a>() -> Element<'a, Message> {
+fn keys_section<'a>() -> Element<'a, Message> {
     let key = |keys: &'static str, what: &'static str| {
         row![
-            container(text(keys).size(13).font(Font::MONOSPACE))
+            container(text(keys).size(13).font(MONO))
                 .padding([4, 8])
-                .width(130)
+                .width(116)
                 .style(|_| container::Style {
-                    background: Some(BACKGROUND.into()),
+                    background: Some(CARD.into()),
                     border: Border {
                         color: CARD_BORDER,
                         width: 1.0,
@@ -1417,29 +1415,23 @@ fn shortcuts_card<'a>() -> Element<'a, Message> {
         .spacing(12)
         .align_y(Alignment::Center)
     };
-    card(
-        column![
-            section_title("Keys"),
-            key(
-                "Ctrl+Alt+Q",
-                "Come home, or flick a visitor off your screen"
-            ),
-            key("Ctrl+Alt+S", "Lend the window you're using to a neighbor (on a borrowed one: pass it on down the row)"),
-            key(
-                "Ctrl+Alt+G",
-                "While visiting: pull out the gun (again: put it away)"
-            ),
-        ]
-        .spacing(10),
-    )
-}
-
-fn section_title<'a>(title: &'a str) -> Element<'a, Message> {
-    text(title.to_uppercase())
-        .size(12)
-        .font(BOLD)
-        .color(MUTED)
-        .into()
+    column![
+        heading("Keys"),
+        key(
+            "Ctrl+Alt+Q",
+            "Come home, or flick a visitor off your screen"
+        ),
+        key(
+            "Ctrl+Alt+S",
+            "Lend the window you're using to a neighbor, or pass a borrowed one on"
+        ),
+        key(
+            "Ctrl+Alt+G",
+            "While visiting: pull out the gun, or put it away"
+        ),
+    ]
+    .spacing(10)
+    .into()
 }
 
 fn dot<'a>(color: iced::Color, size: f32) -> Element<'a, Message> {
@@ -1451,22 +1443,6 @@ fn dot<'a>(color: iced::Color, size: f32) -> Element<'a, Message> {
             border: Border {
                 radius: (size / 2.0).into(),
                 ..Default::default()
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
-fn door_badge<'a>(open: bool) -> Element<'a, Message> {
-    container(space())
-        .width(44)
-        .height(44)
-        .style(move |_| container::Style {
-            background: open.then_some(ORANGE.into()),
-            border: Border {
-                color: if open { ORANGE } else { MUTED },
-                width: if open { 0.0 } else { 4.0 },
-                radius: 22.0.into(),
             },
             ..Default::default()
         })

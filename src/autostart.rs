@@ -50,7 +50,7 @@ pub fn note() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         return Some(
-            "On Hyprland this works if your session starts apps from ~/.config/autostart (uwsm does). Otherwise start \"pokey --hidden\" from your Hyprland config.",
+            "On Hyprland this works if your session starts apps from ~/.config/autostart (uwsm does). Otherwise start \"pokey \u{2011}\u{2011}hidden\" from your Hyprland config.",
         );
     }
     None
