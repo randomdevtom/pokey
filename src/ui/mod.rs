@@ -199,6 +199,8 @@ enum Message {
     },
     SendDropped(Edge),
     ForgetDropped,
+    PickFile,
+    Picked(Option<std::path::PathBuf>),
     SetBlocked {
         edge: Edge,
         blocked: bool,
@@ -327,6 +329,23 @@ impl Ui {
                 }
             }
             Message::ForgetDropped => self.dropped = None,
+            Message::PickFile => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Send a file")
+                            .pick_file()
+                            .await
+                            .map(|file| file.path().to_path_buf())
+                    },
+                    Message::Picked,
+                );
+            }
+            Message::Picked(path) => {
+                if path.is_some() {
+                    self.dropped = path;
+                }
+            }
             Message::SetBlocked { edge, blocked } => {
                 self.send(Command::SetBlocked { edge, blocked })
             }
@@ -508,7 +527,9 @@ impl Ui {
     /// and what just finished. Nothing to show: no card.
     fn files_card(&self) -> Option<Element<'_, Message>> {
         let files = &self.state.files;
-        if self.dropped.is_none()
+        let anyone = self.state.friends.iter().any(|f| f.connected);
+        if !anyone
+            && self.dropped.is_none()
             && files.offers.is_empty()
             && files.transfers.is_empty()
             && files.recent.is_empty()
@@ -675,11 +696,17 @@ impl Ui {
             }
             body = body.push(line);
         }
-        if self.dropped.is_none() {
+        if self.dropped.is_none() && anyone {
             body = body.push(
-                text("Drop a file on this window to send it.")
-                    .size(12)
-                    .color(MUTED),
+                row![
+                    button(text("Send a file…").size(14))
+                        .padding([8, 14])
+                        .style(secondary_button)
+                        .on_press(Message::PickFile),
+                    text("or drop one on this window").size(12).color(MUTED),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
             );
         }
         Some(card(body))

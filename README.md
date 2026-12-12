@@ -103,7 +103,7 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 ### Share files
 
-- Drop a file on the Pokey window and pick who gets it, or run `pokey send <file>` (`--edge left` or `--edge right` when you have two neighbors).
+- Click **Send a file…** (or drop a file on the Pokey window) and pick who gets it, or run `pokey send <file>` (`--edge left` or `--edge right` when you have two neighbors).
 - They see "Sam sent you photo.png (2 MB)" with **Accept** and **Decline**; nothing moves until they accept. Accepted files go to `Downloads/Pokey`.
 - Or **Pass it on** to the next neighbor down the row. If they decline, it comes back to you to decide again.
 
