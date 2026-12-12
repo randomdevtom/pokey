@@ -340,8 +340,7 @@ impl Files {
         let task = tokio::spawn(
             write_file(
                 self.dir.clone(),
-                offer.name.clone(),
-                offer.size,
+                (offer.name.clone(), offer.size),
                 local,
                 (offer.from, remote),
                 chunks_rx,
@@ -871,8 +870,7 @@ async fn send_file(
 /// real name.
 async fn write_file(
     dir: PathBuf,
-    name: String,
-    size: u64,
+    (name, size): (String, u64),
     local: u32,
     (from, remote): (Edge, u32),
     mut chunks: mpsc::Receiver<Chunk>,
