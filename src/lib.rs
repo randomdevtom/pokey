@@ -12,6 +12,7 @@ pub mod lend;
 pub mod link;
 pub mod pairing;
 pub mod protocol;
+pub mod sound;
 #[cfg(target_os = "linux")]
 pub mod tray;
 pub mod ui;

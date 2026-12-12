@@ -13,7 +13,7 @@ use crate::config::{Color, Edge};
 pub const ALPN: &[u8] = b"pokey/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 1 << 20;
@@ -79,6 +79,10 @@ pub enum Message {
     LendReturn { id: u32 },
     /// Owner → friend: the window is home; close its proxy.
     LendEnded { id: u32 },
+    /// Visitor → owner: my cursor is a gun now (or an arrow again).
+    Gun { on: bool },
+    /// Owner → visitor: your shot landed (play the bang too).
+    Shot,
 }
 
 /// Input forwarded from the visitor. Keys and buttons are Linux evdev codes
@@ -202,6 +206,8 @@ mod tests {
             },
             Message::LendReturn { id: 3 },
             Message::LendEnded { id: 3 },
+            Message::Gun { on: true },
+            Message::Shot,
             Message::Bubble {
                 along: 0.25,
                 cursor: (0.5, 0.4),

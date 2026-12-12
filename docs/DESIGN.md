@@ -157,7 +157,9 @@ Decided 2026-12-12; replaces "one friend" from the first interview.
 ## Gun and effects
 
 - **Gun cursor** (off by default): `Ctrl+Alt+G` switches the visitor's cursor between the arrow and a gun. While it's a gun, a click **shoots** instead of clicking: a bullet hole on the owner's screen, a muzzle flash, a "bang". Holes fade after 10 seconds.
-- **Allow effects** (owner's toggle, on by default): with it off, shots do nothing on that screen.
+- **Allow effects** (owner's toggle, on by default): with it off, shots do nothing on that screen (no hole, no bang, no click either: the visitor's gun is shown as the arrow).
+- The pistol is a picture (`assets/gun.png`, baked into `assets/gun.rgba`), outlined in the visitor's color. Its muzzle is the hotspot; the hole lands there.
+- Releases still go through while the gun is out, so a drag started before it came out ends properly. The gun stays out across visits until switched off.
 - The bang plays on both computers, through the system's own sound player (`pw-play`/`paplay` on Linux, `PlaySound` on Windows); no audio library.
 
 ## Files

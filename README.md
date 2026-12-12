@@ -34,7 +34,7 @@ After that, Pokey **updates itself**: it checks for a new release when it starts
 
 ## Try it
 
-Pokey is in early development. Today you can pair, open your doors, move your cursor onto your friend's screen (with a bubble showing what's there), click and type there, flick a visitor out with `Ctrl+Alt+Q`, and lend a window with `Ctrl+Alt+S`.
+Pokey is in early development. Today you can pair, open your doors, move your cursor onto your friend's screen (with a bubble showing what's there), click and type there, flick a visitor out with `Ctrl+Alt+Q`, pull a gun with `Ctrl+Alt+G`, and lend a window with `Ctrl+Alt+S`.
 
 Lending a window works from Hyprland; on Windows you can receive lent windows but not lend yet. Windows can only be lent while both doors are open.
 
@@ -76,6 +76,12 @@ The connection is peer-to-peer and end-to-end encrypted.
 - Click, drag, scroll and type on your friend's machine.
 - Your visitor shows up there in your own color, separate from their cursor, so it's always clear whose pointer is whose.
 
+### Pull a gun
+
+- While you visit, press `Ctrl+Alt+G` and your cursor becomes a pistol. Clicks shoot instead of clicking: a muzzle flash, a bullet hole in your friend's screen and a bang on both computers. Holes fade after 10 seconds.
+- Press `Ctrl+Alt+G` again to put it away.
+- The owner can turn **Allow effects** off in the Pokey window; then shots do nothing on their screen.
+
 ### Flick out intruders
 
 - The owner of a computer can press `Ctrl+Alt+Q` to **flick** the visitor out at any time.
@@ -105,6 +111,7 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [x] Cursor crossing, remote clicks and typing, preview bubble
 - [x] Flick hotkey and finger animation
 - [x] Lending windows from Hyprland, with highlight border (`Ctrl+Alt+S`)
+- [x] Gun cursor, bullet holes and Allow effects (`Ctrl+Alt+G`)
 - [ ] Lending windows from Windows
 - [ ] Drag a window off the screen to lend it
 - [x] Windows `.exe` build

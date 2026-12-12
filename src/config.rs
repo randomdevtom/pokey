@@ -164,6 +164,8 @@ pub struct Config {
     pub door_open: bool,
     /// Turns off installing new releases automatically.
     pub auto_update_off: bool,
+    /// Turns off gun effects (bullet holes, bangs) on my screen.
+    pub effects_off: bool,
 }
 
 impl Config {

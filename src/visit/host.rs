@@ -19,6 +19,7 @@ use tracing::{debug, info, warn};
 use super::{
     Emulator,
     bubble::{Streamer, Target},
+    effects::Effects,
     overlay::Overlay,
 };
 use crate::{
@@ -45,6 +46,8 @@ pub struct HostSettings {
     pub edge: Edge,
     pub friend_name: String,
     pub friend_color: Color,
+    /// Gun shots leave holes and go bang (the owner's "Allow effects").
+    pub effects: bool,
 }
 
 #[derive(Debug)]
@@ -67,6 +70,10 @@ struct Visit {
     owner_pointer: Option<(f64, f64)>,
     last_input: Instant,
     last_warp: Instant,
+    /// The visitor switched their cursor to the gun.
+    gun: bool,
+    /// Whether the gun (not the arrow) is on screen.
+    showing_gun: bool,
 }
 
 pub struct Host {
@@ -79,6 +86,7 @@ pub struct Host {
     bubble: Option<Streamer>,
     visit: Option<Visit>,
     flicked_until: Option<Instant>,
+    effects: Effects,
 }
 
 impl Host {
@@ -101,7 +109,53 @@ impl Host {
             bubble,
             visit: None,
             flicked_until: None,
+            effects: Effects::default(),
         }
+    }
+
+    /// Shows the visitor's pointer where they are: the gun while they hold
+    /// it and effects are allowed, otherwise the arrow. `redraw` repaints it
+    /// (a new visit); otherwise it is only moved, or swapped when that
+    /// changed.
+    fn draw_pointer(&mut self, redraw: bool) {
+        let settings = self.settings.borrow();
+        let (Some(visit), Some(overlay)) = (self.visit.as_mut(), self.overlay.as_ref()) else {
+            return;
+        };
+        let gun = visit.gun && settings.effects;
+        let (x, y) = visit.pos;
+        if redraw || gun != visit.showing_gun {
+            if gun {
+                overlay.hide_cursor();
+                overlay.show_gun(x, y, settings.friend_color);
+            } else {
+                overlay.hide_gun();
+                overlay.show_cursor(x, y, settings.friend_color, &settings.friend_name);
+            }
+            visit.showing_gun = gun;
+        } else if gun {
+            overlay.move_gun(x, y);
+        } else {
+            overlay.move_cursor(x, y);
+        }
+    }
+
+    /// The visitor fired: a hole, a flash and a bang here, and a bang over
+    /// there.
+    async fn shoot(&mut self) {
+        let Some(visit) = &self.visit else { return };
+        if !self.settings.borrow().effects {
+            return;
+        }
+        let (x, y) = visit.pos;
+        if let Some(overlay) = &self.overlay {
+            self.effects.shoot(overlay, x, y);
+        }
+        // An imaginary computer (tests, the fake friend) makes no sound.
+        if matches!(self.emulator, Emulator::Native { .. }) {
+            crate::sound::bang();
+        }
+        let _ = self.out.send(Message::Shot).await;
     }
 
     /// Points the bubble at the visitor (or stops it).
@@ -141,6 +195,9 @@ impl Host {
                     let door_open = self.settings.borrow_and_update().door_open;
                     if !door_open && self.visit.is_some() {
                         self.send_home(HomeReason::DoorClosed).await;
+                    } else {
+                        // "Allow effects" may have changed: gun or arrow.
+                        self.draw_pointer(false);
                     }
                 }
                 _ = tick.tick() => self.release_stuck_buttons().await,
@@ -166,6 +223,13 @@ impl Host {
             Message::BubbleAck => {
                 if let Some(bubble) = &self.bubble {
                     bubble.acknowledged();
+                }
+            }
+            Message::Gun { on } => {
+                if let Some(visit) = self.visit.as_mut() {
+                    debug!(on, "visitor's gun");
+                    visit.gun = on;
+                    self.draw_pointer(false);
                 }
             }
             other => debug!("host ignores {other:?}"),
@@ -212,9 +276,6 @@ impl Host {
         };
         let pos = bounds.point_on(settings.edge, along);
         info!("{} is visiting", settings.friend_name);
-        if let Some(overlay) = &self.overlay {
-            overlay.show_cursor(pos.0, pos.1, settings.friend_color, &settings.friend_name);
-        }
         let now = Instant::now();
         let monitors = self.desktop.monitors().unwrap_or_else(|_| vec![bounds]);
         self.visit = Some(Visit {
@@ -226,7 +287,10 @@ impl Host {
             owner_pointer: None,
             last_input: now,
             last_warp: now,
+            gun: false,
+            showing_gun: false,
         });
+        self.draw_pointer(true);
         self.visitor_here.send_replace(true);
         self.follow();
     }
@@ -245,16 +309,21 @@ impl Host {
                     return Ok(());
                 }
                 visit.pos = visit.bounds.clamp(x, y);
-                if let Some(overlay) = &self.overlay {
-                    overlay.move_cursor(visit.pos.0, visit.pos.1);
-                }
                 if !visit.buttons.is_empty() && visit.last_warp.elapsed() >= DRAG_WARP_INTERVAL {
                     visit.last_warp = Instant::now();
                     self.desktop.warp(visit.pos.0, visit.pos.1)?;
                 }
+                self.draw_pointer(false);
                 self.follow();
             }
             Input::Button { button, pressed } => {
+                if pressed && visit.gun {
+                    // A gun shoots instead of clicking (and with effects
+                    // off, does nothing). Releases still go through, so a
+                    // drag started before the gun came out ends properly.
+                    self.shoot().await;
+                    return Ok(());
+                }
                 if pressed {
                     if visit.buttons.is_empty() {
                         visit.owner_pointer = self.desktop.cursor().ok();
@@ -360,8 +429,20 @@ impl Host {
         if let Some((x, y)) = visit.owner_pointer {
             let _ = self.desktop.warp(x, y);
         }
-        if hide_cursor && let Some(overlay) = &self.overlay {
-            overlay.hide_cursor();
+        if let Some(overlay) = &self.overlay {
+            overlay.hide_gun();
+            if hide_cursor {
+                overlay.hide_cursor();
+            } else if visit.showing_gun {
+                // The flick animates the arrow: bring it back for that.
+                let settings = self.settings.borrow();
+                overlay.show_cursor(
+                    visit.pos.0,
+                    visit.pos.1,
+                    settings.friend_color,
+                    &settings.friend_name,
+                );
+            }
         }
         self.follow();
         self.visitor_here.send_replace(false);

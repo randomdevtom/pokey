@@ -29,6 +29,8 @@ const CAPTURE_ID: u64 = 0;
 
 /// The eject key while visiting: Ctrl+Alt+Q.
 const EJECT: [Linux; 3] = [Linux::KeyLeftCtrl, Linux::KeyLeftAlt, Linux::KeyQ];
+/// The gun key while visiting: Ctrl+Alt+G switches arrow and gun.
+const GUN: [Linux; 3] = [Linux::KeyLeftCtrl, Linux::KeyLeftAlt, Linux::KeyG];
 
 fn position(edge: Edge) -> Position {
     match edge {
@@ -69,6 +71,8 @@ pub enum GuestEvent {
         cursor: (f32, f32),
         jpeg: Vec<u8>,
     },
+    /// My gun's shot landed over there.
+    Shot,
 }
 
 /// The colors the bubble is drawn in.
@@ -152,6 +156,10 @@ pub async fn run(
     let mut failed = false;
     // After a flick, the edge stays closed until then.
     let mut cooldown: Option<tokio::time::Instant> = None;
+    // The gun stays out across visits until switched off.
+    let mut gun = false;
+    // The gun key's G, whose release the friend never sees either.
+    let mut swallowed: Option<u32> = None;
 
     loop {
         let permitted = *permit.borrow_and_update();
@@ -229,6 +237,7 @@ pub async fn run(
                         guest.show_bubble(edge, along, cursor, &jpeg).await;
                     }
                 }
+                Some(GuestEvent::Shot) => crate::sound::bang(),
             },
             event = next_capture => match event {
                 None => {
@@ -266,17 +275,31 @@ pub async fn run(
                     info!("crossing to your friend");
                     guest.set_visiting(true);
                     let _ = guest.out.send(Message::Enter { along }).await;
+                    if gun {
+                        let _ = guest.out.send(Message::Gun { on: true }).await;
+                    }
                 }
                 Some(Ok((_, CaptureEvent::Input(event)))) => {
                     if !*guest.visiting.borrow() {
                         continue;
                     }
-                    let ejecting = matches!(event, Event::Keyboard(KeyboardEvent::Key { state: 1, .. }))
-                        && capture.as_ref().is_some_and(|c| c.keys_pressed(&EJECT));
-                    if ejecting {
+                    let pressed = |keys: &[Linux]| {
+                        matches!(event, Event::Keyboard(KeyboardEvent::Key { key, state: 1, .. }) if key == keys[2] as u32)
+                            && capture.as_ref().is_some_and(|c| c.keys_pressed(keys))
+                    };
+                    if pressed(&EJECT) {
                         info!("eject key: coming home");
                         let _ = guest.out.send(Message::Leave).await;
                         release(&mut capture, &guest).await;
+                    } else if pressed(&GUN) {
+                        gun = !gun;
+                        info!("gun {}", if gun { "out" } else { "away" });
+                        swallowed = Some(Linux::KeyG as u32);
+                        let _ = guest.out.send(Message::Gun { on: gun }).await;
+                    } else if let Event::Keyboard(KeyboardEvent::Key { key, state: 0, .. }) = event
+                        && swallowed == Some(key)
+                    {
+                        swallowed = None;
                     } else if let Some(input) = to_input(event) {
                         let _ = guest.out.send(Message::Input(input)).await;
                     }

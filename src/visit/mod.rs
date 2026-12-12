@@ -1,6 +1,7 @@
 //! Visiting: your cursor on your friend's screen, and theirs on yours.
 
 pub mod bubble;
+pub mod effects;
 pub mod guest;
 pub mod host;
 pub mod overlay;

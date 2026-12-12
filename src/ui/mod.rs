@@ -166,6 +166,7 @@ enum Message {
     ToggleDoor,
     KeepDoorOpen(bool),
     AutoUpdate(bool),
+    Effects(bool),
     NameChanged(String),
     SaveName,
     ColorPicked(Color),
@@ -273,6 +274,7 @@ impl Ui {
             Message::ToggleDoor => self.send(Command::SetDoor(!self.state.door_open)),
             Message::KeepDoorOpen(keep) => self.send(Command::SetKeepDoorOpen(keep)),
             Message::AutoUpdate(on) => self.send(Command::SetAutoUpdate(on)),
+            Message::Effects(on) => self.send(Command::SetEffects(on)),
             Message::NameChanged(name) => self.name = name,
             Message::SaveName => {
                 let name = self.name.trim();
@@ -691,6 +693,13 @@ impl Ui {
                 text("Color").size(13).color(MUTED),
                 swatches,
                 text("Your cursor and the windows you lend show up in this color on your friend's screen.")
+                    .size(12)
+                    .color(MUTED),
+                toggler(self.state.effects)
+                    .label("Allow effects")
+                    .text_size(14)
+                    .on_toggle(Message::Effects),
+                text("A visitor can press Ctrl+Alt+G for a gun: clicks shoot holes in your screen, with a bang. Off: their shots do nothing here.")
                     .size(12)
                     .color(MUTED),
                 toggler(self.state.auto_update)

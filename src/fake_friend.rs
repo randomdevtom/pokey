@@ -197,8 +197,8 @@ pub async fn visit_script(
                 info!("fake friend visits your screen");
                 visiting.send_replace(true);
                 let _ = out.send(Message::Enter { along: 0.4 }).await;
-                let (sent_home, frames) = walk(edge, &mut events, &out).await;
-                info!(frames, "fake friend saw your screen in their bubble");
+                let (sent_home, frames, shots) = walk(edge, &mut events, &out).await;
+                info!(frames, shots, "fake friend saw your screen in their bubble");
                 if !sent_home {
                     let _ = out.send(Message::Leave).await;
                 }
@@ -209,14 +209,16 @@ pub async fn visit_script(
     }
 }
 
-/// Walks the visit path; returns whether the owner sent us home on the way,
-/// and how many bubble frames came.
+/// Walks the visit path, pulling the gun on the way round and firing a few
+/// shots; returns whether the owner sent us home on the way, how many bubble
+/// frames came and how many shots landed.
 async fn walk(
     edge: Edge,
     events: &mut mpsc::Receiver<GuestEvent>,
     out: &mpsc::Sender<Message>,
-) -> (bool, u32) {
-    let mut frames = 0;
+) -> (bool, u32, u32) {
+    const BTN_LEFT: u32 = 0x110;
+    let (mut frames, mut shots) = (0, 0);
     // Moving toward `edge` (on my side) goes deeper into your screen.
     let inward = match edge {
         Edge::Left => (-1.0, 0.0),
@@ -234,8 +236,30 @@ async fn walk(
                     let _ = out.send(Message::BubbleAck).await;
                     continue;
                 }
-                Some(GuestEvent::Home(_)) | None => return (true, frames),
+                Some(GuestEvent::Shot) => {
+                    shots += 1;
+                    continue;
+                }
+                Some(GuestEvent::Home(_)) | None => return (true, frames, shots),
             },
+        }
+        let gun = match step.checked_sub(WALK_IN) {
+            Some(0) => Some(Message::Gun { on: true }),
+            Some(CIRCLE) => Some(Message::Gun { on: false }),
+            _ => None,
+        };
+        if let Some(gun) = gun {
+            let _ = out.send(gun).await;
+        }
+        if step > WALK_IN && step < WALK_IN + CIRCLE && (step - WALK_IN).is_multiple_of(70) {
+            for pressed in [true, false] {
+                let _ = out
+                    .send(Message::Input(Input::Button {
+                        button: BTN_LEFT,
+                        pressed,
+                    }))
+                    .await;
+            }
         }
         let (dx, dy) = if step < WALK_IN {
             (inward.0 * 6.0, inward.1 * 6.0)
@@ -251,8 +275,8 @@ async fn walk(
             .await
             .is_err()
         {
-            return (true, frames);
+            return (true, frames, shots);
         }
     }
-    (false, frames)
+    (false, frames, shots)
 }

@@ -38,6 +38,8 @@ pub struct AppState {
     pub keep_door_open: bool,
     /// New releases install themselves.
     pub auto_update: bool,
+    /// A visitor's gun leaves holes and goes bang on my screen.
+    pub effects: bool,
     pub me: Profile,
     pub friend: Option<FriendState>,
     pub pairing: Pairing,
@@ -217,6 +219,8 @@ pub enum Command {
     ReturnLent,
     /// Install new releases automatically, or not.
     SetAutoUpdate(bool),
+    /// "Allow effects": gun shots on my screen.
+    SetEffects(bool),
     /// Pokey window → core: input on a proxy of my friend's window; `at` is
     /// the pointer as a fraction of the window.
     BorrowedInput {
@@ -405,6 +409,7 @@ pub async fn run(
             door_open,
             keep_door_open: config.keep_door_open,
             auto_update: !config.auto_update_off,
+            effects: !config.effects_off,
             me: config.me.clone(),
             friend: friend.clone(),
             pairing: pairing.clone(),
@@ -435,6 +440,9 @@ pub async fn run(
                 }
                 Some(Command::SetAutoUpdate(on)) => {
                     save(&store, &mut config, |c| c.auto_update_off = !on);
+                }
+                Some(Command::SetEffects(on)) => {
+                    save(&store, &mut config, |c| c.effects_off = !on);
                 }
                 Some(Command::SetProfile(profile)) => {
                     local.send_modify(|l| l.profile = profile.clone());
@@ -530,6 +538,9 @@ pub async fn run(
                 match &event {
                     LinkEvent::Visit(Message::SendHome { reason }) => {
                         let _ = guest_tx.send(GuestEvent::Home(*reason)).await;
+                    }
+                    LinkEvent::Visit(Message::Shot) => {
+                        let _ = guest_tx.try_send(GuestEvent::Shot);
                     }
                     LinkEvent::Visit(Message::Bubble { along, cursor, jpeg }) => {
                         // Dropped when the visitor's side is busy: the next
@@ -823,6 +834,7 @@ fn host_settings_for(
             |f| f.name.clone(),
         ),
         friend_color: friend.as_ref().map(|f| f.color).unwrap_or_default(),
+        effects: !config.effects_off,
     }
 }
 

@@ -30,6 +30,7 @@ fn host(door_open: bool) -> Harness {
         edge: Edge::Right,
         friend_name: "Alex".into(),
         friend_color: Color::DEFAULT,
+        effects: true,
     });
     let (out_tx, out) = mpsc::channel(64);
     let (here_tx, here) = watch::channel(false);
@@ -160,4 +161,46 @@ async fn a_flicked_visitor_cannot_come_straight_back() {
         "still cooling down"
     );
     assert!(!*h.here.borrow());
+}
+
+#[tokio::test]
+async fn a_gun_shoots_instead_of_clicking() {
+    let mut h = host(true);
+    h.desktop.warp(100.0, 100.0).unwrap();
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    h.motion(-500.0, 0.0).await;
+    h.send(Message::Gun { on: true }).await;
+
+    h.button(true).await;
+    h.button(false).await;
+    match tokio::time::timeout(TIMEOUT, h.out.recv()).await {
+        Ok(Some(Message::Shot)) => {}
+        other => panic!("expected Shot, got {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        h.desktop.cursor().unwrap(),
+        (100.0, 100.0),
+        "a shot doesn't take the owner's pointer"
+    );
+
+    // With effects off, shots do nothing at all.
+    h.settings.send_modify(|s| s.effects = false);
+    h.button(true).await;
+    h.button(false).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(h.out.try_recv().is_err(), "no shot without effects");
+    assert_eq!(h.desktop.cursor().unwrap(), (100.0, 100.0));
+
+    // Gun away: clicks are clicks again.
+    h.send(Message::Gun { on: false }).await;
+    h.button(true).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_ne!(
+        h.desktop.cursor().unwrap(),
+        (100.0, 100.0),
+        "a click borrows the pointer"
+    );
+    h.button(false).await;
 }
