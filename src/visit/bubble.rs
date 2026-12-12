@@ -27,6 +27,8 @@ pub const HEIGHT: f64 = 300.0;
 const FPS: u64 = 15;
 const IN_FLIGHT: usize = 2;
 const QUALITY: u8 = 60;
+/// Frames not acknowledged after this long count as lost.
+pub const STALL: Duration = Duration::from_secs(1);
 
 /// Where to look: the visitor's position and how far along the entry edge
 /// it is (0..1), on the owner's desktop.
@@ -89,10 +91,15 @@ fn stream(
     let mut grabber: Option<Box<dyn Screen>> = None;
     let mut last_frame: Option<(u64, Rect)> = None;
     let period = Duration::from_millis(1000 / FPS);
+    let mut last_sent = Instant::now();
     loop {
         let started = Instant::now();
         if target.has_changed().is_err() {
             return; // the host is gone
+        }
+        // A frame dropped on the way never gets its acknowledgement.
+        if last_sent.elapsed() > STALL {
+            in_flight.store(0, Ordering::Relaxed);
         }
         let current = *target.borrow();
         match current {
@@ -112,6 +119,7 @@ fn stream(
                 match frame(screen.as_mut(), target, &mut last_frame) {
                     Ok(Some(message)) => {
                         in_flight.fetch_add(1, Ordering::Relaxed);
+                        last_sent = Instant::now();
                         if out.blocking_send(message).is_err() {
                             return;
                         }

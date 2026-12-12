@@ -1,0 +1,717 @@
+//! Lending windows, the owner's side: a window you lend leaves your screen
+//! and keeps running at home on a hidden monitor, while your friend sees and
+//! uses it through a proxy window on theirs.
+//!
+//! Hyprland: the window is parked on `POKEY-PARK`, a headless monitor far to
+//! the side of the real ones, floating at the size of the friend's proxy.
+//! Its pixels are captured there and streamed; clicks borrow the real pointer
+//! (like a visitor's), keys go to the window by address without focusing it.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, bail};
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::{
+    desktop::{Desktop, Rect},
+    keys::modifier_name,
+    protocol::{Input, Message},
+    visit::{
+        Emulator,
+        bubble::{STALL, encode},
+        screen::{Image, Screen},
+    },
+};
+
+const FPS: u64 = 20;
+const IN_FLIGHT: usize = 2;
+/// Wider frames are scaled down before sending.
+const MAX_FRAME_WIDTH: u32 = 1600;
+/// How often lent windows are checked (still there? resized?).
+const CHECK_EVERY: Duration = Duration::from_millis(500);
+
+/// A window on the owner's desktop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowInfo {
+    pub address: String,
+    pub title: String,
+    /// The workspace's name (Hyprland 0.57 names them, ids are gone).
+    pub workspace: String,
+    pub rect: Rect,
+    pub floating: bool,
+}
+
+/// Where lent windows wait while they are away.
+pub trait Parking: Send {
+    /// The window the owner is using.
+    fn focused(&mut self) -> Result<Option<WindowInfo>>;
+    /// Moves the window to the hidden monitor at `size`; returns where it is.
+    fn park(&mut self, window: &WindowInfo, size: (u32, u32)) -> Result<Rect>;
+    /// The window as it is now, or `None` if it closed.
+    fn window(&mut self, address: &str) -> Result<Option<WindowInfo>>;
+    fn resize(&mut self, address: &str, size: (u32, u32)) -> Result<Rect>;
+    /// Puts the window back where it was.
+    fn unpark(&mut self, window: &WindowInfo) -> Result<()>;
+    /// Presses `key` (an evdev code) with `mods` held, in that window,
+    /// without focusing it.
+    fn send_key(&mut self, address: &str, mods: &[&str], key: u32) -> Result<()>;
+    /// Removes the hidden monitor once nothing is parked.
+    fn close(&mut self);
+}
+
+#[derive(Debug)]
+pub enum LenderEvent {
+    /// The owner pressed Ctrl+Alt+S: lend the focused window.
+    LendFocused,
+    /// Bring every lent window home.
+    ReturnAll,
+    /// `LendInput`, `LendResize`, `LendReturn` or `LendFrameAck`.
+    FromFriend(Message),
+    Disconnected,
+}
+
+struct Lent {
+    window: WindowInfo,
+    rect: Rect,
+    streamer: Streamer,
+    buttons: HashSet<u32>,
+    mods: Vec<u32>,
+    owner_pointer: Option<(f64, f64)>,
+}
+
+pub struct Lender {
+    parking: Box<dyn Parking>,
+    desktop: Arc<dyn Desktop>,
+    emulator: Emulator,
+    screen: fn() -> Result<Box<dyn Screen>>,
+    out: mpsc::Sender<Message>,
+    lent: HashMap<u32, Lent>,
+    next_id: u32,
+    lending: watch::Sender<usize>,
+}
+
+impl Lender {
+    pub fn new(
+        parking: Box<dyn Parking>,
+        desktop: Arc<dyn Desktop>,
+        emulator: Emulator,
+        screen: fn() -> Result<Box<dyn Screen>>,
+        out: mpsc::Sender<Message>,
+        lending: watch::Sender<usize>,
+    ) -> Lender {
+        Lender {
+            parking,
+            desktop,
+            emulator,
+            screen,
+            out,
+            lent: HashMap::new(),
+            next_id: 1,
+            lending,
+        }
+    }
+
+    pub async fn run(mut self, mut events: mpsc::Receiver<LenderEvent>) {
+        let mut check = tokio::time::interval(CHECK_EVERY);
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    None => break,
+                    Some(LenderEvent::LendFocused) => {
+                        if let Err(e) = self.lend_focused().await {
+                            warn!("could not lend the window: {e:#}");
+                        }
+                    }
+                    Some(LenderEvent::ReturnAll) | Some(LenderEvent::Disconnected) => {
+                        self.return_all(true).await;
+                    }
+                    Some(LenderEvent::FromFriend(message)) => self.on_message(message).await,
+                },
+                _ = check.tick() => self.check().await,
+            }
+        }
+        self.return_all(false).await;
+        self.parking.close();
+    }
+
+    async fn lend_focused(&mut self) -> Result<()> {
+        let Some(window) = self.parking.focused()? else {
+            bail!("no window is focused");
+        };
+        if self
+            .lent
+            .values()
+            .any(|l| l.window.address == window.address)
+        {
+            return Ok(());
+        }
+        let size = (window.rect.w.round() as u32, window.rect.h.round() as u32);
+        let rect = self.parking.park(&window, size)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        info!(title = %window.title, "lending a window");
+        let _ = self
+            .out
+            .send(Message::Lend {
+                id,
+                title: window.title.clone(),
+                size,
+            })
+            .await;
+        let streamer = Streamer::spawn(id, self.screen, self.out.clone());
+        streamer.follow(Some(rect));
+        self.lent.insert(
+            id,
+            Lent {
+                window,
+                rect,
+                streamer,
+                buttons: HashSet::new(),
+                mods: Vec::new(),
+                owner_pointer: None,
+            },
+        );
+        self.lending.send_replace(self.lent.len());
+        Ok(())
+    }
+
+    async fn on_message(&mut self, message: Message) {
+        match message {
+            Message::LendFrameAck { id } => {
+                if let Some(lent) = self.lent.get(&id) {
+                    lent.streamer.acknowledged();
+                }
+            }
+            Message::LendReturn { id } => self.return_window(id, false).await,
+            Message::LendResize { id, size } => {
+                let Some(lent) = self.lent.get_mut(&id) else {
+                    return;
+                };
+                match self.parking.resize(&lent.window.address, size) {
+                    Ok(rect) => {
+                        lent.rect = rect;
+                        lent.streamer.follow(Some(rect));
+                    }
+                    Err(e) => debug!("could not resize a lent window: {e:#}"),
+                }
+            }
+            Message::LendInput { id, at, input } => {
+                if let Err(e) = self.on_input(id, at, input).await {
+                    warn!("could not apply input to a lent window: {e:#}");
+                }
+            }
+            other => debug!("lender ignores {other:?}"),
+        }
+    }
+
+    async fn on_input(&mut self, id: u32, at: (f64, f64), input: Input) -> Result<()> {
+        let Some(lent) = self.lent.get_mut(&id) else {
+            return Ok(());
+        };
+        let point = (
+            lent.rect.x + (at.0.clamp(0.0, 1.0) * lent.rect.w).min(lent.rect.w - 1.0),
+            lent.rect.y + (at.1.clamp(0.0, 1.0) * lent.rect.h).min(lent.rect.h - 1.0),
+        );
+        match input {
+            Input::Motion { .. } => {
+                if !lent.buttons.is_empty() {
+                    self.desktop.warp(point.0, point.1)?;
+                }
+            }
+            Input::Button { button, pressed } => {
+                if pressed {
+                    if lent.buttons.is_empty() {
+                        lent.owner_pointer = self.desktop.cursor().ok();
+                    }
+                    lent.buttons.insert(button);
+                } else if !lent.buttons.remove(&button) {
+                    return Ok(());
+                }
+                self.desktop.warp(point.0, point.1)?;
+                self.emulator.apply(input).await?;
+                let lent = self.lent.get_mut(&id).expect("still lent");
+                if lent.buttons.is_empty()
+                    && let Some((x, y)) = lent.owner_pointer.take()
+                {
+                    self.desktop.warp(x, y)?;
+                }
+            }
+            Input::Scroll { .. } | Input::ScrollDiscrete { .. } => {
+                let owner = lent
+                    .buttons
+                    .is_empty()
+                    .then(|| self.desktop.cursor().ok())
+                    .flatten();
+                self.desktop.warp(point.0, point.1)?;
+                self.emulator.apply(input).await?;
+                if let Some((x, y)) = owner {
+                    self.desktop.warp(x, y)?;
+                }
+            }
+            Input::Key { key, pressed } => {
+                if let Some(modifier) = modifier_name(key) {
+                    if pressed {
+                        lent.mods.push(key);
+                    } else {
+                        lent.mods.retain(|k| *k != key);
+                    }
+                    debug!(modifier, pressed, "lent window modifier");
+                } else if pressed {
+                    let mut mods: Vec<&str> =
+                        lent.mods.iter().filter_map(|k| modifier_name(*k)).collect();
+                    mods.sort_unstable();
+                    mods.dedup();
+                    let address = lent.window.address.clone();
+                    self.parking.send_key(&address, &mods, key)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Notices lent windows that closed or changed size at home.
+    async fn check(&mut self) {
+        let ids: Vec<u32> = self.lent.keys().copied().collect();
+        for id in ids {
+            let address = self.lent[&id].window.address.clone();
+            match self.parking.window(&address).map(|w| w.map(|w| w.rect)) {
+                Ok(Some(rect)) => {
+                    let lent = self.lent.get_mut(&id).expect("listed");
+                    if rect != lent.rect {
+                        lent.rect = rect;
+                        lent.streamer.follow(Some(rect));
+                    }
+                }
+                Ok(None) => {
+                    info!("a lent window closed");
+                    if let Some(lent) = self.lent.remove(&id) {
+                        lent.streamer.follow(None);
+                    }
+                    let _ = self.out.send(Message::LendEnded { id }).await;
+                    self.lending.send_replace(self.lent.len());
+                }
+                Err(e) => debug!("could not check a lent window: {e:#}"),
+            }
+        }
+        if self.lent.is_empty() {
+            self.parking.close();
+        }
+    }
+
+    async fn return_window(&mut self, id: u32, tell_friend: bool) {
+        let Some(mut lent) = self.lent.remove(&id) else {
+            return;
+        };
+        lent.streamer.follow(None);
+        for button in lent.buttons.drain() {
+            let _ = self
+                .emulator
+                .apply(Input::Button {
+                    button,
+                    pressed: false,
+                })
+                .await;
+        }
+        if let Some((x, y)) = lent.owner_pointer.take() {
+            let _ = self.desktop.warp(x, y);
+        }
+        match self.parking.unpark(&lent.window) {
+            Ok(()) => info!(title = %lent.window.title, "a lent window came home"),
+            Err(e) => warn!("could not bring a lent window home: {e:#}"),
+        }
+        if tell_friend {
+            let _ = self.out.send(Message::LendEnded { id }).await;
+        }
+        self.lending.send_replace(self.lent.len());
+        if self.lent.is_empty() {
+            self.parking.close();
+        }
+    }
+
+    async fn return_all(&mut self, tell_friend: bool) {
+        let ids: Vec<u32> = self.lent.keys().copied().collect();
+        for id in ids {
+            self.return_window(id, tell_friend).await;
+        }
+    }
+}
+
+/// Streams one lent window's pixels while it has a place.
+struct Streamer {
+    target: watch::Sender<Option<Rect>>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Streamer {
+    fn spawn(id: u32, screen: fn() -> Result<Box<dyn Screen>>, out: mpsc::Sender<Message>) -> Self {
+        let (target, rx) = watch::channel(None);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let counter = in_flight.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("pokey-lend-{id}"))
+            .spawn(move || stream(id, screen, rx, counter, out));
+        if let Err(e) = spawned {
+            warn!("cannot stream a lent window: {e}");
+        }
+        Streamer { target, in_flight }
+    }
+
+    /// `None` stops the stream for good.
+    fn follow(&self, rect: Option<Rect>) {
+        self.target.send_replace(rect);
+    }
+
+    fn acknowledged(&self) {
+        if self.in_flight.load(Ordering::Relaxed) > 0 {
+            self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn stream(
+    id: u32,
+    screen: fn() -> Result<Box<dyn Screen>>,
+    target: watch::Receiver<Option<Rect>>,
+    in_flight: Arc<AtomicUsize>,
+    out: mpsc::Sender<Message>,
+) {
+    let mut grabber = match screen() {
+        Ok(grabber) => grabber,
+        Err(e) => return warn!("cannot capture a lent window: {e:#}"),
+    };
+    let period = Duration::from_millis(1000 / FPS);
+    let mut last: Option<Image> = None;
+    let mut started_once = false;
+    let mut last_sent = Instant::now();
+    loop {
+        let started = Instant::now();
+        if target.has_changed().is_err() {
+            return;
+        }
+        // A frame dropped on the way never gets its acknowledgement.
+        if last_sent.elapsed() > STALL {
+            in_flight.store(0, Ordering::Relaxed);
+        }
+        let current = *target.borrow();
+        match current {
+            None if started_once => return,
+            None => {}
+            Some(rect) if in_flight.load(Ordering::Relaxed) < IN_FLIGHT => {
+                started_once = true;
+                match grabber.grab(rect) {
+                    Ok(image) if last.as_ref() != Some(&image) => {
+                        let scaled = if image.width > MAX_FRAME_WIDTH {
+                            let height = image.height * MAX_FRAME_WIDTH / image.width;
+                            image.resized(MAX_FRAME_WIDTH, height)
+                        } else {
+                            image.clone()
+                        };
+                        match encode(&scaled) {
+                            Ok(jpeg) => {
+                                in_flight.fetch_add(1, Ordering::Relaxed);
+                                last_sent = Instant::now();
+                                if out.blocking_send(Message::LendFrame { id, jpeg }).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => debug!("lent frame skipped: {e:#}"),
+                        }
+                        last = Some(image);
+                    }
+                    Ok(_) => {}
+                    Err(e) => debug!("lent frame skipped: {e:#}"),
+                }
+            }
+            Some(_) => started_once = true,
+        }
+        std::thread::sleep(period.saturating_sub(started.elapsed()));
+    }
+}
+
+/// Parking for the simulated friend: one imaginary window that only logs.
+pub struct FakeParking {
+    window: WindowInfo,
+}
+
+impl Default for FakeParking {
+    fn default() -> Self {
+        FakeParking {
+            window: WindowInfo {
+                address: "fake-notes".into(),
+                title: "Fake friend's notes".into(),
+                workspace: "1".into(),
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 640.0,
+                    h: 420.0,
+                },
+                floating: true,
+            },
+        }
+    }
+}
+
+impl Parking for FakeParking {
+    fn focused(&mut self) -> Result<Option<WindowInfo>> {
+        Ok(Some(self.window.clone()))
+    }
+
+    fn park(&mut self, window: &WindowInfo, size: (u32, u32)) -> Result<Rect> {
+        self.resize(&window.address, size)
+    }
+
+    fn window(&mut self, address: &str) -> Result<Option<WindowInfo>> {
+        Ok((address == self.window.address).then(|| self.window.clone()))
+    }
+
+    fn resize(&mut self, _address: &str, size: (u32, u32)) -> Result<Rect> {
+        self.window.rect.w = f64::from(size.0.max(100));
+        self.window.rect.h = f64::from(size.1.max(80));
+        info!(w = size.0, h = size.1, "fake friend's window resized");
+        Ok(self.window.rect)
+    }
+
+    fn unpark(&mut self, _window: &WindowInfo) -> Result<()> {
+        Ok(())
+    }
+
+    fn send_key(&mut self, _address: &str, mods: &[&str], key: u32) -> Result<()> {
+        info!(?mods, key, "fake friend's window got a key");
+        Ok(())
+    }
+
+    fn close(&mut self) {}
+}
+
+/// This computer's parking, if lending works here.
+pub fn native_parking() -> Result<Box<dyn Parking>> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(hyprland::HyprlandParking::connect()?))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        bail!("lending windows is not supported on this system yet")
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod hyprland {
+    use anyhow::{Context, Result, bail};
+
+    use super::{Parking, WindowInfo};
+    use crate::desktop::{
+        PARKING_X, Rect,
+        hyprland::{Hyprland, lua_string},
+    };
+
+    const OUTPUT: &str = "POKEY-PARK";
+    const PARKING_SIZE: (u32, u32) = (3840, 2400);
+    /// Lent windows stay this far from the hidden monitor's edges, clear of
+    /// bars (waybar starts on every monitor, the hidden one too).
+    const INSET: u32 = 160;
+
+    pub struct HyprlandParking {
+        hyprland: Hyprland,
+        /// The hidden monitor's workspace, once created.
+        workspace: Option<String>,
+    }
+
+    impl HyprlandParking {
+        pub fn connect() -> Result<Self> {
+            Ok(HyprlandParking {
+                hyprland: Hyprland::connect()?,
+                workspace: None,
+            })
+        }
+
+        fn dispatch(&self, lua: &str) -> Result<()> {
+            let reply = self.hyprland.request(&format!("dispatch {lua}"))?;
+            if reply.trim() != "ok" {
+                bail!("Hyprland refused {lua}: {}", reply.trim());
+            }
+            Ok(())
+        }
+
+        fn window(&self, address: &str) -> Result<Option<WindowInfo>> {
+            let clients = self.hyprland.json("j/clients")?;
+            Ok(clients
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|c| c["address"] == address)
+                .and_then(window_info))
+        }
+
+        fn ensure_output(&mut self) -> Result<String> {
+            if let Some(workspace) = &self.workspace {
+                return Ok(workspace.clone());
+            }
+            let workspace = match self.output_workspace()? {
+                Some(workspace) => workspace,
+                None => {
+                    let rule = format!(
+                        "hl.monitor({{ output = {}, mode = \"{}x{}@30\", position = \"{}x0\", scale = 1.0 }})",
+                        lua_string(OUTPUT),
+                        PARKING_SIZE.0,
+                        PARKING_SIZE.1,
+                        PARKING_X as i64
+                    );
+                    let reply = self.hyprland.request(&format!("eval {rule}"))?;
+                    if reply.trim() != "ok" {
+                        bail!(
+                            "Hyprland refused the hidden monitor's rule: {}",
+                            reply.trim()
+                        );
+                    }
+                    self.hyprland
+                        .request(&format!("output create headless {OUTPUT}"))?;
+                    let mut found = None;
+                    for _ in 0..20 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        found = self.output_workspace()?;
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                    found.context("the hidden monitor did not appear")?
+                }
+            };
+            self.workspace = Some(workspace.clone());
+            Ok(workspace)
+        }
+
+        fn output_workspace(&self) -> Result<Option<String>> {
+            let monitors = self.hyprland.json("j/monitors")?;
+            Ok(monitors
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|m| m["name"] == OUTPUT)
+                .and_then(|m| m["activeWorkspace"]["name"].as_str())
+                .map(str::to_string))
+        }
+    }
+
+    /// Numbered workspaces as numbers, named ones (`special:x`) as strings.
+    fn lua_workspace(name: &str) -> String {
+        match name.parse::<i64>() {
+            Ok(number) => number.to_string(),
+            Err(_) => lua_string(name),
+        }
+    }
+
+    fn window_info(client: &serde_json::Value) -> Option<WindowInfo> {
+        let at = client["at"].as_array()?;
+        let size = client["size"].as_array()?;
+        Some(WindowInfo {
+            address: client["address"].as_str()?.to_string(),
+            title: client["title"].as_str().unwrap_or_default().to_string(),
+            workspace: client["workspace"]["name"].as_str()?.to_string(),
+            rect: Rect {
+                x: at[0].as_f64()?,
+                y: at[1].as_f64()?,
+                w: size[0].as_f64()?,
+                h: size[1].as_f64()?,
+            },
+            floating: client["floating"].as_bool().unwrap_or(false),
+        })
+    }
+
+    impl Parking for HyprlandParking {
+        fn focused(&mut self) -> Result<Option<WindowInfo>> {
+            let active = self.hyprland.json("j/activewindow")?;
+            Ok(window_info(&active))
+        }
+
+        fn park(&mut self, window: &WindowInfo, size: (u32, u32)) -> Result<Rect> {
+            let workspace = self.ensure_output()?;
+            let target = format!("address:{}", window.address);
+            let target = lua_string(&target);
+            self.dispatch(&format!(
+                "hl.dsp.window.move({{ workspace = {}, follow = false, window = {target} }})",
+                lua_workspace(&workspace)
+            ))?;
+            if !window.floating {
+                self.dispatch(&format!(
+                    "hl.dsp.window.float({{ action = \"enable\", window = {target} }})"
+                ))?;
+            }
+            self.resize(&window.address, size)
+        }
+
+        fn window(&mut self, address: &str) -> Result<Option<WindowInfo>> {
+            HyprlandParking::window(self, address)
+        }
+
+        fn resize(&mut self, address: &str, size: (u32, u32)) -> Result<Rect> {
+            let target = lua_string(&format!("address:{address}"));
+            let (w, h) = (
+                size.0.clamp(100, PARKING_SIZE.0 - 2 * INSET),
+                size.1.clamp(80, PARKING_SIZE.1 - 2 * INSET),
+            );
+            self.dispatch(&format!(
+                "hl.dsp.window.resize({{ x = {w}, y = {h}, exact = true, window = {target} }})"
+            ))?;
+            self.dispatch(&format!(
+                "hl.dsp.window.move({{ x = {}, y = {INSET}, exact = true, window = {target} }})",
+                PARKING_X as u32 + INSET
+            ))?;
+            self.window(address)?
+                .map(|w| w.rect)
+                .context("the lent window closed")
+        }
+
+        fn unpark(&mut self, window: &WindowInfo) -> Result<()> {
+            if self.window(&window.address)?.is_none() {
+                return Ok(());
+            }
+            let target = lua_string(&format!("address:{}", window.address));
+            self.dispatch(&format!(
+                "hl.dsp.window.move({{ workspace = {}, follow = false, window = {target} }})",
+                lua_workspace(&window.workspace)
+            ))?;
+            if window.floating {
+                let r = window.rect;
+                self.dispatch(&format!(
+                    "hl.dsp.window.resize({{ x = {}, y = {}, exact = true, window = {target} }})",
+                    r.w as i64, r.h as i64
+                ))?;
+                self.dispatch(&format!(
+                    "hl.dsp.window.move({{ x = {}, y = {}, exact = true, window = {target} }})",
+                    r.x as i64, r.y as i64
+                ))?;
+            } else {
+                self.dispatch(&format!(
+                    "hl.dsp.window.float({{ action = \"disable\", window = {target} }})"
+                ))?;
+            }
+            Ok(())
+        }
+
+        fn send_key(&mut self, address: &str, mods: &[&str], key: u32) -> Result<()> {
+            let target = lua_string(&format!("address:{address}"));
+            // `code:` takes xkb key codes: evdev + 8.
+            self.dispatch(&format!(
+                "hl.dsp.send_shortcut({{ mods = {}, key = \"code:{}\", window = {target} }})",
+                lua_string(&mods.join(" ")),
+                key + 8
+            ))
+        }
+
+        fn close(&mut self) {
+            if self.workspace.take().is_some() {
+                let _ = self.hyprland.request(&format!("output remove {OUTPUT}"));
+            }
+        }
+    }
+}

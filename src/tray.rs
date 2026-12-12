@@ -110,6 +110,13 @@ impl ksni::Tray for PokeyTray {
                 ..Default::default()
             }
             .into(),
+            StandardItem {
+                label: "Bring windows back".into(),
+                enabled: self.state.lending > 0,
+                activate: Box::new(|this: &mut Self| this.send(Command::ReturnLent)),
+                ..Default::default()
+            }
+            .into(),
             MenuItem::Separator,
             StandardItem {
                 label: "Forget friend".into(),

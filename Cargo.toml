@@ -13,7 +13,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 directories = "6.0.0"
 futures = "0.3.34"
-iced = { version = "0.14.0", features = ["tokio"] }
+iced = { version = "0.14.0", features = ["tokio", "image-without-codecs"] }
 input-capture = { version = "0.4", default-features = false, features = ["layer_shell", "libei"] }
 input-emulation = { version = "0.4", default-features = false, features = ["wlroots", "libei"] }
 input-event = "0.4"
@@ -46,3 +46,10 @@ strip = true
 # vendor/input-capture/POKEY.md.
 [patch.crates-io]
 input-capture = { path = "vendor/input-capture" }
+
+# Keep debug builds small: line numbers for our code, nothing for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

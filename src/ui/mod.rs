@@ -3,10 +3,12 @@
 //! Runs as an iced *daemon*: closing the window keeps Pokey running in the
 //! tray, which can open it again. Without a tray, closing the window quits.
 
-use std::sync::Mutex;
+mod proxy;
+
+use std::{collections::HashMap, sync::Mutex};
 
 use iced::{
-    Alignment, Border, Element, Font, Length, Subscription, Task, Theme,
+    Alignment, Border, Element, Event, Font, Length, Subscription, Task, Theme, event,
     font::Weight,
     futures::{StreamExt, stream},
     theme::Palette,
@@ -16,7 +18,7 @@ use iced::{
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    app::{AppState, Command, FriendState, Pairing},
+    app::{AppState, Command, FriendState, Pairing, ProxyEvent},
     config::{Color, Edge, Profile},
 };
 
@@ -26,6 +28,8 @@ pub struct Handles {
     pub state: watch::Receiver<AppState>,
     /// Requests (from the tray) to show the window.
     pub open_window: mpsc::UnboundedReceiver<()>,
+    /// My friend's lent windows, to show in proxy windows.
+    pub proxies: mpsc::UnboundedReceiver<ProxyEvent>,
     /// Whether a tray icon can bring the window back after it is closed.
     pub has_tray: bool,
     /// Start in the tray without opening the window.
@@ -48,7 +52,7 @@ pub fn run(handles: Handles) -> iced::Result {
         Ui::update,
         Ui::view,
     )
-    .title(|_: &Ui, _| String::from("Pokey"))
+    .title(Ui::title)
     .theme(|_: &Ui, _| theme())
     .subscription(Ui::subscription)
     .run()
@@ -143,11 +147,18 @@ struct Ui {
     /// Where the friend will sit, chosen before getting a code.
     pair_edge: Edge,
     confirm_forget: bool,
+    /// Proxy windows of my friend's lent windows.
+    proxies: HashMap<window::Id, proxy::Proxy>,
+    /// Lent window id to its proxy window.
+    proxy_windows: HashMap<u32, window::Id>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     State(AppState),
+    ReturnLent,
+    Proxy(ProxyEvent),
+    Event(window::Id, Event),
     CoreStopped,
     OpenWindow,
     WindowOpened,
@@ -180,6 +191,8 @@ impl Ui {
             code: String::new(),
             pair_edge: Edge::Right,
             confirm_forget: false,
+            proxies: HashMap::new(),
+            proxy_windows: HashMap::new(),
         };
 
         let states = stream::unfold(handles.state, |mut state| async move {
@@ -192,7 +205,18 @@ impl Ui {
             opens.recv().await.map(|()| (Message::OpenWindow, opens))
         });
 
-        let mut tasks = vec![Task::run(states, |m| m), Task::run(opens, |m| m)];
+        let lent = stream::unfold(handles.proxies, |mut proxies| async move {
+            proxies
+                .recv()
+                .await
+                .map(|event| (Message::Proxy(event), proxies))
+        });
+
+        let mut tasks = vec![
+            Task::run(states, |m| m),
+            Task::run(opens, |m| m),
+            Task::run(lent, |m| m),
+        ];
         if !handles.start_hidden {
             tasks.push(Task::done(Message::OpenWindow));
         }
@@ -226,8 +250,19 @@ impl Ui {
                 return open.map(|_| Message::WindowOpened);
             }
             Message::WindowOpened => {}
+            Message::Proxy(event) => return self.on_proxy(event),
+            Message::Event(window, event) => {
+                if let Some(proxy) = self.proxies.get_mut(&window) {
+                    for command in proxy.on_event(&event) {
+                        let _ = self.commands.send(command);
+                    }
+                }
+            }
             Message::WindowClosed(id) => {
-                if self.window == Some(id) {
+                if let Some(proxy) = self.proxies.remove(&id) {
+                    self.proxy_windows.remove(&proxy.id);
+                    self.send(Command::BorrowedClosed { id: proxy.id });
+                } else if self.window == Some(id) {
                     self.window = None;
                     if !self.has_tray {
                         self.send(Command::Quit);
@@ -266,6 +301,7 @@ impl Ui {
             }
             Message::CancelPairing => self.send(Command::CancelPairing),
             Message::Forget => self.confirm_forget = true,
+            Message::ReturnLent => self.send(Command::ReturnLent),
             Message::ConfirmForget(yes) => {
                 self.confirm_forget = false;
                 if yes {
@@ -278,10 +314,64 @@ impl Ui {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        window::close_events().map(Message::WindowClosed)
+        Subscription::batch([
+            window::close_events().map(Message::WindowClosed),
+            event::listen_with(|event, _status, window| match event {
+                Event::Mouse(_) | Event::Keyboard(_) | Event::Window(window::Event::Resized(_)) => {
+                    Some(Message::Event(window, event))
+                }
+                _ => None,
+            }),
+        ])
     }
 
-    fn view(&self, _window: window::Id) -> Element<'_, Message> {
+    fn title(&self, window: window::Id) -> String {
+        match self.proxies.get(&window) {
+            Some(proxy) => proxy.title(),
+            None => String::from("Pokey"),
+        }
+    }
+
+    fn on_proxy(&mut self, event: ProxyEvent) -> Task<Message> {
+        match event {
+            ProxyEvent::Open {
+                id,
+                title,
+                size,
+                owner,
+                color,
+            } => {
+                let proxy = proxy::Proxy::new(id, title, owner, color, size);
+                let (window, open) = window::open(proxy.settings());
+                self.proxies.insert(window, proxy);
+                self.proxy_windows.insert(id, window);
+                open.map(|_| Message::WindowOpened)
+            }
+            ProxyEvent::Frame { id, jpeg } => {
+                if let Some(proxy) = self
+                    .proxy_windows
+                    .get(&id)
+                    .and_then(|window| self.proxies.get_mut(window))
+                {
+                    proxy.show(&jpeg);
+                    self.send(Command::BorrowedFrameShown { id });
+                }
+                Task::none()
+            }
+            ProxyEvent::Close { id } => match self.proxy_windows.remove(&id) {
+                Some(window) => {
+                    self.proxies.remove(&window);
+                    window::close(window)
+                }
+                None => Task::none(),
+            },
+        }
+    }
+
+    fn view(&self, window: window::Id) -> Element<'_, Message> {
+        if let Some(proxy) = self.proxies.get(&window) {
+            return proxy.view();
+        }
         let friend_card = match &self.state.friend {
             Some(friend) => self.friend_card(friend),
             None => self.pairing_card(),
@@ -385,6 +475,29 @@ impl Ui {
         } else {
             format!("Waiting for {} to start Pokey.", friend.name)
         };
+        let lent: Element<'_, Message> = if self.state.lending > 0 {
+            row![
+                text(match self.state.lending {
+                    1 => format!("1 of your windows is on {}'s screen.", friend.name),
+                    n => format!("{n} of your windows are on {}'s screen.", friend.name),
+                })
+                .size(14),
+                space().width(Length::Fill),
+                button(text("Bring back").size(13))
+                    .style(secondary_button)
+                    .on_press(Message::ReturnLent),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        } else if friend.connected && friend.door_open {
+            text("Ctrl+Alt+S lends the window you're using.")
+                .size(13)
+                .color(MUTED)
+                .into()
+        } else {
+            space().height(0).into()
+        };
         let visitor: Element<'_, Message> = if self.state.visitor_here {
             row![
                 dot(to_iced(friend.color), 10.0),
@@ -443,6 +556,7 @@ impl Ui {
                 .align_y(Alignment::Center),
                 text(detail).size(14).color(MUTED),
                 visitor,
+                lent,
                 text(format!("{} sits on your", friend.name)).size(14),
                 edge_picker(friend.edge, Message::EdgePicked),
                 forget,

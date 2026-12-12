@@ -8,15 +8,16 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 use iroh::{Endpoint, EndpointAddr};
 use tokio::sync::{mpsc, watch};
-use tracing::{Instrument, info, warn};
+use tracing::{Instrument, debug, info, warn};
 
 use crate::{
     config::{Color, Config, Edge, Friend, Profile, Store},
     desktop::{self, Desktop, FakeDesktop},
     fake_friend,
+    lend::{self, Lender, LenderEvent},
     link::{self, AbortOnDrop, FriendTarget, LinkEvent, Local},
     pairing,
-    protocol::Message,
+    protocol::{Input, Message},
     visit::{
         Emulator,
         bubble::Streamer,
@@ -44,6 +45,10 @@ pub struct AppState {
     pub visitor_here: bool,
     /// My friend flicked me out; I can't visit for a few seconds.
     pub flicked: bool,
+    /// How many of my windows are on my friend's screen.
+    pub lending: usize,
+    /// How many of my friend's windows are on mine.
+    pub borrowed: usize,
 }
 
 /// How this app visits and hosts.
@@ -55,6 +60,46 @@ pub struct Visiting {
     pub guest: GuestKind,
     /// What visitors see in their bubble.
     pub screen: ScreenKind,
+    /// Whether I can lend my windows, and where they wait while away.
+    pub lending: LendingKind,
+    /// What happens to windows my friend lends me.
+    pub borrowing: Borrowing,
+}
+
+pub enum LendingKind {
+    /// Park real windows (Hyprland).
+    Native,
+    /// One imaginary window (the simulated friend).
+    Fake,
+    Off,
+}
+
+pub enum Borrowing {
+    /// Shown in proxy windows by the Pokey window.
+    Proxies(mpsc::UnboundedSender<ProxyEvent>),
+    /// Nowhere to show them (no window): they are sent straight back.
+    Refuse,
+    /// The simulated friend: keeps them a few seconds, then sends them back.
+    Fake,
+}
+
+/// Core → Pokey window: what to do with my friend's lent windows.
+#[derive(Debug, Clone)]
+pub enum ProxyEvent {
+    Open {
+        id: u32,
+        title: String,
+        size: (u32, u32),
+        owner: String,
+        color: Color,
+    },
+    Frame {
+        id: u32,
+        jpeg: Arc<Vec<u8>>,
+    },
+    Close {
+        id: u32,
+    },
 }
 
 pub enum ScreenKind {
@@ -84,6 +129,8 @@ impl Visiting {
             overlay: true,
             guest: GuestKind::Capture,
             screen: ScreenKind::Native,
+            lending: LendingKind::Native,
+            borrowing: Borrowing::Refuse,
         })
     }
 
@@ -98,6 +145,8 @@ impl Visiting {
                 overlay: false,
                 guest: GuestKind::Off,
                 screen: ScreenKind::Off,
+                lending: LendingKind::Off,
+                borrowing: Borrowing::Refuse,
             }
         })
     }
@@ -110,6 +159,8 @@ impl Visiting {
             overlay: false,
             guest,
             screen: ScreenKind::Fake,
+            lending: LendingKind::Fake,
+            borrowing: Borrowing::Fake,
         }
     }
 }
@@ -156,6 +207,30 @@ pub enum Command {
     ForgetFriend,
     /// The eject key at home: flick the visitor off my screen.
     Flick,
+    /// Lend the focused window to my friend (Ctrl+Alt+S).
+    Lend,
+    /// Bring every lent window home.
+    ReturnLent,
+    /// Pokey window → core: input on a proxy of my friend's window; `at` is
+    /// the pointer as a fraction of the window.
+    BorrowedInput {
+        id: u32,
+        at: (f64, f64),
+        input: Input,
+    },
+    /// A proxy's picture area has this size now.
+    BorrowedResize {
+        id: u32,
+        size: (u32, u32),
+    },
+    /// A proxy showed a frame; send the next.
+    BorrowedFrameShown {
+        id: u32,
+    },
+    /// A proxy was closed: give the window back.
+    BorrowedClosed {
+        id: u32,
+    },
     Quit,
 }
 
@@ -230,6 +305,37 @@ pub async fn run(
         streamer,
     );
     let host_task = tokio::spawn(host.run(host_rx).in_current_span());
+
+    // Lending: my windows on my friend's screen.
+    let (lender_tx, lender_rx) = mpsc::channel::<LenderEvent>(256);
+    let (lending_tx, mut lending_now) = watch::channel(0usize);
+    let parking: Option<LendingParts> = match visiting.lending {
+        LendingKind::Native => match lend::native_parking() {
+            Ok(parking) => Some((parking, Emulator::native(), screen::native)),
+            Err(e) => {
+                info!("lending windows is unavailable: {e:#}");
+                None
+            }
+        },
+        LendingKind::Fake => Some((
+            Box::new(lend::FakeParking::default()),
+            Emulator::Fake,
+            fake_screen,
+        )),
+        LendingKind::Off => None,
+    };
+    let lender_task = parking.map(|(parking, emulator, screen)| {
+        let lender = Lender::new(
+            parking,
+            visiting.desktop.clone(),
+            emulator,
+            screen,
+            out_tx.clone(),
+            lending_tx,
+        );
+        tokio::spawn(lender.run(lender_rx).in_current_span())
+    });
+    let mut borrowed = Borrowed::new(visiting.borrowing, out_tx.clone());
     let (guest_done_tx, guest_done) = tokio::sync::oneshot::channel::<()>();
     match visiting.guest {
         GuestKind::Capture => {
@@ -270,7 +376,6 @@ pub async fn run(
         }
         GuestKind::Off => drop((permit_rx, guest_rx, visiting_tx, flicked_tx, guest_done_tx)),
     }
-    drop(out_tx);
     let mut poll = tokio::time::interval(CONFIG_POLL);
     poll.tick().await;
 
@@ -299,12 +404,17 @@ pub async fn run(
             visiting: *visiting_now.borrow(),
             visitor_here: *visitor_here.borrow(),
             flicked: *flicked.borrow(),
+            lending: *lending_now.borrow(),
+            borrowed: borrowed.count(),
         });
 
         tokio::select! {
             command = commands.recv() => match command {
                 None | Some(Command::Quit) => break,
                 Some(Command::SetDoor(open)) => {
+                    if !open {
+                        borrowed.give_all_back().await;
+                    }
                     local.send_modify(|l| l.door_open = open);
                     info!("door {}", if open { "opened" } else { "closed" });
                     save(&store, &mut config, |c| c.door_open = open);
@@ -345,6 +455,29 @@ pub async fn run(
                 Some(Command::Flick) => {
                     let _ = host_tx.send(HostEvent::Flick).await;
                 }
+                Some(Command::Lend) => {
+                    let allowed = friend.as_ref().is_some_and(|f| f.connected && f.door_open);
+                    if !allowed {
+                        info!("your friend's door is closed: nothing to lend to");
+                    } else if lender_task.is_none() {
+                        info!("lending windows is not supported here yet");
+                    } else {
+                        let _ = lender_tx.send(LenderEvent::LendFocused).await;
+                    }
+                }
+                Some(Command::ReturnLent) => {
+                    let _ = lender_tx.send(LenderEvent::ReturnAll).await;
+                }
+                Some(Command::BorrowedInput { id, at, input }) => {
+                    let _ = out_tx.try_send(Message::LendInput { id, at, input });
+                }
+                Some(Command::BorrowedResize { id, size }) => {
+                    let _ = out_tx.try_send(Message::LendResize { id, size });
+                }
+                Some(Command::BorrowedFrameShown { id }) => {
+                    let _ = out_tx.try_send(Message::LendFrameAck { id });
+                }
+                Some(Command::BorrowedClosed { id }) => borrowed.give_back(id).await,
                 Some(Command::ForgetFriend) => {
                     info!("forgetting friend");
                     save(&store, &mut config, Config::forget_friend);
@@ -381,6 +514,8 @@ pub async fn run(
             Ok(()) = visitor_here.changed() => {}
             Ok(()) = visiting_now.changed() => {}
             Ok(()) = flicked.changed() => {}
+            Ok(()) = lending_now.changed() => {}
+            () = borrowed.tick() => {}
             Some(event) = events.recv() => {
                 match &event {
                     LinkEvent::Visit(Message::SendHome { reason }) => {
@@ -395,11 +530,33 @@ pub async fn run(
                             jpeg: jpeg.clone(),
                         });
                     }
+                    LinkEvent::Visit(
+                        message @ (Message::LendInput { .. }
+                        | Message::LendResize { .. }
+                        | Message::LendFrameAck { .. }
+                        | Message::LendReturn { .. }),
+                    ) => {
+                        let _ = lender_tx.send(LenderEvent::FromFriend(message.clone())).await;
+                    }
+                    LinkEvent::Visit(
+                        message @ (Message::Lend { .. }
+                        | Message::LendFrame { .. }
+                        | Message::LendEnded { .. }),
+                    ) => {
+                        let door_open = local.borrow().door_open;
+                        let owner = friend.as_ref().map(|f| (f.name.clone(), f.color));
+                        borrowed.on_message(message.clone(), door_open, owner).await;
+                    }
+                    LinkEvent::FriendDoor { open: false } => {
+                        let _ = lender_tx.send(LenderEvent::ReturnAll).await;
+                    }
                     LinkEvent::Visit(message) => {
                         let _ = host_tx.send(HostEvent::Message(message.clone())).await;
                     }
                     LinkEvent::Disconnected => {
                         let _ = host_tx.send(HostEvent::Disconnected).await;
+                        let _ = lender_tx.send(LenderEvent::Disconnected).await;
+                        borrowed.clear();
                     }
                     _ => {}
                 }
@@ -454,10 +611,13 @@ pub async fn run(
 
     // Closing the channels lets the guest give the cursor back and the host
     // release anything the visitor holds.
-    drop((permit, host_tx, guest_tx, host_settings, colors));
+    drop((permit, host_tx, guest_tx, host_settings, colors, lender_tx));
     let stop = async {
         let _ = host_task.await;
         let _ = guest_done.await;
+        if let Some(lender) = lender_task {
+            let _ = lender.await;
+        }
     };
     if tokio::time::timeout(Duration::from_secs(2), stop)
         .await
@@ -473,6 +633,158 @@ fn colors_for(config: &Config, friend: &Option<FriendState>) -> Colors {
         me: config.me.color,
         friend: friend.as_ref().map(|f| f.color).unwrap_or_default(),
     }
+}
+
+/// Windows my friend lent me.
+struct Borrowed {
+    kind: Borrowing,
+    out: mpsc::Sender<Message>,
+    /// Id and, for the fake friend, when to give it back.
+    windows: Vec<(u32, Option<tokio::time::Instant>)>,
+}
+
+impl Borrowed {
+    fn new(kind: Borrowing, out: mpsc::Sender<Message>) -> Self {
+        Borrowed {
+            kind,
+            out,
+            windows: Vec::new(),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.windows.len()
+    }
+
+    fn has(&self, id: u32) -> bool {
+        self.windows.iter().any(|(w, _)| *w == id)
+    }
+
+    /// Forgets the window and closes its proxy.
+    fn forget(&mut self, id: u32) {
+        self.windows.retain(|(w, _)| *w != id);
+        if let Borrowing::Proxies(proxies) = &self.kind {
+            let _ = proxies.send(ProxyEvent::Close { id });
+        }
+    }
+
+    /// Gives the window back to my friend.
+    async fn give_back(&mut self, id: u32) {
+        if self.has(id) {
+            self.forget(id);
+            let _ = self.out.send(Message::LendReturn { id }).await;
+        }
+    }
+
+    /// My door closed: borrowing needs it open.
+    async fn give_all_back(&mut self) {
+        let ids: Vec<u32> = self.windows.iter().map(|(id, _)| *id).collect();
+        for id in ids {
+            info!("door closed: giving your friend's window back");
+            self.give_back(id).await;
+        }
+    }
+
+    /// The connection went away: the windows went home on their own.
+    fn clear(&mut self) {
+        let ids: Vec<u32> = self.windows.iter().map(|(id, _)| *id).collect();
+        for id in ids {
+            self.forget(id);
+        }
+    }
+
+    async fn on_message(
+        &mut self,
+        message: Message,
+        door_open: bool,
+        owner: Option<(String, Color)>,
+    ) {
+        match message {
+            Message::Lend { id, title, size } => {
+                if !door_open {
+                    info!(%title, "your door is closed: sending your friend's window back");
+                    let _ = self.out.send(Message::LendReturn { id }).await;
+                    return;
+                }
+                match &self.kind {
+                    Borrowing::Fake => {
+                        info!(%title, "fake friend borrows your window for 8 s");
+                        let back = tokio::time::Instant::now() + Duration::from_secs(8);
+                        self.windows.push((id, Some(back)));
+                    }
+                    Borrowing::Refuse => {
+                        info!(%title, "your friend lent you a window, but there's no Pokey window to show it in: sending it back");
+                        let _ = self.out.send(Message::LendReturn { id }).await;
+                    }
+                    Borrowing::Proxies(proxies) => {
+                        let (owner, color) =
+                            owner.unwrap_or_else(|| ("Your friend".into(), Color::DEFAULT));
+                        info!(%title, "your friend lent you a window");
+                        let opened = proxies.send(ProxyEvent::Open {
+                            id,
+                            title,
+                            size,
+                            owner,
+                            color,
+                        });
+                        if opened.is_ok() {
+                            self.windows.push((id, None));
+                        } else {
+                            let _ = self.out.send(Message::LendReturn { id }).await;
+                        }
+                    }
+                }
+            }
+            Message::LendFrame { id, jpeg } if self.has(id) => match &self.kind {
+                Borrowing::Proxies(proxies) => {
+                    let _ = proxies.send(ProxyEvent::Frame {
+                        id,
+                        jpeg: Arc::new(jpeg),
+                    });
+                }
+                _ => {
+                    debug!(id, bytes = jpeg.len(), "lent window frame");
+                    let _ = self.out.send(Message::LendFrameAck { id }).await;
+                }
+            },
+            Message::LendEnded { id } if self.has(id) => {
+                info!("your friend's window went home");
+                self.forget(id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Resolves when a borrowed window is due back (the fake friend's).
+    async fn tick(&mut self) {
+        let next = self.windows.iter().filter_map(|(_, back)| *back).min();
+        match next {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+        let now = tokio::time::Instant::now();
+        let due: Vec<u32> = self
+            .windows
+            .iter()
+            .filter(|(_, back)| back.is_some_and(|b| b <= now))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            info!("giving a borrowed window back");
+            self.give_back(id).await;
+        }
+    }
+}
+
+/// Where lent windows wait, how input reaches them, how they are captured.
+type LendingParts = (
+    Box<dyn lend::Parking>,
+    Emulator,
+    fn() -> Result<Box<dyn Screen>>,
+);
+
+fn fake_screen() -> Result<Box<dyn Screen>> {
+    Ok(Box::new(FakeScreen))
 }
 
 fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {

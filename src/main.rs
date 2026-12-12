@@ -62,6 +62,21 @@ enum Cmd {
     Forget,
     /// Flick your visitor off your screen (what Ctrl+Alt+Q runs).
     Flick,
+    /// Lend the focused window to your friend (what Ctrl+Alt+S runs).
+    Lend,
+    /// Bring every lent window home.
+    BringBack,
+    /// Open or close the running Pokey's door.
+    Door {
+        #[arg(value_enum)]
+        state: DoorState,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DoorState {
+    Open,
+    Close,
 }
 
 #[derive(clap::Args)]
@@ -94,6 +109,9 @@ fn main() -> Result<()> {
         Some(Cmd::Join { code, profile }) => runtime.block_on(join(&code, profile)),
         Some(Cmd::Status) => status(),
         Some(Cmd::Flick) => pokey::eject::send_flick(),
+        Some(Cmd::Lend) => pokey::eject::send_lend(),
+        Some(Cmd::BringBack) => pokey::eject::send_bring_back(),
+        Some(Cmd::Door { state }) => pokey::eject::send_door(matches!(state, DoorState::Open)),
         Some(Cmd::Forget) => {
             Store::default_location()?.update(|c| c.forget_friend())?;
             println!("Friend forgotten.");
@@ -107,6 +125,8 @@ struct Core {
     commands: mpsc::UnboundedSender<Command>,
     state: watch::Receiver<AppState>,
     open_window: mpsc::UnboundedReceiver<()>,
+    /// My friend's lent windows, for the Pokey window to show.
+    proxies: mpsc::UnboundedReceiver<app::ProxyEvent>,
     has_tray: bool,
     task: JoinHandle<Result<()>>,
     /// Held while running so a second Pokey refuses to start.
@@ -115,7 +135,8 @@ struct Core {
     _eject: Option<pokey::eject::Guard>,
 }
 
-async fn start_core(fake: bool, tray: bool) -> Result<Core> {
+/// `window`: the Pokey window runs (with a tray icon where possible).
+async fn start_core(fake: bool, window: bool) -> Result<Core> {
     let mut lock = None;
     let (endpoint, store, friend_addr, fake) = if fake {
         let fake = fake_friend::start().await?;
@@ -132,14 +153,18 @@ async fn start_core(fake: bool, tray: bool) -> Result<Core> {
         (endpoint, store, None, None)
     };
 
-    let visiting = app::Visiting::native_or_unsupported();
+    let mut visiting = app::Visiting::native_or_unsupported();
+    let (proxies_tx, proxies) = mpsc::unbounded_channel();
+    if window {
+        visiting.borrowing = app::Borrowing::Proxies(proxies_tx);
+    }
     let (commands, commands_rx) = mpsc::unbounded_channel();
     let (state_tx, state) = watch::channel(AppState::default());
     let (open_tx, open_window) = mpsc::unbounded_channel();
     let eject = pokey::eject::install(commands.clone());
 
     #[cfg(target_os = "linux")]
-    let has_tray = tray
+    let has_tray = window
         && match pokey::tray::spawn(state.clone(), commands.clone(), open_tx.clone()).await {
             Ok(()) => true,
             Err(e) => {
@@ -148,10 +173,7 @@ async fn start_core(fake: bool, tray: bool) -> Result<Core> {
             }
         };
     #[cfg(not(target_os = "linux"))]
-    let has_tray = {
-        let _ = tray;
-        false
-    };
+    let has_tray = false;
 
     tokio::spawn({
         let commands = commands.clone();
@@ -183,6 +205,7 @@ async fn start_core(fake: bool, tray: bool) -> Result<Core> {
         commands,
         state,
         open_window,
+        proxies,
         has_tray,
         task,
         _lock: lock,
@@ -207,6 +230,7 @@ fn run_window(runtime: &Runtime, fake: bool, hidden: bool) -> Result<()> {
         commands,
         state,
         open_window,
+        proxies,
         has_tray,
         task,
         _lock,
@@ -217,6 +241,7 @@ fn run_window(runtime: &Runtime, fake: bool, hidden: bool) -> Result<()> {
         commands: commands.clone(),
         state,
         open_window,
+        proxies,
         has_tray,
         start_hidden: hidden && has_tray,
     });

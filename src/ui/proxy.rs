@@ -1,0 +1,364 @@
+//! Proxy windows: my friend's lent windows, shown on my screen as ordinary
+//! windows that my window manager places, sizes and focuses like any other.
+//! Input on them goes back to the real window at my friend's.
+
+use iced::{
+    Border, ContentFit, Element, Event, Length, Point, Size, keyboard, mouse,
+    widget::{center, container, image, text},
+    window,
+};
+
+use super::{BACKGROUND, MUTED, to_iced};
+use crate::{app::Command, config::Color, keys, protocol::Input, visit::bubble};
+
+/// The frame around the picture, in the owner's color.
+const BORDER: f32 = 3.0;
+
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+const BTN_MIDDLE: u32 = 0x112;
+const BTN_SIDE: u32 = 0x113;
+const BTN_EXTRA: u32 = 0x114;
+
+pub struct Proxy {
+    pub id: u32,
+    title: String,
+    owner: String,
+    color: Color,
+    /// The latest picture and its size in pixels.
+    frame: Option<(image::Handle, u32, u32)>,
+    /// The window's size.
+    size: Size,
+    cursor: Option<Point>,
+    /// Where on the picture the pointer last was (fractions).
+    last_at: (f64, f64),
+    buttons: Vec<u32>,
+    /// The picture area size last reported to the owner.
+    reported: Option<(u32, u32)>,
+}
+
+impl Proxy {
+    pub fn new(id: u32, title: String, owner: String, color: Color, size: (u32, u32)) -> Self {
+        Proxy {
+            id,
+            title,
+            owner,
+            color,
+            frame: None,
+            size: outer(size),
+            cursor: None,
+            last_at: (0.5, 0.5),
+            buttons: Vec::new(),
+            reported: Some(size),
+        }
+    }
+
+    pub fn settings(&self) -> window::Settings {
+        #[allow(unused_mut)]
+        let mut settings = window::Settings {
+            size: self.size,
+            min_size: Some(Size::new(160.0, 120.0)),
+            ..Default::default()
+        };
+        #[cfg(target_os = "linux")]
+        {
+            settings.platform_specific.application_id = "pokey-lent".into();
+        }
+        settings
+    }
+
+    pub fn title(&self) -> String {
+        format!("{} (lent by {})", self.title, self.owner)
+    }
+
+    /// Shows a new frame; `false` if it could not be decoded.
+    pub fn show(&mut self, jpeg: &[u8]) -> bool {
+        match bubble::decode(jpeg) {
+            Ok(frame) => {
+                let mut rgba = Vec::with_capacity(frame.rgb.len() / 3 * 4);
+                for pixel in frame.rgb.chunks_exact(3) {
+                    rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+                }
+                let handle = image::Handle::from_rgba(frame.width, frame.height, rgba);
+                self.frame = Some((handle, frame.width, frame.height));
+                true
+            }
+            Err(e) => {
+                tracing::debug!("lent window frame skipped: {e:#}");
+                false
+            }
+        }
+    }
+
+    pub fn view<'a, M: 'a>(&'a self) -> Element<'a, M> {
+        let picture: Element<'a, M> = match &self.frame {
+            Some((handle, _, _)) => image(handle.clone())
+                .content_fit(ContentFit::Contain)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            None => center(
+                text(format!("Waiting for {}'s window…", self.owner))
+                    .size(14)
+                    .color(MUTED),
+            )
+            .into(),
+        };
+        let color = to_iced(self.color);
+        container(picture)
+            .padding(BORDER)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(BACKGROUND.into()),
+                border: Border {
+                    color,
+                    width: BORDER,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// Turns an event on this window into what the owner's side should do.
+    pub fn on_event(&mut self, event: &Event) -> Vec<Command> {
+        let id = self.id;
+        let input = |at: (f64, f64), input: Input| Command::BorrowedInput { id, at, input };
+        match event {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                self.cursor = Some(*position);
+                match self.at(*position) {
+                    Some(at) if !self.buttons.is_empty() => {
+                        self.last_at = at;
+                        vec![input(at, Input::Motion { dx: 0.0, dy: 0.0 })]
+                    }
+                    Some(at) => {
+                        self.last_at = at;
+                        Vec::new()
+                    }
+                    None if !self.buttons.is_empty() => {
+                        // Dragging past the picture: keep to its edge.
+                        let at = self.at_clamped(*position);
+                        self.last_at = at;
+                        vec![input(at, Input::Motion { dx: 0.0, dy: 0.0 })]
+                    }
+                    None => Vec::new(),
+                }
+            }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                self.cursor = None;
+                Vec::new()
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(button)) => {
+                let (Some(code), Some(at)) =
+                    (button_code(*button), self.cursor.and_then(|p| self.at(p)))
+                else {
+                    return Vec::new();
+                };
+                self.last_at = at;
+                self.buttons.push(code);
+                vec![input(
+                    at,
+                    Input::Button {
+                        button: code,
+                        pressed: true,
+                    },
+                )]
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+                let Some(code) = button_code(*button) else {
+                    return Vec::new();
+                };
+                let Some(index) = self.buttons.iter().position(|b| *b == code) else {
+                    return Vec::new();
+                };
+                self.buttons.remove(index);
+                vec![input(
+                    self.last_at,
+                    Input::Button {
+                        button: code,
+                        pressed: false,
+                    },
+                )]
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let Some(at) = self.cursor.and_then(|p| self.at(p)) else {
+                    return Vec::new();
+                };
+                let (x, y, discrete) = match *delta {
+                    mouse::ScrollDelta::Lines { x, y } => (x, y, true),
+                    mouse::ScrollDelta::Pixels { x, y } => (x, y, false),
+                };
+                let mut commands = Vec::new();
+                for (axis, value) in [(0u8, y), (1u8, x)] {
+                    if value == 0.0 {
+                        continue;
+                    }
+                    // Toolkits count scrolling up as positive; Pokey, like
+                    // Wayland, counts down.
+                    let scroll = if discrete {
+                        Input::ScrollDiscrete {
+                            axis,
+                            value: (-value * 120.0).round() as i32,
+                        }
+                    } else {
+                        Input::Scroll {
+                            axis,
+                            value: f64::from(-value),
+                        }
+                    };
+                    commands.push(input(at, scroll));
+                }
+                commands
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed { physical_key, .. }) => {
+                key(physical_key, true)
+                    .map(|k| input(self.last_at, k))
+                    .into_iter()
+                    .collect()
+            }
+            Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
+                key(physical_key, false)
+                    .map(|k| input(self.last_at, k))
+                    .into_iter()
+                    .collect()
+            }
+            Event::Window(window::Event::Resized(size)) => {
+                self.size = *size;
+                let inner = (
+                    (size.width - 2.0 * BORDER).max(1.0).round() as u32,
+                    (size.height - 2.0 * BORDER).max(1.0).round() as u32,
+                );
+                if self.reported == Some(inner) {
+                    return Vec::new();
+                }
+                self.reported = Some(inner);
+                vec![Command::BorrowedResize { id, size: inner }]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Where the picture is drawn: origin and size.
+    fn picture(&self) -> Option<(Point, Size)> {
+        let (_, w, h) = self.frame.as_ref()?;
+        let area = Size::new(
+            (self.size.width - 2.0 * BORDER).max(1.0),
+            (self.size.height - 2.0 * BORDER).max(1.0),
+        );
+        let scale = (area.width / *w as f32).min(area.height / *h as f32);
+        let drawn = Size::new(*w as f32 * scale, *h as f32 * scale);
+        let origin = Point::new(
+            BORDER + (area.width - drawn.width) / 2.0,
+            BORDER + (area.height - drawn.height) / 2.0,
+        );
+        Some((origin, drawn))
+    }
+
+    /// The pointer as fractions of the picture, if it is over it.
+    fn at(&self, position: Point) -> Option<(f64, f64)> {
+        let (origin, drawn) = self.picture()?;
+        let x = f64::from((position.x - origin.x) / drawn.width);
+        let y = f64::from((position.y - origin.y) / drawn.height);
+        ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+    }
+
+    fn at_clamped(&self, position: Point) -> (f64, f64) {
+        match self.picture() {
+            Some((origin, drawn)) => (
+                f64::from((position.x - origin.x) / drawn.width).clamp(0.0, 1.0),
+                f64::from((position.y - origin.y) / drawn.height).clamp(0.0, 1.0),
+            ),
+            None => self.last_at,
+        }
+    }
+}
+
+/// The window size that shows a picture of `size`.
+fn outer(size: (u32, u32)) -> Size {
+    Size::new(size.0 as f32 + 2.0 * BORDER, size.1 as f32 + 2.0 * BORDER)
+}
+
+fn button_code(button: mouse::Button) -> Option<u32> {
+    Some(match button {
+        mouse::Button::Left => BTN_LEFT,
+        mouse::Button::Right => BTN_RIGHT,
+        mouse::Button::Middle => BTN_MIDDLE,
+        mouse::Button::Back => BTN_SIDE,
+        mouse::Button::Forward => BTN_EXTRA,
+        mouse::Button::Other(_) => return None,
+    })
+}
+
+fn key(physical: &keyboard::key::Physical, pressed: bool) -> Option<Input> {
+    let keyboard::key::Physical::Code(code) = physical else {
+        return None;
+    };
+    keys::evdev_from_code(*code).map(|key| Input::Key { key, pressed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy_with_frame(window: Size, frame: (u32, u32)) -> Proxy {
+        let mut proxy = Proxy::new(1, "Notes".into(), "Sam".into(), Color::DEFAULT, frame);
+        proxy.size = window;
+        proxy.frame = Some((
+            image::Handle::from_rgba(1, 1, vec![0u8; 4]),
+            frame.0,
+            frame.1,
+        ));
+        proxy
+    }
+
+    #[test]
+    fn pointer_maps_to_fractions_of_a_letterboxed_picture() {
+        // 806x406 window, 3 px border: an 800x400 area showing a 400x400
+        // picture scaled to 400x400, centered (200 px bars left and right).
+        let proxy = proxy_with_frame(Size::new(806.0, 406.0), (400, 400));
+        assert_eq!(proxy.at(Point::new(3.0 + 200.0, 3.0)), Some((0.0, 0.0)));
+        assert_eq!(
+            proxy.at(Point::new(3.0 + 400.0, 3.0 + 200.0)),
+            Some((0.5, 0.5))
+        );
+        assert_eq!(proxy.at(Point::new(100.0, 200.0)), None);
+        assert_eq!(proxy.at_clamped(Point::new(100.0, 203.0)), (0.0, 0.5));
+    }
+
+    #[test]
+    fn clicks_carry_where_they_land_and_resizes_are_reported_once() {
+        let mut proxy = proxy_with_frame(Size::new(806.0, 406.0), (800, 400));
+        assert!(
+            proxy
+                .on_event(&Event::Mouse(mouse::Event::CursorMoved {
+                    position: Point::new(403.0, 203.0)
+                }))
+                .is_empty()
+        );
+        let pressed = proxy.on_event(&Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        )));
+        assert!(matches!(
+            pressed.as_slice(),
+            [Command::BorrowedInput {
+                at: (0.5, 0.5),
+                input: Input::Button {
+                    button: BTN_LEFT,
+                    pressed: true
+                },
+                ..
+            }]
+        ));
+        let resized = Event::Window(window::Event::Resized(Size::new(646.0, 486.0)));
+        assert!(matches!(
+            proxy.on_event(&resized).as_slice(),
+            [Command::BorrowedResize {
+                size: (640, 480),
+                ..
+            }]
+        ));
+        assert!(proxy.on_event(&resized).is_empty());
+    }
+}

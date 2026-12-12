@@ -1,4 +1,5 @@
-//! The owner's eject key, Ctrl+Alt+Q: flicks a visitor off your screen.
+//! Pokey's keys: Ctrl+Alt+Q flicks a visitor off your screen, Ctrl+Alt+S
+//! lends the focused window to your friend.
 //!
 //! While you visit, your keyboard is captured and the visiting side sees the
 //! key itself. At home the key has to reach Pokey from outside:
@@ -14,11 +15,25 @@ use tracing::{debug, info, warn};
 
 use crate::app::Command;
 
-/// Shown in Hyprland's bind list (and used to find the bind again).
-pub const BIND_DESCRIPTION: &str = "Pokey: flick your visitor out";
+/// Pokey's keys: Hyprland modifiers and key, description (shown in
+/// Hyprland's bind list and used to find the bind again), and the `pokey`
+/// subcommand they run.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const KEYS: [((&str, &str), &str, &str); 2] = [
+    (("CTRL ALT", "Q"), "Pokey: flick your visitor out", "flick"),
+    (
+        ("CTRL ALT", "S"),
+        "Pokey: lend this window to your friend",
+        "lend",
+    ),
+];
 
 /// The running Pokey's command socket.
+/// `POKEY_SOCKET` overrides it (tests, a second Pokey).
 pub fn socket_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("POKEY_SOCKET") {
+        return PathBuf::from(path);
+    }
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -27,6 +42,26 @@ pub fn socket_path() -> PathBuf {
 
 /// Asks the running Pokey to flick its visitor out (`pokey flick`).
 pub fn send_flick() -> Result<()> {
+    send("flick")
+}
+
+/// Asks the running Pokey to lend the focused window (`pokey lend`).
+pub fn send_lend() -> Result<()> {
+    send("lend")
+}
+
+/// Asks the running Pokey to open or close the door (`pokey door`).
+pub fn send_door(open: bool) -> Result<()> {
+    send(if open { "door open" } else { "door close" })
+}
+
+/// Asks the running Pokey to bring lent windows home (`pokey bring-back`).
+pub fn send_bring_back() -> Result<()> {
+    send("bring-back")
+}
+
+/// Sends one command line to the running Pokey.
+pub fn send(command: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -34,12 +69,13 @@ pub fn send_flick() -> Result<()> {
         use anyhow::Context;
         let mut stream = std::os::unix::net::UnixStream::connect(socket_path())
             .context("Pokey is not running")?;
-        stream.write_all(b"flick\n")?;
+        stream.write_all(format!("{command}\n").as_bytes())?;
         Ok(())
     }
     #[cfg(not(unix))]
     {
-        anyhow::bail!("on this system, press Ctrl+Alt+Q instead")
+        let _ = command;
+        anyhow::bail!("on this system, use the keys instead (Ctrl+Alt+Q, Ctrl+Alt+S)")
     }
 }
 
@@ -84,13 +120,12 @@ mod platform {
             if self.bound
                 && let Ok(hyprland) = crate::desktop::hyprland::Hyprland::connect()
             {
-                let _ = hyprland.unbind(KEYS);
+                for (keys, _, _) in KEYS {
+                    let _ = hyprland.unbind(keys);
+                }
             }
         }
     }
-
-    #[cfg(target_os = "linux")]
-    const KEYS: (&str, &str) = ("CTRL ALT", "Q");
 
     pub fn install(commands: mpsc::UnboundedSender<Command>) -> Result<Guard> {
         let path = socket_path();
@@ -111,6 +146,19 @@ mod platform {
                         "flick" => {
                             debug!("eject key pressed");
                             let _ = commands.send(Command::Flick);
+                        }
+                        "lend" => {
+                            debug!("lend key pressed");
+                            let _ = commands.send(Command::Lend);
+                        }
+                        "door open" => {
+                            let _ = commands.send(Command::SetDoor(true));
+                        }
+                        "door close" => {
+                            let _ = commands.send(Command::SetDoor(false));
+                        }
+                        "bring-back" => {
+                            let _ = commands.send(Command::ReturnLent);
                         }
                         other => debug!("unknown command on the socket: {other:?}"),
                     }
@@ -139,17 +187,18 @@ mod platform {
                     return false;
                 }
             };
-            let command = format!("{} flick", shell_quote(&exe.to_string_lossy()));
-            match hyprland.bind(KEYS, BIND_DESCRIPTION, &command) {
-                Ok(()) => {
-                    info!("Ctrl+Alt+Q flicks visitors out");
-                    true
-                }
-                Err(e) => {
-                    warn!("cannot bind Ctrl+Alt+Q in Hyprland: {e:#}");
-                    false
+            let mut bound = false;
+            for (keys, description, subcommand) in KEYS {
+                let command = format!("{} {subcommand}", shell_quote(&exe.to_string_lossy()));
+                match hyprland.bind(keys, description, &command) {
+                    Ok(()) => bound = true,
+                    Err(e) => warn!("cannot bind {} {} in Hyprland: {e:#}", keys.0, keys.1),
                 }
             }
+            if bound {
+                info!("Ctrl+Alt+Q flicks visitors out, Ctrl+Alt+S lends a window");
+            }
+            bound
         }
         #[cfg(not(target_os = "linux"))]
         false
@@ -195,6 +244,13 @@ mod platform {
                         MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                         'Q' as u32,
                     ) != 0;
+                    // Lending is optional: Ctrl+Alt+S may be taken.
+                    RegisterHotKey(
+                        std::ptr::null_mut(),
+                        2,
+                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                        'S' as u32,
+                    );
                     let _ = ready_tx.send(ok);
                     if !ok {
                         return;
@@ -202,8 +258,13 @@ mod platform {
                     let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                         if msg.message == WM_HOTKEY {
-                            debug!("eject key pressed");
-                            let _ = commands.send(Command::Flick);
+                            let command = if msg.wParam == 2 {
+                                Command::Lend
+                            } else {
+                                Command::Flick
+                            };
+                            debug!(?command, "hotkey pressed");
+                            let _ = commands.send(command);
                         }
                     }
                 }

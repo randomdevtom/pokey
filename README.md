@@ -32,20 +32,23 @@ Your settings stay in `~/.config/pokey` or `%APPDATA%\pokey`.
 
 ## Try it
 
-Pokey is in early development. Today you can pair, open your doors, move your cursor onto your friend's screen (with a bubble showing what's there), click and type there, and flick a visitor out with `Ctrl+Alt+Q`. Lending windows comes next.
+Pokey is in early development. Today you can pair, open your doors, move your cursor onto your friend's screen (with a bubble showing what's there), click and type there, flick a visitor out with `Ctrl+Alt+Q`, and lend a window with `Ctrl+Alt+S`.
+
+Lending a window works from Hyprland; on Windows you can receive lent windows but not lend yet. Windows can only be lent while both doors are open.
 
 Cursor sharing works on Hyprland and Windows. On other Linux desktops Pokey still pairs and connects, but nothing crosses.
 
 Run `pokey` (or open it from your launcher) and the Pokey window opens. One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open the door whenever you want visits. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
 
-No friend around? `pokey --fake-friend` runs against a simulated one: it visits your screen every 15 seconds while your door is open, and you can visit its made-up screen.
+No friend around? `pokey --fake-friend` runs against a simulated one: it visits your screen every 15 seconds while your door is open, you can visit its made-up screen, and it lends you a made-up window 10 seconds after your door opens (again 45 seconds after you close it).
 
 Other ways to run it:
 
 - `pokey --hidden` starts in the tray, without the window (for starting at login).
 - `pokey --headless` has no window or tray: type `open`, `close`, `keep`, `forget` or `quit` in the terminal.
 - `pokey pair`, `pokey join <code>`, `pokey status` and `pokey forget` do the same from the command line.
-- `pokey flick` flicks your visitor out. On Hyprland, Pokey binds `Ctrl+Alt+Q` to it while it runs.
+- `pokey flick` flicks your visitor out and `pokey lend` lends the window you're using. On Hyprland, Pokey binds `Ctrl+Alt+Q` and `Ctrl+Alt+S` to them while it runs.
+- `pokey bring-back` brings your lent windows home; `pokey door open` and `pokey door close` work the door.
 - On Linux, copy `packaging/linux/pokey.desktop` to `~/.local/share/applications/` to get Pokey in your app launcher.
 
 Set `RUST_LOG=pokey=debug` for more logs.
@@ -78,10 +81,11 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 ### Lend windows
 
-- Drag a window off your screen (or press `Ctrl+Alt+S`) and it appears on your friend's computer as a real window there.
+- Press `Ctrl+Alt+S` and the window you're using appears on your friend's computer as a real window there. (Dragging it off your screen comes later.)
 - It keeps running on your computer; your friend sees a live stream and can click and type into it freely.
 - Every lent window always has a highlight border in its owner's color, so you can tell it apart from your own windows.
-- Closing it sends it home. It never closes the app.
+- If your friend resizes it, your window resizes to match.
+- Closing it sends it home. It never closes the app. It also comes home when you click **Bring back**, when either door closes, or when you disconnect.
 
 ## Consent and control
 
@@ -98,7 +102,9 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [x] Pairing, connection and door
 - [x] Cursor crossing, remote clicks and typing, preview bubble
 - [x] Flick hotkey and finger animation
-- [ ] Lending windows between computers, with highlight border
+- [x] Lending windows from Hyprland, with highlight border (`Ctrl+Alt+S`)
+- [ ] Lending windows from Windows
+- [ ] Drag a window off the screen to lend it
 - [x] Windows `.exe` build
 - [x] Easy one-step install script
 - [ ] Logo

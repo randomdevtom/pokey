@@ -22,6 +22,10 @@ use crate::{
 };
 
 const TOGGLE_EVERY: Duration = Duration::from_secs(20);
+/// The fake friend lends you its window this long after your door opens,
+const FIRST_LEND: Duration = Duration::from_secs(10);
+/// and again this long after you give it back.
+const LEND_AGAIN: Duration = Duration::from_secs(45);
 /// How often the simulated friend visits your screen (while you let them).
 const VISIT_EVERY: Duration = Duration::from_secs(15);
 /// One visit: walk in, circle, walk back out. 60 frames a second.
@@ -109,30 +113,46 @@ pub async fn start() -> Result<FakeFriend> {
     })
 }
 
-/// Opens the door, toggles it periodically and narrates what it sees.
+/// Opens the door, toggles it periodically, lends you a window now and
+/// then, and narrates what it sees.
 async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Receiver<AppState>) {
     let mut open = true;
     let _ = commands.send(Command::SetDoor(open));
     let mut toggle = tokio::time::interval(TOGGLE_EVERY);
     toggle.tick().await;
     let mut seen_door = None;
+    let mut next_lend: Option<tokio::time::Instant> = None;
+    let mut was_lending = false;
     loop {
+        let lend_at = next_lend;
         tokio::select! {
             _ = toggle.tick() => {
                 open = !open;
                 info!("fake friend {} their door", if open { "opens" } else { "closes" });
                 let _ = commands.send(Command::SetDoor(open));
             }
+            () = async { tokio::time::sleep_until(lend_at.expect("armed")).await }, if lend_at.is_some() => {
+                next_lend = None;
+                info!("fake friend lends you a window");
+                let _ = commands.send(Command::Lend);
+            }
             changed = state.changed() => {
                 if changed.is_err() {
                     return;
                 }
-                let your_door = state
-                    .borrow_and_update()
-                    .friend
-                    .as_ref()
-                    .filter(|f| f.connected)
-                    .map(|f| f.door_open);
+                let (your_door, lending) = {
+                    let now = state.borrow_and_update();
+                    let door = now.friend.as_ref().filter(|f| f.connected).map(|f| f.door_open);
+                    (door, now.lending > 0)
+                };
+                let now = tokio::time::Instant::now();
+                if was_lending && !lending {
+                    next_lend = Some(now + LEND_AGAIN);
+                }
+                was_lending = lending;
+                if your_door == Some(true) && !lending && next_lend.is_none() {
+                    next_lend = Some(now + FIRST_LEND);
+                }
                 if your_door != seen_door {
                     seen_door = your_door;
                     match your_door {

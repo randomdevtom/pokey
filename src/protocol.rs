@@ -56,6 +56,29 @@ pub enum Message {
     },
     /// Visitor → owner: got a bubble frame, send the next.
     BubbleAck,
+    /// Owner → friend: this window is now lent to you.
+    Lend {
+        id: u32,
+        title: String,
+        size: (u32, u32),
+    },
+    /// Owner → friend: what a lent window looks like now.
+    LendFrame { id: u32, jpeg: Vec<u8> },
+    /// Friend → owner: got a frame of a lent window, send the next.
+    LendFrameAck { id: u32 },
+    /// Friend → owner: input on a lent window; `at` is the pointer, as a
+    /// fraction of the window's width and height.
+    LendInput {
+        id: u32,
+        at: (f64, f64),
+        input: Input,
+    },
+    /// Friend → owner: the lent window's proxy has this size now.
+    LendResize { id: u32, size: (u32, u32) },
+    /// Friend → owner: give the window back (the proxy was closed).
+    LendReturn { id: u32 },
+    /// Owner → friend: the window is home; close its proxy.
+    LendEnded { id: u32 },
 }
 
 /// Input forwarded from the visitor. Keys and buttons are Linux evdev codes
@@ -155,6 +178,30 @@ mod tests {
             Message::SendHome {
                 reason: HomeReason::Flicked,
             },
+            Message::Lend {
+                id: 3,
+                title: "Notes".into(),
+                size: (800, 600),
+            },
+            Message::LendFrame {
+                id: 3,
+                jpeg: vec![1, 2, 3],
+            },
+            Message::LendFrameAck { id: 3 },
+            Message::LendInput {
+                id: 3,
+                at: (10.5, 20.0),
+                input: Input::Key {
+                    key: 30,
+                    pressed: true,
+                },
+            },
+            Message::LendResize {
+                id: 3,
+                size: (640, 480),
+            },
+            Message::LendReturn { id: 3 },
+            Message::LendEnded { id: 3 },
             Message::Bubble {
                 along: 0.25,
                 cursor: (0.5, 0.4),

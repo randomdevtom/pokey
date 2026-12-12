@@ -109,6 +109,10 @@ pub fn native() -> Result<Arc<dyn Desktop>> {
     }
 }
 
+/// Where Pokey's hidden monitor for lent windows sits: far from any real
+/// monitor, so the owner's cursor can never wander onto it.
+pub const PARKING_X: f64 = 20000.0;
+
 /// A desktop where cursor sharing is unavailable; visitors are sent home.
 #[derive(Debug)]
 pub struct Unsupported(pub String);
@@ -196,7 +200,7 @@ pub mod hyprland {
             Ok(hyprland)
         }
 
-        fn request(&self, command: &str) -> Result<String> {
+        pub(crate) fn request(&self, command: &str) -> Result<String> {
             let mut stream = UnixStream::connect(&self.socket)
                 .with_context(|| format!("connecting to Hyprland at {}", self.socket.display()))?;
             stream.write_all(command.as_bytes())?;
@@ -252,14 +256,14 @@ pub mod hyprland {
             Ok(())
         }
 
-        fn json(&self, command: &str) -> Result<serde_json::Value> {
+        pub(crate) fn json(&self, command: &str) -> Result<serde_json::Value> {
             let reply = self.request(command)?;
             serde_json::from_str(&reply)
                 .with_context(|| format!("unexpected reply to {command}: {reply}"))
         }
     }
 
-    fn lua_string(text: &str) -> String {
+    pub(crate) fn lua_string(text: &str) -> String {
         format!("{:?}", text)
     }
 
@@ -274,6 +278,10 @@ pub mod hyprland {
             let monitors = self.json("j/monitors")?;
             let mut bounds: Option<Rect> = None;
             for monitor in monitors.as_array().context("monitors is not a list")? {
+                // Pokey's hidden monitor for lent windows is not part of the desktop.
+                if number(monitor, "x")? >= PARKING_X {
+                    continue;
+                }
                 let scale = number(monitor, "scale")?.max(0.1);
                 let (mut w, mut h) = (
                     number(monitor, "width")? / scale,
