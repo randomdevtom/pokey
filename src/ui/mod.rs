@@ -73,20 +73,51 @@ pub fn run(handles: Handles) -> iced::Result {
     .font(include_bytes!("../../assets/fonts/RecursiveSansCslSt-Bold.ttf").as_slice())
     .font(include_bytes!("../../assets/fonts/RecursiveMonoCslSt-Regular.ttf").as_slice())
     .default_font(SANS)
-    .theme(|_: &Ui, _| theme())
+    .theme(|ui: &Ui, _| {
+        DARK.store(ui.state.dark, std::sync::atomic::Ordering::Relaxed);
+        theme()
+    })
     .subscription(Ui::subscription)
     .run()
 }
 
 // Doodled on paper: ink lines, colors printed a little off their outlines.
+// In dark mode the paper is night blue and the ink is chalk.
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn dark() -> bool {
+    DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ink that stays dark: text on bright fills (orange, porch yellow).
+const INK: iced::Color = rgb(0x22, 0x22, 0x3b);
+
 /// The paper.
-const BACKGROUND: iced::Color = rgb(0xff, 0xff, 0xff);
+fn background() -> iced::Color {
+    if dark() {
+        rgb(0x1c, 0x1b, 0x29)
+    } else {
+        rgb(0xff, 0xff, 0xff)
+    }
+}
 /// Paper again: panels and inputs are just outlines on it.
-const CARD: iced::Color = rgb(0xff, 0xff, 0xff);
+fn card() -> iced::Color {
+    background()
+}
 /// Ink: every outline and line.
-const CARD_BORDER: iced::Color = rgb(0x22, 0x22, 0x3b);
-const TEXT: iced::Color = rgb(0x22, 0x22, 0x3b);
-const MUTED: iced::Color = rgb(0x5c, 0x5a, 0x72);
+fn card_border() -> iced::Color {
+    if dark() { rgb(0xee, 0xea, 0xf6) } else { INK }
+}
+fn text_color() -> iced::Color {
+    card_border()
+}
+fn muted() -> iced::Color {
+    if dark() {
+        rgb(0xa8, 0xa4, 0xbf)
+    } else {
+        rgb(0x5c, 0x5a, 0x72)
+    }
+}
 /// Pokey's own color: the main button.
 const ORANGE: iced::Color = rgb(0xff, 0x6b, 0x1a);
 /// Porch light: only where someone can come in.
@@ -95,8 +126,20 @@ const GREEN: iced::Color = rgb(0x30, 0xa4, 0x6c);
 const YELLOW: iced::Color = rgb(0xff, 0xc9, 0x28);
 const RED: iced::Color = rgb(0xe5, 0x48, 0x4d);
 /// Warnings and errors written on paper (the bright ones don't read there).
-const AMBER_INK: iced::Color = rgb(0x8f, 0x5a, 0x00);
-const RED_INK: iced::Color = rgb(0xb8, 0x23, 0x2c);
+fn amber_ink() -> iced::Color {
+    if dark() {
+        rgb(0xff, 0xd2, 0x3f)
+    } else {
+        rgb(0x8f, 0x5a, 0x00)
+    }
+}
+fn red_ink() -> iced::Color {
+    if dark() {
+        rgb(0xff, 0x8a, 0x8f)
+    } else {
+        rgb(0xb8, 0x23, 0x2c)
+    }
+}
 /// Outline width for everything that's a sticker.
 const OUTLINE: f32 = 2.5;
 
@@ -114,7 +157,7 @@ fn drop_shadow(depth: f32) -> iced::Shadow {
     misprint(
         iced::Color {
             a: 0.12,
-            ..CARD_BORDER
+            ..card_border()
         },
         depth,
     )
@@ -191,8 +234,8 @@ fn theme() -> Theme {
     Theme::custom(
         "Pokey",
         Palette {
-            background: BACKGROUND,
-            text: TEXT,
+            background: background(),
+            text: text_color(),
             primary: ORANGE,
             success: GREEN,
             warning: YELLOW,
@@ -244,6 +287,7 @@ enum Message {
     AutoUpdate(bool),
     StartAtLogin(bool),
     Effects(bool),
+    Dark(bool),
     NameChanged(String),
     SaveName,
     ColorPicked(Color),
@@ -522,6 +566,7 @@ impl Ui {
             Message::AutoUpdate(on) => self.send(Command::SetAutoUpdate(on)),
             Message::StartAtLogin(on) => self.send(Command::SetStartAtLogin(on)),
             Message::Effects(on) => self.send(Command::SetEffects(on)),
+            Message::Dark(on) => self.send(Command::SetDark(on)),
             Message::NameChanged(name) => self.name = name,
             Message::SaveName => {
                 let name = self.name.trim();
@@ -727,7 +772,7 @@ impl Ui {
                     background: Some(
                         iced::Color {
                             a: 0.45,
-                            ..CARD_BORDER
+                            ..card_border()
                         }
                         .into(),
                     ),
@@ -752,9 +797,9 @@ impl Ui {
             .padding([16, 20])
             .max_width(560)
             .style(|_| container::Style {
-                background: Some(CARD.into()),
+                background: Some(card().into()),
                 border: Border {
-                    color: CARD_BORDER,
+                    color: card_border(),
                     width: OUTLINE,
                     radius: iced::border::Radius {
                         top_left: 20.0,
@@ -782,7 +827,7 @@ impl Ui {
             heading("Files"),
             text("Nothing on its way. When a neighbor is connected, you can send them a file from here, or drop one on this window.")
                 .size(14)
-                .color(MUTED),
+                .color(muted()),
         ]
         .spacing(12)
         .into()
@@ -815,7 +860,7 @@ impl Ui {
                 online: true,
                 boarded: false,
                 status: "you".into(),
-                status_color: MUTED,
+                status_color: muted(),
             },
             right: seat(Edge::Right),
             visitor: self.state.visitor_here,
@@ -866,7 +911,7 @@ impl Ui {
             street,
             column![
                 text(title).size(20).font(BOLD),
-                text(detail).size(14).color(MUTED)
+                text(detail).size(14).color(muted())
             ]
             .spacing(2),
             toggle,
@@ -882,7 +927,7 @@ impl Ui {
             body = body.push(
                 text(format!("{who} can visit even while you're away."))
                     .size(13)
-                    .color(AMBER_INK),
+                    .color(amber_ink()),
             );
         }
         if self.state.visitor_here {
@@ -892,7 +937,7 @@ impl Ui {
                     KEYS[0]
                 ))
                 .size(14)
-                .color(RED_INK),
+                .color(red_ink()),
             );
         }
         if self.state.borrowed > 0 {
@@ -902,7 +947,7 @@ impl Ui {
                     n => format!("{n} windows are lent to you. Close one to give it back."),
                 })
                 .size(13)
-                .color(MUTED),
+                .color(muted()),
             );
         }
         // Past my neighbors: who else is in the row.
@@ -913,9 +958,13 @@ impl Ui {
             if friend.beyond.is_empty() {
                 continue;
             }
-            let mut past = row![text(format!("Past {}:", friend.name)).size(12).color(MUTED)]
-                .spacing(8)
-                .align_y(Alignment::Center);
+            let mut past = row![
+                text(format!("Past {}:", friend.name))
+                    .size(12)
+                    .color(muted())
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
             for person in &friend.beyond {
                 past = past.push(
                     row![
@@ -956,7 +1005,7 @@ impl Ui {
             body = body.push(
                 text("Nobody lives next door yet. Pair a friend below, or click the other doorway to seat them on that side.")
                     .size(13)
-                    .color(MUTED),
+                    .color(muted()),
             );
         }
         panel(body)
@@ -972,7 +1021,7 @@ impl Ui {
                 text("Pokey needs your OK").size(16).font(BOLD),
                 text("Allow Pokey in System Settings, Privacy & Security:")
                     .size(13)
-                    .color(MUTED),
+                    .color(muted()),
             ]
             .spacing(10);
             for &permission in &self.missing {
@@ -980,7 +1029,7 @@ impl Ui {
                     row![
                         column![
                             text(permission.name()).size(14),
-                            text(permission.why()).size(12).color(MUTED),
+                            text(permission.why()).size(12).color(muted()),
                         ]
                         .spacing(2),
                         space::horizontal(),
@@ -996,7 +1045,7 @@ impl Ui {
             ask = ask.push(
                 text("If Pokey still can't after you allow it, quit and open it again.")
                     .size(12)
-                    .color(MUTED),
+                    .color(muted()),
             );
             notices.push(notice(ask));
         }
@@ -1030,7 +1079,11 @@ impl Ui {
             let mut ask =
                 column![text(format!("Send {name}{size}")).size(16).font(BOLD)].spacing(10);
             if connected(Edge::Left).is_none() && connected(Edge::Right).is_none() {
-                ask = ask.push(text("Nobody is connected right now.").size(13).color(MUTED));
+                ask = ask.push(
+                    text("Nobody is connected right now.")
+                        .size(13)
+                        .color(muted()),
+                );
             }
             notices.push(notice(ask.push(choices)));
         }
@@ -1066,7 +1119,7 @@ impl Ui {
             let mut item = column![
                 row![
                     dot(to_iced(offer.owner.color), 10.0),
-                    text(who).size(13).color(MUTED)
+                    text(who).size(13).color(muted())
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -1081,7 +1134,7 @@ impl Ui {
                 item = item.push(
                     text(format!("{} said no thanks.", friend.name))
                         .size(13)
-                        .color(AMBER_INK),
+                        .color(amber_ink()),
                 );
             }
             notices.push(notice(item.push(buttons).spacing(10)));
@@ -1127,7 +1180,7 @@ impl Ui {
                             size_text(transfer.size)
                         ))
                         .size(12)
-                        .color(MUTED),
+                        .color(muted()),
                         button(text("Stop").size(12))
                             .padding([4, 10])
                             .style(secondary_button)
@@ -1154,7 +1207,7 @@ impl Ui {
             .spacing(8)
             .align_y(Alignment::Center);
             if let Outcome::Failed(why) = &finished.outcome {
-                line = line.push(text(format!("({why})")).size(12).color(MUTED));
+                line = line.push(text(format!("({why})")).size(12).color(muted()));
             }
             if let Outcome::Saved(path) = &finished.outcome {
                 line = line.push(space::horizontal()).push(
@@ -1173,7 +1226,7 @@ impl Ui {
                         .padding([8, 14])
                         .style(secondary_button)
                         .on_press(Message::PickFile),
-                    text("or drop one on this window").size(12).color(MUTED),
+                    text("or drop one on this window").size(12).color(muted()),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -1229,7 +1282,7 @@ impl Ui {
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            text(detail).size(14).color(MUTED),
+            text(detail).size(14).color(muted()),
         ]
         .spacing(12);
 
@@ -1295,7 +1348,7 @@ impl Ui {
                     friend.name
                 ))
                 .size(13)
-                .color(MUTED),
+                .color(muted()),
                 row![
                     button(text("Forget").size(14))
                         .padding([7, 12])
@@ -1314,7 +1367,7 @@ impl Ui {
             button(
                 text(format!("Forget {}", friend.name))
                     .size(13)
-                    .color(MUTED),
+                    .color(muted()),
             )
             .padding(0)
             .style(button::text)
@@ -1344,11 +1397,11 @@ impl Ui {
             ],
             Pairing::ShowingCode(code) => column![
                 heading("Your code"),
-                container(text(code).size(30).font(MONO).color(TEXT))
+                container(text(code).size(30).font(MONO).color(text_color()))
                     .padding(18)
                     .center_x(Length::Fill)
                     .style(|_| container::Style {
-                        background: Some(BACKGROUND.into()),
+                        background: Some(background().into()),
                         border: Border {
                             color: iced::Color { a: 0.5, ..PORCH },
                             width: 1.5,
@@ -1358,7 +1411,7 @@ impl Ui {
                     }),
                 text("Read it to your friend: they click a dashed doorway in their Pokey and type it in.")
                     .size(14),
-                text("Waiting for your friend…").size(13).color(MUTED),
+                text("Waiting for your friend…").size(13).color(muted()),
                 row![
                     button(text("Copy code").size(14))
                         .padding([8, 14])
@@ -1377,13 +1430,13 @@ impl Ui {
                     heading(title),
                     text("One of you gets a code, the other types it in. You only do this once.")
                         .size(14)
-                        .color(MUTED),
+                        .color(muted()),
                     button(text("Get a code").size(15).font(BOLD).width(Length::Fill).center())
                         .padding([12, 20])
                         .width(Length::Fill)
                         .style(primary_button)
                         .on_press(Message::GetCode),
-                    row![line(), text("or type theirs").size(13).color(MUTED), line()]
+                    row![line(), text("or type theirs").size(13).color(muted()), line()]
                         .spacing(10)
                         .align_y(Alignment::Center),
                     row![
@@ -1399,23 +1452,23 @@ impl Ui {
                     .spacing(8),
                     text("With their code, they decide where you sit: you end up on the side they picked.")
                         .size(12)
-                        .color(MUTED),
+                        .color(muted()),
                 ];
                 if let Some(name) = self.state.friend_on(edge).map(|f| f.name.clone()) {
                     body = body.push(
                         text(format!("{name} sits there now: move or forget them first."))
                             .size(13)
-                            .color(AMBER_INK),
+                            .color(amber_ink()),
                     );
                 }
                 if let Pairing::Failed(error) = &self.state.pairing {
-                    body = body.push(text(error).size(13).color(RED_INK));
+                    body = body.push(text(error).size(13).color(red_ink()));
                 }
                 if self.state.friends.is_empty() {
                     body
                 } else {
                     body.push(
-                        button(text("Close").size(13).color(MUTED))
+                        button(text("Close").size(13).color(muted()))
                             .padding(0)
                             .style(button::text)
                             .on_press(Message::CloseAdd),
@@ -1459,8 +1512,16 @@ impl Ui {
             swatches,
             text("Your door, your cursor and the windows you lend wear this color on your neighbors' screens.")
                 .size(12)
-                .color(MUTED),
+                .color(muted()),
             space().height(4),
+            setting(
+                toggler(self.state.dark)
+                    .style(switch_style)
+                    .label("Dark mode")
+                    .text_size(14)
+                    .on_toggle(Message::Dark),
+                "Night-blue paper and chalk instead of white paper and ink.",
+            ),
             setting(
                 toggler(self.state.effects)
                     .style(switch_style)
@@ -1542,9 +1603,9 @@ fn tabs<'a>(current: Tab, busy: usize) -> Element<'a, Message> {
             if selected {
                 return button::Style {
                     background: Some(PORCH.into()),
-                    text_color: TEXT,
+                    text_color: INK,
                     border: Border {
-                        color: CARD_BORDER,
+                        color: card_border(),
                         width: 2.0,
                         radius: hand(9.0),
                     },
@@ -1556,14 +1617,14 @@ fn tabs<'a>(current: Tab, busy: usize) -> Element<'a, Message> {
                     if matches!(status, button::Status::Hovered) {
                         iced::Color {
                             a: 0.12,
-                            ..CARD_BORDER
+                            ..card_border()
                         }
                     } else {
                         iced::Color::TRANSPARENT
                     }
                     .into(),
                 ),
-                text_color: MUTED,
+                text_color: muted(),
                 border: Border {
                     radius: hand(9.0),
                     ..Default::default()
@@ -1587,9 +1648,9 @@ fn tabs<'a>(current: Tab, busy: usize) -> Element<'a, Message> {
     )
     .padding(4)
     .style(|_| container::Style {
-        background: Some(CARD.into()),
+        background: Some(card().into()),
         border: Border {
-            color: CARD_BORDER,
+            color: card_border(),
             width: OUTLINE,
             radius: hand(13.0),
         },
@@ -1605,9 +1666,9 @@ fn panel<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
         .padding([16, 20])
         .width(Length::Fill)
         .style(|_| container::Style {
-            background: Some(CARD.into()),
+            background: Some(card().into()),
             border: Border {
-                color: CARD_BORDER,
+                color: card_border(),
                 width: OUTLINE,
                 radius: hand(18.0),
             },
@@ -1623,9 +1684,9 @@ fn notice<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> 
         .padding([14, 16])
         .width(Length::Fill)
         .style(|_| container::Style {
-            background: Some(CARD.into()),
+            background: Some(card().into()),
             border: Border {
-                color: CARD_BORDER,
+                color: card_border(),
                 width: OUTLINE,
                 radius: hand(14.0),
             },
@@ -1651,7 +1712,7 @@ fn setting<'a>(
 ) -> Element<'a, Message> {
     column![
         switch.into(),
-        container(text(what).size(12).color(MUTED)).padding(iced::Padding {
+        container(text(what).size(12).color(muted())).padding(iced::Padding {
             left: 40.0,
             ..Default::default()
         }),
@@ -1681,11 +1742,11 @@ fn friend_status(friend: &FriendState) -> (&'static str, iced::Color) {
     } else if friend.blocked {
         ("Kept out", RED)
     } else if !friend.connected {
-        ("Offline", MUTED)
+        ("Offline", muted())
     } else if friend.door_open {
         ("Door open", PORCH)
     } else {
-        ("Door closed", MUTED)
+        ("Door closed", muted())
     }
 }
 
@@ -1706,16 +1767,16 @@ fn keys_section<'a>() -> Element<'a, Message> {
                 .padding([4, 8])
                 .width(if cfg!(target_os = "macos") { 136 } else { 116 })
                 .style(|_| container::Style {
-                    background: Some(CARD.into()),
+                    background: Some(card().into()),
                     border: Border {
-                        color: CARD_BORDER,
+                        color: card_border(),
                         width: 2.0,
                         radius: hand(7.0),
                     },
                     shadow: drop_shadow(3.0),
                     ..Default::default()
                 }),
-            text(what).size(13).color(MUTED),
+            text(what).size(13).color(muted()),
         ]
         .spacing(12)
         .align_y(Alignment::Center)
@@ -1740,7 +1801,7 @@ fn dot<'a>(color: iced::Color, size: f32) -> Element<'a, Message> {
         .style(move |_| container::Style {
             background: Some(color.into()),
             border: Border {
-                color: CARD_BORDER,
+                color: card_border(),
                 width: 1.5,
                 radius: (size / 2.0).into(),
             },
@@ -1750,12 +1811,12 @@ fn dot<'a>(color: iced::Color, size: f32) -> Element<'a, Message> {
 }
 
 fn pill<'a>(label: &'a str, color: iced::Color) -> Element<'a, Message> {
-    container(text(label).size(12).font(BOLD).color(TEXT))
+    container(text(label).size(12).font(BOLD).color(text_color()))
         .padding([3, 10])
         .style(move |_| container::Style {
             background: Some(iced::Color { a: 0.45, ..color }.into()),
             border: Border {
-                color: CARD_BORDER,
+                color: card_border(),
                 width: 2.0,
                 radius: 999.0.into(),
             },
@@ -1772,7 +1833,7 @@ fn line<'a>() -> Element<'a, Message> {
             background: Some(
                 iced::Color {
                     a: 0.18,
-                    ..CARD_BORDER
+                    ..card_border()
                 }
                 .into(),
             ),
@@ -1795,7 +1856,7 @@ fn swatch<'a>(color: Color, selected: bool) -> Element<'a, Message> {
                 .into(),
             ),
             border: Border {
-                color: CARD_BORDER,
+                color: card_border(),
                 width: if selected { 3.5 } else { 2.0 },
                 radius: 14.0.into(),
             },
@@ -1810,20 +1871,20 @@ fn swatch<'a>(color: Color, selected: bool) -> Element<'a, Message> {
 /// into when pressed.
 fn sticker(fill: iced::Color, status: button::Status) -> button::Style {
     let (face, by) = match status {
-        button::Status::Hovered => (mix(fill, iced::Color::WHITE, 0.55), 7.0),
+        button::Status::Hovered => (mix(fill, background(), 0.55), 7.0),
         button::Status::Pressed => (fill, 1.0),
-        button::Status::Disabled => (CARD, 0.0),
-        button::Status::Active => (CARD, 5.0),
+        button::Status::Disabled => (card(), 0.0),
+        button::Status::Active => (card(), 5.0),
     };
     button::Style {
         background: Some(face.into()),
-        text_color: if matches!(status, button::Status::Disabled) {
-            MUTED
-        } else {
-            TEXT
+        text_color: match status {
+            button::Status::Disabled => muted(),
+            button::Status::Pressed => INK,
+            _ => text_color(),
         },
         border: Border {
-            color: CARD_BORDER,
+            color: card_border(),
             width: OUTLINE,
             radius: hand(12.0),
         },
@@ -1863,7 +1924,7 @@ fn scroll_style(theme: &Theme, status: scrollable::Status) -> scrollable::Style 
         scroller: scrollable::Scroller {
             background: iced::Color {
                 a: if hovered { 0.75 } else { 0.4 },
-                ..CARD_BORDER
+                ..card_border()
             }
             .into(),
             border: Border {
@@ -1886,7 +1947,7 @@ fn switch_style(_: &Theme, status: toggler::Status) -> toggler::Style {
         toggler::Status::Hovered { is_toggled } => (is_toggled, true),
         toggler::Status::Disabled { is_toggled } => (is_toggled, false),
     };
-    let track = if on { ORANGE } else { CARD };
+    let track = if on { ORANGE } else { card() };
     toggler::Style {
         background: (if hovered {
             mix(track, iced::Color::WHITE, 0.2)
@@ -1895,11 +1956,11 @@ fn switch_style(_: &Theme, status: toggler::Status) -> toggler::Style {
         })
         .into(),
         background_border_width: 2.0,
-        background_border_color: CARD_BORDER,
-        foreground: (if on { CARD } else { CARD_BORDER }).into(),
+        background_border_color: card_border(),
+        foreground: (if on { card() } else { card_border() }).into(),
         foreground_border_width: if on { 2.0 } else { 0.0 },
-        foreground_border_color: CARD_BORDER,
-        text_color: Some(TEXT),
+        foreground_border_color: card_border(),
+        text_color: Some(text_color()),
         border_radius: None,
         padding_ratio: 0.12,
     }
@@ -1908,17 +1969,17 @@ fn switch_style(_: &Theme, status: toggler::Status) -> toggler::Style {
 fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
     let base = text_input::default(theme, status);
     text_input::Style {
-        background: CARD.into(),
+        background: card().into(),
         border: Border {
-            color: CARD_BORDER,
+            color: card_border(),
             width: match status {
                 text_input::Status::Focused { .. } => 3.5,
                 _ => OUTLINE,
             },
             radius: hand(12.0),
         },
-        placeholder: MUTED,
-        value: TEXT,
+        placeholder: muted(),
+        value: text_color(),
         selection: PORCH,
         ..base
     }

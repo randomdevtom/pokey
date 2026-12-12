@@ -8,7 +8,7 @@ use iced::{
     window,
 };
 
-use super::{BACKGROUND, CARD, MUTED, Message, TEXT, secondary_button, to_iced};
+use super::{Message, background, card, muted, secondary_button, text_color, to_iced};
 use crate::{
     app::Command,
     config::{Color, Edge},
@@ -143,7 +143,7 @@ impl Proxy {
                 space::horizontal(),
                 text(format!("{} · {}", self.title, self.owner))
                     .size(12)
-                    .color(MUTED),
+                    .color(muted()),
                 space::horizontal(),
                 side(Edge::Right, right),
             ]
@@ -155,8 +155,8 @@ impl Proxy {
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .style(|_| container::Style {
-            background: Some(CARD.into()),
-            text_color: Some(TEXT),
+            background: Some(card().into()),
+            text_color: Some(text_color()),
             ..Default::default()
         });
         let picture: Element<'a, Message> = match &self.frame {
@@ -168,7 +168,7 @@ impl Proxy {
             None => center(
                 text(format!("Waiting for {}'s window…", self.owner))
                     .size(14)
-                    .color(MUTED),
+                    .color(muted()),
             )
             .into(),
         };
@@ -178,7 +178,7 @@ impl Proxy {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style {
-                background: Some(BACKGROUND.into()),
+                background: Some(background().into()),
                 border: Border {
                     color,
                     width: BORDER,

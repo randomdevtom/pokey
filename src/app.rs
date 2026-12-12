@@ -41,6 +41,8 @@ pub struct AppState {
     pub auto_update: bool,
     /// A visitor's gun leaves holes and goes bang on my screen.
     pub effects: bool,
+    /// The Pokey window in dark colors.
+    pub dark: bool,
     /// Pokey starts (hidden) when I log in.
     pub start_at_login: bool,
     /// Why starting at login may not work here, or why turning it on
@@ -267,6 +269,7 @@ pub enum Command {
     SetStartAtLogin(bool),
     /// "Allow effects": gun shots on my screen.
     SetEffects(bool),
+    SetDark(bool),
     /// Pokey window → core: input on a proxy of a neighbor's window; `at` is
     /// the pointer as a fraction of the window.
     BorrowedInput {
@@ -645,6 +648,7 @@ pub async fn run(
             keep_door_open: config.keep_door_open,
             auto_update: !config.auto_update_off,
             effects: !config.effects_off,
+            dark: config.dark,
             start_at_login,
             start_at_login_note: start_at_login_note.clone(),
             me: config.me.clone(),
@@ -722,6 +726,9 @@ pub async fn run(
                 },
                 Some(Command::SetEffects(on)) => {
                     save(&store, &mut config, |c| c.effects_off = !on);
+                }
+                Some(Command::SetDark(on)) => {
+                    save(&store, &mut config, |c| c.dark = on);
                 }
                 Some(Command::SetProfile(profile)) => {
                     let profile = Profile {

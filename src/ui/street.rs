@@ -17,7 +17,7 @@ use iced::{
     window,
 };
 
-use super::{BOLD, CARD_BORDER, MUTED, Message, ORANGE, PORCH, SANS, TEXT};
+use super::{BOLD, Message, ORANGE, PORCH, SANS, card_border, muted, text_color};
 use crate::config::Edge;
 
 /// How tall the street is drawn.
@@ -241,7 +241,7 @@ fn ouch(pokes: usize, me: bool) -> &'static str {
 /// A drawn hand pointing `dir` (1 right, -1 left), fingertip at `tip`.
 fn finger(frame: &mut Frame, tip: Point, dir: f32, sleeve: iced::Color) {
     let at = |x: f32, y: f32| Point::new(tip.x - dir * x, tip.y + y);
-    let ink = Stroke::default().with_color(CARD_BORDER).with_width(2.2);
+    let ink = Stroke::default().with_color(card_border()).with_width(2.2);
     let rect = |x0: f32, x1: f32, y0: f32, y1: f32| {
         Path::new(|p| {
             p.move_to(at(x0, y0));
@@ -350,7 +350,7 @@ fn shade(color: iced::Color, by: f32) -> iced::Color {
 /// `color` washed toward paper as `fade` drops: offline doors look faded,
 /// not see-through.
 fn mix_paper(color: iced::Color, fade: f32) -> iced::Color {
-    let paper = super::CARD;
+    let paper = super::card();
     let t = 1.0 - fade;
     iced::Color {
         r: color.r + (paper.r - color.r) * t,
@@ -480,7 +480,7 @@ impl Street {
                 misfill(frame, &panel, alpha(door.color, fade.max(0.5)));
                 frame.stroke(
                     &panel,
-                    Stroke::default().with_color(CARD_BORDER).with_width(2.0),
+                    Stroke::default().with_color(card_border()).with_width(2.0),
                 );
             } else {
                 misfill(frame, &shape, mix_paper(door.color, fade));
@@ -499,7 +499,7 @@ impl Street {
                     frame.stroke(
                         &panel,
                         Stroke::default()
-                            .with_color(alpha(CARD_BORDER, 0.55))
+                            .with_color(alpha(card_border(), 0.55))
                             .with_width(2.0),
                     );
                 }
@@ -513,14 +513,14 @@ impl Street {
                 frame.fill(&knob, PORCH);
                 frame.stroke(
                     &knob,
-                    Stroke::default().with_color(CARD_BORDER).with_width(1.5),
+                    Stroke::default().with_color(card_border()).with_width(1.5),
                 );
             }
 
             frame.stroke(
                 &shape,
                 Stroke::default()
-                    .with_color(alpha(CARD_BORDER, fade.max(0.6)))
+                    .with_color(alpha(card_border(), fade.max(0.6)))
                     .with_width(3.0),
             );
 
@@ -538,7 +538,7 @@ impl Street {
                         frame.fill(&plank, iced::Color::from_rgb8(0xc9, 0x93, 0x5e));
                         frame.stroke(
                             &plank,
-                            Stroke::default().with_color(CARD_BORDER).with_width(2.0),
+                            Stroke::default().with_color(card_border()).with_width(2.0),
                         );
                     });
                 }
@@ -570,7 +570,7 @@ impl Street {
         frame.fill_text(Text {
             content: fit(&door.name, max),
             position: Point::new(cx, GROUND + 32.0),
-            color: if door.online { TEXT } else { MUTED },
+            color: if door.online { text_color() } else { muted() },
             size: 15.0.into(),
             font: BOLD,
             align_x: alignment::Horizontal::Center.into(),
@@ -596,7 +596,7 @@ impl Street {
         let color = if adding || hovered {
             ORANGE
         } else {
-            alpha(CARD_BORDER, 0.55)
+            alpha(card_border(), 0.55)
         };
         frame.stroke(
             &shape,
@@ -626,7 +626,11 @@ impl Street {
             }
             .into(),
             position: Point::new(cx, GROUND + 32.0),
-            color: if adding || hovered { TEXT } else { MUTED },
+            color: if adding || hovered {
+                text_color()
+            } else {
+                muted()
+            },
             size: 14.0.into(),
             font: SANS,
             align_x: alignment::Horizontal::Center.into(),
@@ -639,7 +643,7 @@ impl Street {
                 if edge == Edge::Left { "left" } else { "right" }
             ),
             position: Point::new(cx, GROUND + 51.0),
-            color: MUTED,
+            color: muted(),
             size: 12.0.into(),
             font: SANS,
             align_x: alignment::Horizontal::Center.into(),
@@ -664,7 +668,7 @@ impl Street {
         });
         frame.stroke(
             &ground,
-            Stroke::default().with_color(CARD_BORDER).with_width(3.0),
+            Stroke::default().with_color(card_border()).with_width(3.0),
         );
         let me_half = door_size(true).width / 2.0 + 10.0;
         let them_half = door_size(false).width / 2.0 + 10.0;
@@ -840,7 +844,7 @@ impl canvas::Program<Message> for Street {
             frame.fill(&arrow, iced::Color::WHITE);
             frame.stroke(
                 &arrow,
-                Stroke::default().with_color(CARD_BORDER).with_width(2.0),
+                Stroke::default().with_color(card_border()).with_width(2.0),
             );
         }
         vec![frame.into_geometry()]
@@ -887,7 +891,7 @@ mod tests {
             online,
             boarded: false,
             status: String::new(),
-            status_color: MUTED,
+            status_color: muted(),
         }
     }
 

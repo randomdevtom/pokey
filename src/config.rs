@@ -201,6 +201,8 @@ pub struct Config {
     pub auto_update_off: bool,
     /// Turns off gun effects (bullet holes, bangs) on my screen.
     pub effects_off: bool,
+    /// The Pokey window in dark colors.
+    pub dark: bool,
 }
 
 impl Config {
