@@ -88,9 +88,9 @@ echo "Installed Pokey to $BIN_DIR/pokey"
 if [ -n "$was_running" ]; then
     if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
         if command -v setsid >/dev/null 2>&1; then
-            setsid -f "$BIN_DIR/pokey" --hidden >/dev/null 2>&1 </dev/null
+            setsid -f "$BIN_DIR/pokey" --hidden --replace >/dev/null 2>&1 </dev/null
         else
-            nohup "$BIN_DIR/pokey" --hidden >/dev/null 2>&1 </dev/null &
+            nohup "$BIN_DIR/pokey" --hidden --replace >/dev/null 2>&1 </dev/null &
         fi
         echo "Restarted Pokey with the new version."
         exit 0
