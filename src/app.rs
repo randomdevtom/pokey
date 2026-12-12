@@ -18,7 +18,7 @@ use crate::{
     lend::{self, Lender, LenderEvent},
     link::{self, AbortOnDrop, Doorman, FriendTarget, LinkEvent, Local},
     pairing,
-    protocol::{Input, Message, Outbox, PROTOCOL_VERSION},
+    protocol::{Input, Message, Outbox, PROTOCOL_VERSION, Person},
     visit::{
         Emulator,
         bubble::Streamer,
@@ -208,6 +208,8 @@ pub struct FriendState {
     pub mismatch: Option<u16>,
     /// Kept out: my door stays closed to them alone.
     pub blocked: bool,
+    /// Who sits past them in the row, nearest first.
+    pub beyond: Vec<Person>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -349,6 +351,7 @@ impl Links {
             profile: profile.clone(),
             edge: friend.edge,
             edge_moves: 0,
+            beyond: Vec::new(),
         });
         let (out, out_rx) = mpsc::channel(1024);
         let (tx, mut rx) = mpsc::channel(256);
@@ -638,6 +641,16 @@ pub async fn run(
             borrowed: borrowed.count(),
             files: files_state.borrow().clone(),
         });
+        // Each neighbor hears who sits past me on the other side.
+        let my_id = *links.endpoint.id().as_bytes();
+        for n in &neighbors {
+            let beyond = row_beyond(&neighbors, n, my_id);
+            n.local.send_if_modified(|l| {
+                let changed = l.beyond != beyond;
+                l.beyond = beyond;
+                changed
+            });
+        }
         file_neighbors.send_if_modified(|n| {
             replace(
                 n,
@@ -947,6 +960,10 @@ pub async fn run(
                         info!("{}'s door {}", live.name, if open { "opened" } else { "closed" });
                         live.door_open = open;
                     }
+                    LinkEvent::FriendBeyond { people } => {
+                        live.beyond = people;
+                        live.beyond.truncate(MAX_BEYOND);
+                    }
                     LinkEvent::FriendProfile { name, color } => {
                         save_friend_profile(&store, &mut config, id, live, name, color);
                     }
@@ -968,6 +985,7 @@ pub async fn run(
                     LinkEvent::Disconnected => {
                         live.connected = false;
                         live.door_open = false;
+                        live.beyond.clear();
                     }
                 }
             }
@@ -1080,6 +1098,40 @@ async fn sync_neighbors(
     for edge in gone {
         parts.neighbor_gone(edge, borrowed).await;
     }
+}
+
+/// How far past my neighbors the row is shown.
+const MAX_BEYOND: usize = 6;
+
+/// Who sits past me, seen from `to`: my neighbor on the other side and
+/// whoever sits past them, nearest first, stopping where the row loops
+/// back to `to` or me.
+fn row_beyond(neighbors: &[Neighbor], to: &Neighbor, me: [u8; 32]) -> Vec<Person> {
+    let Some(other) = neighbors
+        .iter()
+        .find(|n| n.state.edge == to.state.edge.mirror() && n.state.connected)
+    else {
+        return Vec::new();
+    };
+    let stop = |id: &[u8; 32]| *id == *to.id.as_bytes() || *id == me;
+    if stop(other.id.as_bytes()) {
+        return Vec::new();
+    }
+    let mut people = vec![Person {
+        id: *other.id.as_bytes(),
+        name: other.state.name.clone(),
+        color: other.state.color,
+    }];
+    people.extend(
+        other
+            .state
+            .beyond
+            .iter()
+            .take_while(|p| !stop(&p.id))
+            .cloned(),
+    );
+    people.truncate(MAX_BEYOND);
+    people
 }
 
 fn colors_for(config: &Config, neighbors: &[Neighbor]) -> Colors {
@@ -1634,5 +1686,6 @@ fn friend_state(friend: &Friend) -> FriendState {
         door_open: false,
         mismatch: None,
         blocked: friend.blocked,
+        beyond: Vec::new(),
     }
 }

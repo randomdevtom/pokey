@@ -727,6 +727,46 @@ impl Ui {
         .spacing(6)
         .align_y(Alignment::Center);
         let mut body = column![section_title("Your row"), strip].spacing(12);
+        // Past my neighbors: the rest of the row, end to end.
+        let left = self.state.friend_on(Edge::Left);
+        let right = self.state.friend_on(Edge::Right);
+        let past_left = left.map(|f| f.beyond.as_slice()).unwrap_or_default();
+        let past_right = right.map(|f| f.beyond.as_slice()).unwrap_or_default();
+        if !past_left.is_empty() || !past_right.is_empty() {
+            let chip = |name: String, color: Color, me: bool| -> Element<'_, Message> {
+                row![
+                    dot(to_iced(color), 8.0),
+                    text(name)
+                        .size(12)
+                        .color(if me { ORANGE } else { TEXT })
+                        .font(if me { BOLD } else { Font::DEFAULT }),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .into()
+            };
+            let mut whole = row![text("Whole row:").size(12).color(MUTED)]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            for p in past_left.iter().rev() {
+                whole = whole.push(chip(p.name.clone(), p.color, false));
+            }
+            if let Some(f) = left {
+                whole = whole.push(chip(f.name.clone(), f.color, false));
+            }
+            whole = whole.push(chip("You".into(), self.state.me.color, true));
+            if let Some(f) = right {
+                whole = whole.push(chip(f.name.clone(), f.color, false));
+            }
+            for p in past_right {
+                whole = whole.push(chip(p.name.clone(), p.color, false));
+            }
+            body = body.push(
+                scrollable(whole).direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(4).scroller_width(4),
+                )),
+            );
+        }
         // Someone paired above or below (from before the row): still shown.
         for friend in self
             .state

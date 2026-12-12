@@ -3,7 +3,8 @@
 //! Both sides get a throwaway config directory and a local-only endpoint, and
 //! are paired with each other without a code. The fake friend opens its door
 //! right away and then toggles it every [`TOGGLE_EVERY`], so the real side
-//! sees changes.
+//! sees changes. Past the fake friend sits a fake neighbor of theirs, door
+//! always open, so there is a row to walk down.
 
 use std::time::Duration;
 
@@ -33,6 +34,12 @@ const WALK_IN: u32 = 60;
 const CIRCLE: u32 = 240;
 const WALK_OUT: u32 = 80;
 const FAKE_NAME: &str = "Fake Friend";
+const NEIGHBOR_NAME: &str = "Fake Neighbor";
+const NEIGHBOR_COLOR: Color = Color {
+    r: 0x30,
+    g: 0xa4,
+    b: 0x6c,
+};
 const FAKE_COLOR: Color = Color {
     r: 0x3f,
     g: 0xa9,
@@ -55,9 +62,12 @@ pub async fn start() -> Result<FakeFriend> {
     let dir = tempfile::Builder::new().prefix("pokey-fake-").tempdir()?;
     let real_store = Store::at(dir.path().join("me"));
     let fake_store = Store::at(dir.path().join("fake"));
+    let neighbor_store = Store::at(dir.path().join("neighbor"));
 
     let (real_endpoint, real_addr) = bind_local_endpoint(real_store.secret_key()?).await?;
     let (fake_endpoint, fake_addr) = bind_local_endpoint(fake_store.secret_key()?).await?;
+    let (neighbor_endpoint, neighbor_addr) =
+        bind_local_endpoint(neighbor_store.secret_key()?).await?;
 
     real_store.save_config(&Config {
         friends: vec![Friend {
@@ -74,15 +84,61 @@ pub async fn start() -> Result<FakeFriend> {
             name: FAKE_NAME.into(),
             color: FAKE_COLOR,
         },
+        friends: vec![
+            Friend {
+                id: real_endpoint.id(),
+                name: Profile::default().name,
+                color: Color::DEFAULT,
+                edge: Edge::Left,
+                blocked: false,
+            },
+            Friend {
+                id: neighbor_endpoint.id(),
+                name: NEIGHBOR_NAME.into(),
+                color: NEIGHBOR_COLOR,
+                edge: Edge::Right,
+                blocked: false,
+            },
+        ],
+        ..Config::default()
+    })?;
+    neighbor_store.save_config(&Config {
+        me: Profile {
+            name: NEIGHBOR_NAME.into(),
+            color: NEIGHBOR_COLOR,
+        },
         friends: vec![Friend {
-            id: real_endpoint.id(),
-            name: Profile::default().name,
-            color: Color::DEFAULT,
+            id: fake_endpoint.id(),
+            name: FAKE_NAME.into(),
+            color: FAKE_COLOR,
             edge: Edge::Left,
             blocked: false,
         }],
+        door_open: true,
+        keep_door_open: true,
         ..Config::default()
     })?;
+    let fake_endpoint_for_neighbor = fake_addr.clone();
+    let (neighbor_commands, neighbor_commands_rx) = mpsc::unbounded_channel();
+    let (neighbor_state, _) = watch::channel(AppState::default());
+    let neighbor = tokio::spawn(
+        async move {
+            let _keep = neighbor_commands;
+            if let Err(e) = app::run(
+                neighbor_endpoint,
+                neighbor_store,
+                vec![fake_endpoint_for_neighbor],
+                Visiting::fake(GuestKind::Off),
+                neighbor_commands_rx,
+                neighbor_state,
+            )
+            .await
+            {
+                tracing::warn!("fake neighbor stopped: {e:#}");
+            }
+        }
+        .instrument(info_span!("fake-neighbor")),
+    );
 
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
     let (state_tx, state_rx) = watch::channel(AppState::default());
@@ -91,7 +147,7 @@ pub async fn start() -> Result<FakeFriend> {
             if let Err(e) = app::run(
                 fake_endpoint,
                 fake_store,
-                vec![real_addr],
+                vec![real_addr, neighbor_addr],
                 Visiting::fake(GuestKind::Scripted),
                 commands_rx,
                 state_tx,
@@ -110,7 +166,7 @@ pub async fn start() -> Result<FakeFriend> {
         endpoint: real_endpoint,
         store: real_store,
         friend_addr: fake_addr,
-        _tasks: vec![AbortOnDrop(app), AbortOnDrop(script)],
+        _tasks: vec![AbortOnDrop(app), AbortOnDrop(script), AbortOnDrop(neighbor)],
         _dir: dir,
     })
 }
@@ -163,7 +219,10 @@ async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Rece
                     let note = std::env::temp_dir().join("hello-from-fake-friend.txt");
                     if std::fs::write(&note, "Hi! This file came from the fake friend.\n").is_ok() {
                         info!("fake friend offers you a file");
-                        let _ = commands.send(Command::SendFile { path: note, to: None });
+                        let _ = commands.send(Command::SendFile {
+                            path: note,
+                            to: Some(Edge::Left),
+                        });
                     }
                 }
                 let now = tokio::time::Instant::now();
@@ -214,7 +273,10 @@ pub async fn visit_script(
                 }
             }
             _ = every.tick() => {
-                let Some(edge) = permit.borrow().first().copied() else { continue };
+                // Their visits are to you (on their left).
+                let Some(edge) = permit.borrow().iter().copied().find(|e| *e == Edge::Left) else {
+                    continue;
+                };
                 info!("fake friend visits your screen");
                 visiting.send_replace(true);
                 let _ = out.send((edge, Message::Enter { along: 0.4 })).await;

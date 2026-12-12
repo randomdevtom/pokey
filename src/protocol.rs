@@ -13,7 +13,7 @@ use crate::config::{Color, Edge, Profile};
 pub const ALPN: &[u8] = b"pokey/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 1 << 20;
@@ -112,6 +112,18 @@ pub enum Message {
     FileCancel { id: u32 },
     /// Receiver → sender: stop sending it.
     FileStop { id: u32 },
+    /// The people past me in the row, on my side away from you, nearest
+    /// first (so you can show the whole row).
+    Beyond { people: Vec<Person> },
+}
+
+/// Someone in the row, as a neighbor describes them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Person {
+    /// Their computer's id: spots a row that loops back on itself.
+    pub id: [u8; 32],
+    pub name: String,
+    pub color: Color,
 }
 
 /// Input forwarded from the visitor. Keys and buttons are Linux evdev codes
@@ -276,6 +288,13 @@ mod tests {
             Message::FileDone { id: 2 },
             Message::FileCancel { id: 2 },
             Message::FileStop { id: 2 },
+            Message::Beyond {
+                people: vec![Person {
+                    id: [7; 32],
+                    name: "Lee".into(),
+                    color: Color::DEFAULT,
+                }],
+            },
             Message::Bubble {
                 along: 0.25,
                 cursor: (0.5, 0.4),

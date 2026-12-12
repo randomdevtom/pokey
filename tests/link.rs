@@ -39,6 +39,7 @@ fn local(name: &str, door_open: bool) -> Local {
         profile: profile(name),
         edge: Edge::Right,
         edge_moves: 0,
+        beyond: Vec::new(),
     }
 }
 
@@ -913,4 +914,71 @@ async fn an_empty_file_makes_it_through_the_row() {
             .len(),
         0
     );
+}
+
+/// Four apps in a row, A | B | C | D.
+async fn four_in_a_row(dir: &std::path::Path) -> Vec<RowApp> {
+    let names = ["A", "B", "C", "D"];
+    let mut endpoints = Vec::new();
+    for n in names {
+        endpoints.push(
+            bind_local_endpoint(Store::at(dir.join(n)).secret_key().unwrap())
+                .await
+                .unwrap(),
+        );
+    }
+    let addrs: Vec<_> = endpoints.iter().map(|(_, addr)| addr.clone()).collect();
+    let mut apps = Vec::new();
+    for (i, n) in names.iter().enumerate() {
+        let mut neighbors = Vec::new();
+        if i > 0 {
+            neighbors.push((&endpoints[i - 1].0, Edge::Left));
+        }
+        if i + 1 < names.len() {
+            neighbors.push((&endpoints[i + 1].0, Edge::Right));
+        }
+        let store = row_store(&dir.join(n), n, &neighbors);
+        let (command, cmd_rx) = mpsc::unbounded_channel();
+        let (state_tx, state) = watch::channel(AppState::default());
+        tokio::spawn(app::run(
+            endpoints[i].0.clone(),
+            store,
+            addrs.clone(),
+            Visiting::fake(GuestKind::Off),
+            cmd_rx,
+            state_tx,
+        ));
+        apps.push(RowApp { command, state });
+    }
+    apps
+}
+
+#[tokio::test]
+async fn everyone_sees_the_whole_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut apps = four_in_a_row(dir.path()).await;
+    let names = |people: &[pokey::protocol::Person]| -> Vec<String> {
+        people.iter().map(|p| p.name.clone()).collect()
+    };
+    // A sees B, and past B: C, then D.
+    wait_for(&mut apps[0].state, "A to see the row", |s| {
+        s.friend_on(Edge::Right)
+            .is_some_and(|f| names(&f.beyond) == ["C", "D"])
+    })
+    .await;
+    // C sees B with A past them, and D with nobody past.
+    wait_for(&mut apps[2].state, "C to see the row", |s| {
+        s.friend_on(Edge::Left)
+            .is_some_and(|f| names(&f.beyond) == ["A"])
+            && s.friend_on(Edge::Right)
+                .is_some_and(|f| f.beyond.is_empty())
+    })
+    .await;
+    // D leaves: A no longer sees them.
+    apps[3].command.send(Command::Quit).unwrap();
+    wait_for(&mut apps[0].state, "A to see D gone", |s| {
+        s.friend_on(Edge::Right)
+            .is_some_and(|f| names(&f.beyond) == ["C"])
+    })
+    .await;
 }
