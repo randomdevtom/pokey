@@ -326,10 +326,19 @@ mod platform {
         use std::io::Write;
 
         use anyhow::Context;
-        let mut pipe = std::fs::OpenOptions::new()
-            .write(true)
-            .open(name)
-            .context("Pokey is not running")?;
+        // ERROR_PIPE_BUSY: between two clients the server is still making
+        // the next instance; it's there in a moment.
+        const PIPE_BUSY: i32 = 231;
+        let mut tries = 0;
+        let mut pipe = loop {
+            match std::fs::OpenOptions::new().write(true).open(name) {
+                Err(e) if e.raw_os_error() == Some(PIPE_BUSY) && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => break other.context("Pokey is not running")?,
+            }
+        };
         pipe.write_all(format!("{command}\n").as_bytes())?;
         Ok(())
     }
