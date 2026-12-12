@@ -199,6 +199,9 @@ enum Message {
     },
     SendDropped(Edge),
     ForgetDropped,
+    /// Closing the window without a tray: minimize instead.
+    CloseRequested(window::Id),
+    QuitPokey,
     PickFile,
     Picked(Option<std::path::PathBuf>),
     SetBlocked {
@@ -331,7 +334,7 @@ impl Ui {
                 if let Some(id) = self.window {
                     return window::gain_focus(id);
                 }
-                let (id, open) = window::open(window_settings());
+                let (id, open) = window::open(window_settings(self.has_tray));
                 self.window = Some(id);
                 return open.map(|_| Message::WindowOpened);
             }
@@ -381,6 +384,13 @@ impl Ui {
                     }
                 }
             }
+            Message::CloseRequested(id) => {
+                if self.window == Some(id) {
+                    return window::minimize(id, true);
+                }
+                return window::close(id);
+            }
+            Message::QuitPokey => self.send(Command::Quit),
             Message::WindowClosed(id) => {
                 if let Some(proxy) = self.proxies.remove(&id) {
                     self.proxy_windows.remove(&proxy.id);
@@ -452,6 +462,7 @@ impl Ui {
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
             window::close_events().map(Message::WindowClosed),
+            window::close_requests().map(Message::CloseRequested),
             event::listen_with(|event, _status, window| match event {
                 Event::Mouse(_)
                 | Event::Keyboard(_)
@@ -520,7 +531,16 @@ impl Ui {
             };
             return proxy.view(open(Edge::Left), open(Edge::Right));
         }
-        let mut content = column![header(), self.row_card()]
+        let mut top = row![header()].align_y(Alignment::Center);
+        if !self.has_tray {
+            top = top.push(space::horizontal()).push(
+                button(text("Quit Pokey").size(13))
+                    .padding([6, 12])
+                    .style(secondary_button)
+                    .on_press(Message::QuitPokey),
+            );
+        }
+        let mut content = column![top, self.row_card()]
             .spacing(16)
             .padding(24)
             .max_width(600);
@@ -1264,12 +1284,15 @@ impl Ui {
     }
 }
 
-fn window_settings() -> window::Settings {
+/// The Pokey window. Without a tray to come back to, closing it only
+/// minimizes it (Pokey must keep running for your neighbors).
+fn window_settings(has_tray: bool) -> window::Settings {
     #[allow(unused_mut)]
     let mut settings = window::Settings {
         size: iced::Size::new(480.0, 760.0),
         min_size: Some(iced::Size::new(380.0, 480.0)),
         icon: logo(),
+        exit_on_close_request: has_tray,
         ..Default::default()
     };
     #[cfg(target_os = "linux")]
