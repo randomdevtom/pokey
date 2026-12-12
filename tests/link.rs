@@ -767,6 +767,11 @@ async fn a_file_is_passed_down_the_row_and_comes_back_when_refused() {
         dir.path().join("b-files").read_dir().is_err(),
         "B kept nothing"
     );
+    wait_for(&mut b.state, "B done passing it", |s| {
+        s.files.transfers.is_empty()
+            && s.files.recent.first().map(|f| &f.outcome) == Some(&Outcome::Sent)
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -855,4 +860,57 @@ async fn a_blocked_neighbor_is_kept_out_but_the_other_is_not() {
         s.friend_on(Edge::Left).is_some_and(|f| !f.blocked)
     })
     .await;
+}
+
+#[tokio::test]
+async fn an_empty_file_makes_it_through_the_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, mut b, mut c) = lending_row(dir.path()).await;
+    let path = dir.path().join("empty");
+    std::fs::write(&path, "").unwrap();
+    a.command
+        .send(Command::SendFile {
+            path,
+            to: Some(Edge::Right),
+        })
+        .unwrap();
+    wait_for(&mut b.state, "B to get the offer", |s| {
+        s.files.offers.len() == 1
+    })
+    .await;
+    let id = b.state.borrow().files.offers[0].id;
+    b.command
+        .send(Command::PassFile {
+            id,
+            to: Edge::Right,
+        })
+        .unwrap();
+    wait_for(&mut c.state, "C to get the offer", |s| {
+        s.files.offers.len() == 1
+    })
+    .await;
+    let id = c.state.borrow().files.offers[0].id;
+    c.command.send(Command::AcceptFile(id)).unwrap();
+    wait_for(&mut c.state, "C to save it", |s| {
+        matches!(
+            s.files.recent.first().map(|f| &f.outcome),
+            Some(Outcome::Saved(_))
+        )
+    })
+    .await;
+    wait_for(&mut b.state, "B done passing it", |s| {
+        s.files.transfers.is_empty()
+    })
+    .await;
+    let mut a_state = a.state.clone();
+    wait_for(&mut a_state, "A to see it sent", |s| {
+        s.files.recent.first().map(|f| &f.outcome) == Some(&Outcome::Sent)
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(dir.path().join("c-files").join("empty"))
+            .unwrap()
+            .len(),
+        0
+    );
 }

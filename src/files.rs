@@ -570,6 +570,20 @@ impl Files {
                         },
                     )
                     .await;
+                    let size = self
+                        .state
+                        .borrow()
+                        .transfers
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.size);
+                    if size.is_some_and(|size| received >= size) {
+                        // It's on their disk: my part is done.
+                        self.outgoing.remove(&id);
+                        self.incoming.remove(&(back, remote));
+                        let name = self.transfer_name(id);
+                        self.finish(id, name, Outcome::Sent);
+                    }
                 }
                 _ => {}
             },
@@ -904,6 +918,16 @@ async fn write_file(
         drop(file);
         let path = free_path(&dir, &name);
         tokio::fs::rename(&part, &path).await?;
+        // Once more, for empty files (which had no chunks to acknowledge).
+        let _ = out
+            .send((
+                from,
+                Message::FileAck {
+                    id: remote,
+                    received,
+                },
+            ))
+            .await;
         Ok(path)
     }
     .await;
