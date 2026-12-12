@@ -144,6 +144,8 @@ enum Outgoing {
     Own {
         to: Edge,
         path: PathBuf,
+        /// The size offered: exactly this much is sent.
+        size: u64,
         acked: watch::Sender<u64>,
         task: Option<AbortOnDrop<()>>,
     },
@@ -310,6 +312,7 @@ impl Files {
             Outgoing::Own {
                 to,
                 path: path.to_path_buf(),
+                size: meta.len(),
                 acked,
                 task: None,
             },
@@ -615,6 +618,7 @@ impl Files {
             Some(Outgoing::Own {
                 to,
                 path,
+                size,
                 acked,
                 task,
             }) if *to == from => {
@@ -630,7 +634,7 @@ impl Files {
                     send_file(
                         id,
                         *to,
-                        path.clone(),
+                        (path.clone(), *size),
                         acked.subscribe(),
                         self.out.clone(),
                         self.progress_tx.clone(),
@@ -809,7 +813,7 @@ impl Files {
 async fn send_file(
     id: u32,
     to: Edge,
-    path: PathBuf,
+    (path, size): (PathBuf, u64),
     mut acked: watch::Receiver<u64>,
     out: Outbox,
     progress: mpsc::UnboundedSender<Progress>,
@@ -828,10 +832,14 @@ async fn send_file(
                     bytes: *acked.borrow(),
                 });
             }
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
+            // The size offered, no more: a file that grows meanwhile (a
+            // log) is sent as it was.
+            let left = (size - sent).min(CHUNK as u64) as usize;
+            if left == 0 {
                 break;
             }
+            let n = file.read(&mut buf[..left]).await?;
+            anyhow::ensure!(n > 0, "{} got shorter while sending", path.display());
             sent += n as u64;
             out.send((
                 to,

@@ -700,6 +700,43 @@ async fn a_file_is_offered_accepted_and_saved() {
 }
 
 #[tokio::test]
+async fn a_file_that_grows_after_the_offer_is_sent_as_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, mut b, _c) = lending_row(dir.path()).await;
+    let content = some_bytes(100_000);
+    let path = dir.path().join("pokey.log");
+    std::fs::write(&path, &content).unwrap();
+    a.command
+        .send(Command::SendFile {
+            path: path.clone(),
+            to: None,
+        })
+        .unwrap();
+    wait_for(&mut b.state, "B to get the offer", |s| {
+        s.files.offers.len() == 1
+    })
+    .await;
+    // The log keeps growing before B says yes.
+    let mut more = content.clone();
+    more.extend(some_bytes(50_000));
+    std::fs::write(&path, &more).unwrap();
+
+    let offer = b.state.borrow().files.offers[0].clone();
+    b.command.send(Command::AcceptFile(offer.id)).unwrap();
+    wait_for(&mut b.state, "B to save it", |s| {
+        matches!(
+            s.files.recent.first().map(|f| &f.outcome),
+            Some(Outcome::Saved(_) | Outcome::Failed(_))
+        )
+    })
+    .await;
+    let outcome = b.state.borrow().files.recent[0].outcome.clone();
+    assert!(matches!(outcome, Outcome::Saved(_)), "{outcome:?}");
+    let saved = dir.path().join("b-files").join("pokey.log");
+    assert_eq!(std::fs::read(&saved).unwrap(), content);
+}
+
+#[tokio::test]
 async fn a_file_is_passed_down_the_row_and_comes_back_when_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (a, mut b, mut c) = lending_row(dir.path()).await;

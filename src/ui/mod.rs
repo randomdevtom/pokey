@@ -1258,7 +1258,7 @@ impl Ui {
                 name_row,
                 text("Color").size(13).color(MUTED),
                 swatches,
-                text("Your cursor and the windows you lend show up in this color on your friend's screen.")
+                text("Your cursor and the windows you lend show up in this color on your neighbors' screens.")
                     .size(12)
                     .color(MUTED),
                 toggler(self.state.effects)
@@ -1275,7 +1275,7 @@ impl Ui {
                     ))
                     .text_size(14)
                     .on_toggle(Message::AutoUpdate),
-                text("New versions install in the background and Pokey restarts into them when nothing is going on. You and your friend need the same version.")
+                text("New versions install in the background and Pokey restarts into them when nothing is going on. Everyone in the row needs the same version (Pokey catches up within minutes when a neighbor is newer).")
                     .size(12)
                     .color(MUTED),
             ]
