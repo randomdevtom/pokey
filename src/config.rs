@@ -130,6 +130,37 @@ pub struct Profile {
     pub color: Color,
 }
 
+/// The longest name shown: longer ones are cut.
+pub const MAX_NAME: usize = 32;
+
+/// A name as Pokey shows it: no control characters or line breaks, no
+/// surrounding spaces, at most [`MAX_NAME`] characters. Applied to my own
+/// name and to every name a neighbor sends.
+pub fn tidy_name(name: &str) -> String {
+    let tidy = tidy_text(name, MAX_NAME);
+    if tidy.is_empty() {
+        "Someone".into()
+    } else {
+        tidy
+    }
+}
+
+/// Text from a neighbor (a window's title), made safe to show: no control
+/// characters, at most `max` characters.
+pub fn tidy_text(text: &str, max: usize) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned
+        .trim()
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
 impl Default for Profile {
     fn default() -> Self {
         let name = std::env::var("USER")
@@ -330,6 +361,18 @@ mod endpoint_id_string {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn names_are_tidied() {
+        assert_eq!(super::tidy_name("  Sam\n\u{7}  "), "Sam");
+        assert_eq!(super::tidy_name("\n\t"), "Someone");
+        assert_eq!(
+            super::tidy_name(&"x".repeat(1000)).chars().count(),
+            super::MAX_NAME
+        );
+        assert_eq!(super::tidy_name("Zoë 🐧"), "Zoë 🐧");
+        assert_eq!(super::tidy_text("a\u{1b}[31mb", 10), "a [31mb");
+    }
+
     use super::*;
 
     #[test]

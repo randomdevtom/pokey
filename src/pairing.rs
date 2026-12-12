@@ -167,7 +167,7 @@ fn friend_from(theirs: Offer, my_id: EndpointId, edge: Edge) -> Result<Friend> {
     }
     Ok(Friend {
         id,
-        name: theirs.name,
+        name: crate::config::tidy_name(&theirs.name),
         color: theirs.color,
         edge,
         blocked: false,

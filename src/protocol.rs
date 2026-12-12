@@ -196,7 +196,68 @@ pub async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option
     }
     let mut payload = vec![0; len as usize];
     reader.read_exact(&mut payload).await?;
-    Ok(Some(postcard::from_bytes(&payload)?))
+    Ok(Some(tidy(postcard::from_bytes(&payload)?)))
+}
+
+/// Names and titles as they will be shown (see [`crate::config::tidy_name`]):
+/// whatever a neighbor sends, nothing reaches the screen unchecked.
+fn tidy(message: Message) -> Message {
+    use crate::config::{tidy_name, tidy_text};
+    let profile = |by: Option<Profile>| {
+        by.map(|p| Profile {
+            name: tidy_name(&p.name),
+            color: p.color,
+        })
+    };
+    match message {
+        Message::Hello {
+            version,
+            name,
+            color,
+            door_open,
+        } => Message::Hello {
+            version,
+            name: tidy_name(&name),
+            color,
+            door_open,
+        },
+        Message::Profile { name, color } => Message::Profile {
+            name: tidy_name(&name),
+            color,
+        },
+        Message::Relayed { name, color } => Message::Relayed {
+            name: tidy_name(&name),
+            color,
+        },
+        Message::Lend {
+            id,
+            title,
+            size,
+            by,
+        } => Message::Lend {
+            id,
+            title: tidy_text(&title, 200),
+            size,
+            by: profile(by),
+        },
+        Message::FileOffer { id, name, size, by } => Message::FileOffer {
+            id,
+            name,
+            size,
+            by: profile(by),
+        },
+        Message::Beyond { people } => Message::Beyond {
+            people: people
+                .into_iter()
+                .take(16)
+                .map(|p| Person {
+                    name: tidy_name(&p.name),
+                    ..p
+                })
+                .collect(),
+        },
+        other => other,
+    }
 }
 
 #[cfg(test)]

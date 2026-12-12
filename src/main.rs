@@ -594,7 +594,7 @@ async fn join(code: &str, profile: ProfileArgs) -> Result<()> {
 fn apply_profile(store: &Store, args: ProfileArgs) -> Result<Profile> {
     let config = store.update(|c| {
         if let Some(name) = args.name {
-            c.me.name = name;
+            c.me.name = pokey::config::tidy_name(&name);
         }
         if let Some(color) = args.color {
             c.me.color = color;

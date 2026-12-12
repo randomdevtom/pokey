@@ -702,6 +702,10 @@ pub async fn run(
                     save(&store, &mut config, |c| c.effects_off = !on);
                 }
                 Some(Command::SetProfile(profile)) => {
+                    let profile = Profile {
+                        name: crate::config::tidy_name(&profile.name),
+                        color: profile.color,
+                    };
                     for n in &neighbors {
                         n.local.send_modify(|l| l.profile = profile.clone());
                     }
