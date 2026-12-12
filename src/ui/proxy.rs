@@ -350,10 +350,13 @@ impl Proxy {
 }
 
 /// The window size that shows a picture of `size`.
+/// The proxy window around a lent window of `size`. Capped: the size comes
+/// from the neighbor, and a window bigger than any screen helps nobody.
 fn outer(size: (u32, u32)) -> Size {
+    const MAX: (u32, u32) = (7680, 4320);
     Size::new(
-        size.0 as f32 + 2.0 * BORDER,
-        size.1 as f32 + 2.0 * BORDER + BAR,
+        size.0.clamp(1, MAX.0) as f32 + 2.0 * BORDER,
+        size.1.clamp(1, MAX.1) as f32 + 2.0 * BORDER + BAR,
     )
 }
 

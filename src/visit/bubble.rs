@@ -200,9 +200,19 @@ pub fn encode(image: &Image) -> Result<Vec<u8>> {
     Ok(jpeg)
 }
 
+/// The largest frame a neighbor may send (lent windows are scaled to 1600
+/// wide): a few kilobytes of JPEG can claim any size, and decoding a huge one
+/// would take gigabytes.
+const MAX_DECODED: usize = 4096;
+
 pub fn decode(jpeg: &[u8]) -> Result<Image> {
-    let mut decoder =
-        zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(jpeg));
+    let options = zune_jpeg::zune_core::options::DecoderOptions::default()
+        .set_max_width(MAX_DECODED)
+        .set_max_height(MAX_DECODED);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(
+        zune_jpeg::zune_core::bytestream::ZCursor::new(jpeg),
+        options,
+    );
     let rgb = decoder.decode().context("bad bubble frame")?;
     let info = decoder.info().context("bad bubble frame")?;
     let (width, height) = (info.width as u32, info.height as u32);
@@ -217,6 +227,24 @@ pub fn decode(jpeg: &[u8]) -> Result<Image> {
 mod tests {
     use super::*;
     use crate::visit::screen::FakeScreen;
+
+    #[test]
+    fn a_frame_claiming_to_be_huge_is_refused() {
+        let image = Image {
+            width: 8,
+            height: 8,
+            rgb: vec![128; 8 * 8 * 3],
+        };
+        let mut jpeg = encode(&image).unwrap();
+        // The size sits in the start-of-frame marker: height, then width.
+        let sof = jpeg
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("baseline JPEG");
+        jpeg[sof + 5..sof + 9].copy_from_slice(&[0x9C, 0x40, 0x9C, 0x40]); // 40000 x 40000
+        let err = format!("{:#}", decode(&jpeg).unwrap_err());
+        assert!(err.contains("40000"), "{err}");
+    }
 
     const SCREEN: Rect = Rect {
         x: 0.0,

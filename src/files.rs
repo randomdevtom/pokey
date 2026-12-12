@@ -825,7 +825,7 @@ async fn send_file(
         let mut sent = 0u64;
         let mut buf = vec![0u8; CHUNK];
         loop {
-            while sent - *acked.borrow_and_update() >= WINDOW {
+            while sent.saturating_sub(*acked.borrow_and_update()) >= WINDOW {
                 acked.changed().await.context("stopped")?;
                 let _ = progress.send(Progress::Sent {
                     id,
