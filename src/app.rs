@@ -55,6 +55,9 @@ pub struct AppState {
     pub lending: usize,
     /// How many of my neighbors' windows are on mine.
     pub borrowed: usize,
+    /// Windows and visitors going through me, from one neighbor to the
+    /// other.
+    pub passing: usize,
     /// Files offered to me, on their way, and just done.
     pub files: FilesState,
 }
@@ -639,6 +642,7 @@ pub async fn run(
             flicked: *flicked.borrow(),
             lending: *lending_now.borrow(),
             borrowed: borrowed.count(),
+            passing: borrowed.passed.len() + usize::from(relaying.borrow().is_some()),
             files: files_state.borrow().clone(),
         });
         // Each neighbor hears who sits past me on the other side.

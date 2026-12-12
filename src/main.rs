@@ -259,6 +259,8 @@ async fn auto_update(
                                 && !s.visitor_here
                                 && s.lending == 0
                                 && s.borrowed == 0
+                                && s.passing == 0
+                                && s.files.transfers.is_empty()
                                 && s.pairing == app::Pairing::Idle
                         })
                         .await
