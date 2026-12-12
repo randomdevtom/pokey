@@ -126,7 +126,9 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [x] Gun cursor, bullet holes and Allow effects (`Ctrl+Alt+G`)
 - [x] Row mode: a neighbor on each side, cursors walk down the row, windows passed hand to hand
 - [x] File sharing, passed down the row
+- [x] Start at login, desktop notifications for file offers
 - [ ] Lending windows from Windows
+- [ ] Tray icon on Windows
 - [ ] Drag a window off the screen to lend it
 - [x] Windows `.exe` build
 - [x] Easy one-step install script
