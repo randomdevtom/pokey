@@ -265,6 +265,48 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn what_a_neighbor_sends_is_tidied_on_arrival() {
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let person = |n: usize| Person {
+            id: [n as u8; 32],
+            name: format!("Person {n}\u{7}"),
+            color: Color::DEFAULT,
+        };
+        write_message(
+            &mut a,
+            &Message::Beyond {
+                people: (0..100).map(person).collect(),
+            },
+        )
+        .await
+        .unwrap();
+        write_message(
+            &mut a,
+            &Message::Lend {
+                id: 1,
+                title: format!("{}\n", "t".repeat(5000)),
+                size: (10, 10),
+                by: Some(Profile {
+                    name: "x".repeat(500),
+                    color: Color::DEFAULT,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let Some(Message::Beyond { people }) = read_message(&mut b).await.unwrap() else {
+            panic!("expected the row");
+        };
+        assert_eq!(people.len(), 16);
+        assert_eq!(people[3].name, "Person 3");
+        let Some(Message::Lend { title, by, .. }) = read_message(&mut b).await.unwrap() else {
+            panic!("expected a lent window");
+        };
+        assert_eq!(title.chars().count(), 200);
+        assert_eq!(by.unwrap().name.chars().count(), crate::config::MAX_NAME);
+    }
+
+    #[tokio::test]
     async fn messages_round_trip() {
         let (mut a, mut b) = tokio::io::duplex(4096);
         let messages = [
