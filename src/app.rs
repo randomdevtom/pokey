@@ -495,13 +495,15 @@ pub async fn run(
     let (lender_tx, lender_rx) = mpsc::channel::<LenderEvent>(256);
     let (lending_tx, mut lending_now) = watch::channel(0usize);
     let parking: Option<LendingParts> = match visiting.lending {
-        LendingKind::Native => match lend::native_parking() {
-            Ok(parking) => Some((parking, Emulator::native(), screen::native)),
-            Err(e) => {
-                info!("lending windows is unavailable: {e:#}");
-                None
+        LendingKind::Native => {
+            match lend::native_parking(Some(store.dir().join(lend::PARKED_FILE))) {
+                Ok(parking) => Some((parking, Emulator::native(), screen::native)),
+                Err(e) => {
+                    info!("lending windows is unavailable: {e:#}");
+                    None
+                }
             }
-        },
+        }
         LendingKind::Fake => Some((
             Box::new(lend::FakeParking::default()),
             Emulator::Fake,

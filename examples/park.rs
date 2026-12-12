@@ -8,7 +8,7 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     let address = args.next().expect("usage: park <window address> [seconds]");
     let seconds: u64 = args.next().map_or(Ok(5), |s| s.parse())?;
-    let mut parking = pokey::lend::native_parking()?;
+    let mut parking = pokey::lend::native_parking(None)?;
     let window = parking.window(&address)?.expect("no such window");
     println!("before: {window:?}");
     let rect = parking.park(&window, (800, 500))?;

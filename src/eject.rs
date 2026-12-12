@@ -121,8 +121,12 @@ pub fn send(command: &str) -> Result<()> {
 
 /// Makes Ctrl+Alt+Q reach Pokey as [`Command::Flick`], for as long as the
 /// returned guard lives.
-pub fn install(commands: mpsc::UnboundedSender<Command>) -> Option<Guard> {
-    match platform::install(commands) {
+/// `open_window`: where `pokey` started a second time asks for the window.
+pub fn install(
+    commands: mpsc::UnboundedSender<Command>,
+    open_window: mpsc::UnboundedSender<()>,
+) -> Option<Guard> {
+    match platform::install(commands, open_window) {
         Ok(guard) => Some(guard),
         Err(e) => {
             warn!("Ctrl+Alt+Q will not flick visitors out: {e:#}");
@@ -167,7 +171,10 @@ mod platform {
         }
     }
 
-    pub fn install(commands: mpsc::UnboundedSender<Command>) -> Result<Guard> {
+    pub fn install(
+        commands: mpsc::UnboundedSender<Command>,
+        open_window: mpsc::UnboundedSender<()>,
+    ) -> Result<Guard> {
         let path = socket_path();
         if std::os::unix::net::UnixStream::connect(&path).is_ok() {
             anyhow::bail!("another Pokey already listens on {}", path.display());
@@ -206,6 +213,9 @@ mod platform {
                         "bring-back" => {
                             let _ = commands.send(Command::ReturnLent);
                         }
+                        "show" => {
+                            let _ = open_window.send(());
+                        }
                         other if other.starts_with("send ") => {
                             if let Some(command) = parse_send(other) {
                                 let _ = commands.send(command);
@@ -216,7 +226,10 @@ mod platform {
                 }
             }
         });
-        let bound = bind_hyprland_key();
+        // A Pokey on its own socket (tests, a second Pokey) leaves the keys
+        // to the main one: binding them would point them at itself, and
+        // unbinding on quit would leave the main one without them.
+        let bound = std::env::var_os("POKEY_SOCKET").is_none() && bind_hyprland_key();
         Ok(Guard {
             path,
             bound,
@@ -281,7 +294,10 @@ mod platform {
     /// The hotkey lives as long as Pokey (its thread is never stopped).
     pub struct Guard;
 
-    pub fn install(commands: mpsc::UnboundedSender<Command>) -> Result<Guard> {
+    pub fn install(
+        commands: mpsc::UnboundedSender<Command>,
+        _open_window: mpsc::UnboundedSender<()>,
+    ) -> Result<Guard> {
         let (ready_tx, ready) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("pokey-hotkey".into())
@@ -334,7 +350,10 @@ mod platform {
 mod platform {
     use super::*;
     pub struct Guard;
-    pub fn install(_: mpsc::UnboundedSender<Command>) -> Result<Guard> {
+    pub fn install(
+        _: mpsc::UnboundedSender<Command>,
+        _: mpsc::UnboundedSender<()>,
+    ) -> Result<Guard> {
         anyhow::bail!("not supported on this system")
     }
 }

@@ -67,5 +67,11 @@
     $link.Save()
 
     Write-Host "Installed Pokey to $exe"
-    Write-Host 'Start it from the Start menu, or run: pokey'
+    if ($running) {
+        Start-Process -FilePath $exe
+        Write-Host 'Restarted Pokey with the new version.'
+    }
+    else {
+        Write-Host 'Start it from the Start menu, or run: pokey'
+    }
 }

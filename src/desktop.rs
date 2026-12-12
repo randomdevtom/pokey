@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use crate::config::Edge;
 
 /// A rectangle in desktop (logical pixel) coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,

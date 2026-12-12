@@ -39,6 +39,20 @@ expected="$(cut -d ' ' -f 1 "$tmp/pokey.sha256")"
 actual="$(sha256sum "$tmp/pokey" | cut -d ' ' -f 1)"
 [ "$expected" = "$actual" ] || fail "checksum mismatch, not installing"
 
+# A running Pokey would carry on with the old version: stop it (it brings
+# lent windows home first) and start the new one once installed.
+was_running=
+if command -v pgrep >/dev/null 2>&1 && pgrep -x -u "$(id -u)" pokey >/dev/null 2>&1; then
+    was_running=1
+    echo "Stopping the running Pokey to update it..."
+    pkill -TERM -x -u "$(id -u)" pokey 2>/dev/null || true
+    i=0
+    while pgrep -x -u "$(id -u)" pokey >/dev/null 2>&1 && [ "$i" -lt 50 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+fi
+
 mkdir -p "$BIN_DIR" "$APP_DIR"
 # Copy next to the target, then rename: safe even while Pokey is running.
 cp "$tmp/pokey" "$BIN_DIR/.pokey.new"
@@ -71,6 +85,18 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 echo "Installed Pokey to $BIN_DIR/pokey"
+if [ -n "$was_running" ]; then
+    if [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+        if command -v setsid >/dev/null 2>&1; then
+            setsid -f "$BIN_DIR/pokey" --hidden >/dev/null 2>&1 </dev/null
+        else
+            nohup "$BIN_DIR/pokey" --hidden >/dev/null 2>&1 </dev/null &
+        fi
+        echo "Restarted Pokey with the new version."
+        exit 0
+    fi
+    echo "Pokey was running: start it again to use the new version."
+fi
 case ":$PATH:" in
     *":$BIN_DIR:"*) echo "Start it from your app launcher, or run: pokey" ;;
     *) echo "Start it from your app launcher, or run: $BIN_DIR/pokey ($BIN_DIR is not in your PATH)" ;;

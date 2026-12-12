@@ -332,7 +332,7 @@ impl Ui {
             Message::CoreStopped => return iced::exit(),
             Message::OpenWindow => {
                 if let Some(id) = self.window {
-                    return window::gain_focus(id);
+                    return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
                 }
                 let (id, open) = window::open(window_settings(self.has_tray));
                 self.window = Some(id);

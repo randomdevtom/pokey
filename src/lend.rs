@@ -39,8 +39,13 @@ const MAX_FRAME_WIDTH: u32 = 1600;
 /// How often lent windows are checked (still there? resized?).
 const CHECK_EVERY: Duration = Duration::from_millis(500);
 
+/// Where the windows parked right now are listed, with where they came from,
+/// in Pokey's config folder: if Pokey dies without bringing them home, the
+/// next start does.
+pub const PARKED_FILE: &str = "parked.json";
+
 /// A window on the owner's desktop.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WindowInfo {
     pub address: String,
     pub title: String,
@@ -557,16 +562,30 @@ impl Parking for FakeParking {
     fn close(&mut self) {}
 }
 
-/// This computer's parking, if lending works here.
-pub fn native_parking() -> Result<Box<dyn Parking>> {
+/// This computer's parking, if lending works here. `saved`: the file that
+/// lists parked windows ([`PARKED_FILE`]).
+pub fn native_parking(saved: Option<std::path::PathBuf>) -> Result<Box<dyn Parking>> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(hyprland::HyprlandParking::connect()?))
+        let mut parking = hyprland::HyprlandParking::connect()?;
+        parking.saved = saved;
+        Ok(Box::new(parking))
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = saved;
         bail!("lending windows is not supported on this system yet")
     }
+}
+
+/// Brings home windows a previous Pokey left parked (it was killed, crashed,
+/// or the computer lost power), and removes the hidden monitor. Run once at
+/// start, by the Pokey that holds the single-instance lock.
+pub fn rescue_left_behind(saved: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    hyprland::rescue(saved);
+    #[cfg(not(target_os = "linux"))]
+    let _ = std::fs::remove_file(saved);
 }
 
 #[cfg(target_os = "linux")]
@@ -589,6 +608,10 @@ mod hyprland {
         hyprland: Hyprland,
         /// The hidden monitor's workspace, once created.
         workspace: Option<String>,
+        /// Where the parked windows are listed ([`super::PARKED_FILE`]).
+        pub saved: Option<std::path::PathBuf>,
+        /// The windows parked now, as they were before.
+        parked: Vec<WindowInfo>,
     }
 
     impl HyprlandParking {
@@ -596,7 +619,30 @@ mod hyprland {
             Ok(HyprlandParking {
                 hyprland: Hyprland::connect()?,
                 workspace: None,
+                saved: None,
+                parked: Vec::new(),
             })
+        }
+
+        /// Writes the parked list (or removes the file when it's empty).
+        fn save(&self) {
+            let Some(path) = &self.saved else { return };
+            let result = if self.parked.is_empty() {
+                match std::fs::remove_file(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                }
+            } else {
+                serde_json::to_vec_pretty(&self.parked)
+                    .map_err(std::io::Error::other)
+                    .and_then(|json| std::fs::write(path, json))
+            };
+            if let Err(e) = result {
+                tracing::warn!(
+                    "cannot keep the list of lent windows in {}: {e}",
+                    path.display()
+                );
+            }
         }
 
         fn dispatch(&self, lua: &str) -> Result<()> {
@@ -701,6 +747,12 @@ mod hyprland {
 
         fn park(&mut self, window: &WindowInfo, size: (u32, u32)) -> Result<Rect> {
             let workspace = self.ensure_output()?;
+            // Listed before it moves: if Pokey dies from here on, the next
+            // start knows where it belongs.
+            if !self.parked.iter().any(|w| w.address == window.address) {
+                self.parked.push(window.clone());
+                self.save();
+            }
             let target = format!("address:{}", window.address);
             let target = lua_string(&target);
             self.dispatch(&format!(
@@ -738,6 +790,11 @@ mod hyprland {
         }
 
         fn unpark(&mut self, window: &WindowInfo) -> Result<()> {
+            let listed = self.parked.len();
+            self.parked.retain(|w| w.address != window.address);
+            if self.parked.len() != listed {
+                self.save();
+            }
             if self.window(&window.address)?.is_none() {
                 return Ok(());
             }
@@ -779,5 +836,70 @@ mod hyprland {
                 let _ = self.hyprland.request(&format!("output remove {OUTPUT}"));
             }
         }
+    }
+
+    /// See [`super::rescue_left_behind`].
+    pub fn rescue(saved: &std::path::Path) {
+        let listed: Vec<WindowInfo> = std::fs::read(saved)
+            .ok()
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default();
+        let _ = std::fs::remove_file(saved);
+        let Ok(mut parking) = HyprlandParking::connect() else {
+            return;
+        };
+        let Ok(Some(hidden)) = parking.output_workspace() else {
+            return;
+        };
+        let here = parking
+            .hyprland
+            .json("j/monitors")
+            .ok()
+            .and_then(|monitors| {
+                monitors
+                    .as_array()?
+                    .iter()
+                    .find(|m| m["focused"] == true)
+                    .and_then(|m| m["activeWorkspace"]["name"].as_str())
+                    .map(str::to_string)
+            });
+        let left: Vec<WindowInfo> = parking
+            .hyprland
+            .json("j/clients")
+            .ok()
+            .and_then(|clients| {
+                Some(
+                    clients
+                        .as_array()?
+                        .iter()
+                        .filter(|c| c["workspace"]["name"] == hidden.as_str())
+                        // A terminal hidden inside the window it started
+                        // (Hyprland's swallowing) moves with that window.
+                        .filter(|c| c["hidden"] != true)
+                        .filter_map(window_info)
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        for window in left {
+            // Where it was, if listed; otherwise onto the screen I'm on.
+            let home = match listed.iter().find(|w| w.address == window.address) {
+                Some(was) => was.clone(),
+                None => match &here {
+                    Some(workspace) => WindowInfo {
+                        workspace: workspace.clone(),
+                        floating: false,
+                        ..window.clone()
+                    },
+                    None => continue,
+                },
+            };
+            tracing::warn!(title = %window.title, "bringing back a window a previous Pokey left lent");
+            if let Err(e) = parking.unpark(&home) {
+                tracing::warn!("could not bring {} back: {e:#}", window.title);
+            }
+        }
+        parking.workspace = Some(hidden);
+        parking.close();
     }
 }

@@ -126,6 +126,7 @@ fn main() -> Result<()> {
     let start = Start {
         fake: cli.fake_friend,
         replace: cli.replace,
+        show_existing: cli.command.is_none() && !cli.headless && !cli.hidden,
     };
     match cli.command {
         None if cli.headless => runtime.block_on(run_headless(start)),
@@ -226,6 +227,9 @@ struct Start {
     fake: bool,
     /// Wait for a quitting Pokey to let go of the lock (after an update).
     replace: bool,
+    /// If Pokey already runs, show its window instead of failing (opening
+    /// Pokey from the app launcher a second time).
+    show_existing: bool,
 }
 
 /// How often Pokey looks for a new release.
@@ -338,7 +342,11 @@ struct Core {
 
 /// `window`: the Pokey window runs (with a tray icon where possible).
 async fn start_core(start: Start, window: bool) -> Result<Core> {
-    let Start { fake, replace } = start;
+    let Start {
+        fake,
+        replace,
+        show_existing,
+    } = start;
     let mut lock = None;
     let restart = Arc::new(AtomicBool::new(false));
     let mut updates_from = None;
@@ -352,8 +360,9 @@ async fn start_core(start: Start, window: bool) -> Result<Core> {
         )
     } else {
         let store = Store::default_location()?;
-        lock = Some(lock_single_instance(&store, replace).await?);
+        lock = Some(lock_single_instance(&store, replace, show_existing).await?);
         pokey::update::clean_up();
+        pokey::lend::rescue_left_behind(&store.dir().join(pokey::lend::PARKED_FILE));
         updates_from = Some(store.clone());
         let endpoint = link::bind_endpoint(store.secret_key()?).await?;
         (endpoint, store, Vec::new(), None)
@@ -367,7 +376,7 @@ async fn start_core(start: Start, window: bool) -> Result<Core> {
     let (commands, commands_rx) = mpsc::unbounded_channel();
     let (state_tx, state) = watch::channel(AppState::default());
     let (open_tx, open_window) = mpsc::unbounded_channel();
-    let eject = pokey::eject::install(commands.clone());
+    let eject = pokey::eject::install(commands.clone(), open_tx.clone());
 
     #[cfg(target_os = "linux")]
     let has_tray = window
@@ -381,12 +390,13 @@ async fn start_core(start: Start, window: bool) -> Result<Core> {
     #[cfg(not(target_os = "linux"))]
     let has_tray = false;
 
+    // Ctrl+C, and on Linux being told to stop (logging out, `kill`, an
+    // installer): quit properly, so lent windows come home first.
     tokio::spawn({
         let commands = commands.clone();
         async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                let _ = commands.send(Command::Quit);
-            }
+            stop_requested().await;
+            let _ = commands.send(Command::Quit);
         }
     });
 
@@ -429,8 +439,33 @@ async fn start_core(start: Start, window: bool) -> Result<Core> {
     })
 }
 
+/// Waits for Ctrl+C, or (Unix) SIGTERM or SIGHUP.
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut hangup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => tracing::info!("asked to stop"),
+            _ = hangup.recv() => tracing::info!("asked to stop (hangup)"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// `replace`: a Pokey that is quitting may still hold the lock; wait for it.
-async fn lock_single_instance(store: &Store, replace: bool) -> Result<File> {
+/// `show_existing`: if one runs, ask it to show its window and exit.
+async fn lock_single_instance(store: &Store, replace: bool, show_existing: bool) -> Result<File> {
     std::fs::create_dir_all(store.dir())?;
     let file = File::create(store.dir().join("pokey.lock"))?;
     let mut waited = Duration::ZERO;
@@ -444,6 +479,10 @@ async fn lock_single_instance(store: &Store, replace: bool) -> Result<File> {
                 waited += Duration::from_millis(200);
             }
             Err(std::fs::TryLockError::WouldBlock) => {
+                if show_existing && pokey::eject::send("show").is_ok() {
+                    println!("Pokey is already running: showing its window.");
+                    std::process::exit(0);
+                }
                 bail!("Pokey is already running (look for its icon in the tray)")
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
