@@ -5,6 +5,7 @@
 //!   sessions started by uwsm run. Plain Hyprland doesn't: there it's a
 //!   line in your config (Pokey doesn't edit it for you).
 //! - Windows: the `Run` key under `HKEY_CURRENT_USER`.
+//! - macOS: a launch agent in `~/Library/LaunchAgents`.
 
 use std::path::PathBuf;
 
@@ -16,12 +17,14 @@ fn installed() -> Result<PathBuf> {
 }
 
 /// What Pokey runs at login.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn command_line(exe: &std::path::Path) -> String {
     format!("\"{}\" --hidden", plain_path(&exe.display().to_string()))
 }
 
 /// `C:\...` rather than the `\\?\C:\...` that canonicalizing gives on
 /// Windows, which not every launcher takes.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn plain_path(path: &str) -> &str {
     match path.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
@@ -31,6 +34,20 @@ fn plain_path(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_launch_agent_starts_pokey_hidden() {
+        let plist = super::launch_agent(std::path::Path::new("/Users/sam/bin/R&D/pokey"));
+        assert!(
+            plist.contains("<string>/Users/sam/bin/R&amp;D/pokey</string>"),
+            "{plist}"
+        );
+        assert!(plist.contains("<string>--hidden</string>"), "{plist}");
+        assert!(
+            plist.contains("<key>RunAtLoad</key>\n    <true/>"),
+            "{plist}"
+        );
+    }
+
     #[test]
     fn verbatim_windows_paths_are_made_plain() {
         assert_eq!(
@@ -182,7 +199,78 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// The macOS launch agent that starts `exe` hidden at login.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn launch_agent(exe: &std::path::Path) -> String {
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCH_AGENT}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+        <string>--hidden</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
+"#,
+        escape(&exe.display().to_string())
+    )
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const LAUNCH_AGENT: &str = "io.github.randomdevtom.pokey";
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use std::path::PathBuf;
+
+    use anyhow::{Context, Result};
+
+    fn file() -> Result<PathBuf> {
+        let home = std::env::var_os("HOME").context("no home folder")?;
+        Ok(PathBuf::from(home)
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", super::LAUNCH_AGENT)))
+    }
+
+    pub fn enabled() -> bool {
+        file().is_ok_and(|f| f.exists())
+    }
+
+    pub fn set(on: bool) -> Result<()> {
+        let file = file()?;
+        if !on {
+            return match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    Err(e).with_context(|| format!("cannot remove {}", file.display()))
+                }
+                _ => Ok(()),
+            };
+        }
+        let exe = super::installed()?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?;
+        }
+        std::fs::write(&file, super::launch_agent(&exe))
+            .with_context(|| format!("cannot write {}", file.display()))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod platform {
     use anyhow::{Result, bail};
 

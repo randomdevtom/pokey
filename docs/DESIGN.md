@@ -19,7 +19,7 @@ This document records the decisions made before development started (December 20
 
 ## Scope
 
-- **Platforms:** Linux (Wayland, Hyprland first) and Windows. macOS later.
+- **Platforms:** Linux (Wayland, Hyprland first) and Windows; macOS added later by request (see macOS below).
 - **Language:** Rust, a single binary, no web UI.
 - **License:** GPL-3.0-or-later. This is required because Pokey uses lan-mouse's `input-capture` crate, which is GPL-3.0.
 - **Peers:** exactly one paired friend in v1. Store friends as a list so more can be added later without migrating data.
@@ -192,6 +192,19 @@ The bubble now shows the friend's **whole screen, shrunk** (about a third of my 
 - Everything else is overlays:
   - On Hyprland, layer-shell surfaces via `smithay-client-toolkit`, click-through using an empty input region.
   - On Windows, layered, transparent, topmost, no-activate windows.
+
+## macOS
+
+Added after the first releases. Built and tested in CI on `macos-latest`; nobody has run it on a real Mac yet.
+
+- **Cursor and keys:** lan-mouse's `input-capture` (an event tap) and `input-emulation` (posted `CGEvent`s) both have macOS backends, picked when no backend is named. Desktop coordinates are CoreGraphics' global ones: points from the top-left of the main display. Monitors come from `CGGetActiveDisplayList`/`CGDisplayBounds`, the pointer from `CGEventGetLocation`, and the click jump uses `CGWarpMouseCursorPosition` (then reattaches the mouse, which warping holds still for a moment).
+- **Bubble:** `CGWindowListCreateImage` at nominal resolution (a point a pixel). It's deprecated in favour of ScreenCaptureKit, which only delivers frames asynchronously; the old call still works and is one line.
+- **Overlays:** one borderless, transparent, click-through `NSWindow` per picture at screen-saver level, on all Spaces and over full-screen apps. AppKit only allows that on the main thread, which iced owns, so overlay commands go through the main dispatch queue. Without the window (`--headless`) nothing drains that queue: no overlays, no hotkeys.
+- **Keys:** `Ctrl+Option+Q/S/G`, registered with `global-hotkey` (Carbon hotkeys, no permission needed), also on the main thread.
+- **Permissions:** Accessibility (posting events), Input Monitoring (the event tap) and Screen Recording. Pokey asks once at start (`CGRequest…Access`), and the window lists what's missing with a button to each System Settings page, rechecked when the window gets focus.
+- **Install:** `install.sh` builds `~/Applications/Pokey.app` around the release binary (Info.plist, an icon made with `sips`/`iconutil`), signs it ad hoc with `codesign`, links `~/.local/bin/pokey` to it and opens it. The updater signs the app again after swapping the binary. Without an Apple developer certificate the signature changes with every build, so macOS may ask for the permissions again after an update.
+- **Start at login:** a launch agent, `~/Library/LaunchAgents/io.github.randomdevtom.pokey.plist`.
+- **Not yet:** lending windows from a Mac (borrowing works: the proxy is an iced window), a menu bar icon (closing the window minimizes it).
 
 ## Known limitations
 

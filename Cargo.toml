@@ -37,6 +37,15 @@ ksni = "0.3.8"
 smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+global-hotkey = "0.11"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"
+
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 

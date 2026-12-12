@@ -24,6 +24,8 @@ fn asset() -> Option<&'static str> {
         ("linux", "x86_64") => Some("pokey-linux-x86_64"),
         ("linux", "aarch64") => Some("pokey-linux-aarch64"),
         ("windows", "x86_64") => Some("pokey-windows-x86_64.exe"),
+        ("macos", "aarch64") => Some("pokey-macos-aarch64"),
+        ("macos", "x86_64") => Some("pokey-macos-x86_64"),
         _ => None,
     }
 }
@@ -156,7 +158,29 @@ fn swap(exe: &Path, new: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(new, std::fs::Permissions::from_mode(0o755))?;
     // Renaming over a running binary is fine: it keeps running from the old file.
-    std::fs::rename(new, exe).context("cannot replace the Pokey binary")
+    std::fs::rename(new, exe).context("cannot replace the Pokey binary")?;
+    #[cfg(target_os = "macos")]
+    resign_app(exe);
+    Ok(())
+}
+
+/// Signs Pokey.app again around its new binary (ad hoc, as the installer
+/// did), so macOS still sees one whole app.
+#[cfg(target_os = "macos")]
+fn resign_app(exe: &Path) {
+    let Some(app) = exe
+        .ancestors()
+        .find(|dir| dir.extension().is_some_and(|e| e == "app"))
+    else {
+        return;
+    };
+    let signed = Command::new("codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(app)
+        .output();
+    if !signed.is_ok_and(|out| out.status.success()) {
+        tracing::warn!("could not sign {} again", app.display());
+    }
 }
 
 #[cfg(windows)]

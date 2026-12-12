@@ -77,7 +77,12 @@ fn wav(samples: &[i16]) -> Vec<u8> {
 #[cfg(not(windows))]
 fn play(path: &std::path::Path) {
     use std::process::{Command, Stdio};
-    for player in [&["pw-play"][..], &["paplay"], &["aplay", "-q"]] {
+    let players: &[&[&str]] = if cfg!(target_os = "macos") {
+        &[&["afplay"]]
+    } else {
+        &[&["pw-play"], &["paplay"], &["aplay", "-q"]]
+    };
+    for player in players {
         let started = Command::new(player[0])
             .args(&player[1..])
             .arg(path)
@@ -89,7 +94,7 @@ fn play(path: &std::path::Path) {
             return;
         }
     }
-    debug!("no sound player worked (tried pw-play, paplay, aplay)");
+    debug!("no sound player worked (tried {players:?})");
 }
 
 #[cfg(windows)]

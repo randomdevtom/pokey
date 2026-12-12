@@ -29,7 +29,14 @@ use crate::{
     app::{AppState, Command, FriendState, Pairing, ProxyEvent},
     config::{Color, Edge, Profile},
     files::{Direction, Outcome, size_text},
+    permissions::{self, Permission},
 };
+
+/// The keys, as this system's keyboard labels them.
+#[cfg(target_os = "macos")]
+const KEYS: [&str; 3] = ["Ctrl+Option+Q", "Ctrl+Option+S", "Ctrl+Option+G"];
+#[cfg(not(target_os = "macos"))]
+const KEYS: [&str; 3] = ["Ctrl+Alt+Q", "Ctrl+Alt+S", "Ctrl+Alt+G"];
 
 /// Channels between the window and the running app.
 pub struct Handles {
@@ -179,6 +186,8 @@ struct Ui {
     proxy_windows: HashMap<u32, window::Id>,
     /// A file dropped on the window, waiting for "send it to whom?".
     dropped: Option<std::path::PathBuf>,
+    /// What macOS hasn't let Pokey do yet (always empty elsewhere).
+    missing: Vec<Permission>,
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +249,7 @@ enum Message {
     /// "Send Sam a file…": pick one for that neighbor.
     PickFileFor(Edge),
     PickedFor(Edge, Option<std::path::PathBuf>),
+    OpenPermission(Permission),
 }
 
 impl Ui {
@@ -258,6 +268,10 @@ impl Ui {
             proxies: HashMap::new(),
             proxy_windows: HashMap::new(),
             dropped: None,
+            missing: {
+                permissions::ask();
+                permissions::missing()
+            },
         };
 
         let states = stream::unfold(handles.state, |mut state| async move {
@@ -412,6 +426,7 @@ impl Ui {
                 });
             }
             Message::PickedFor(_, None) => {}
+            Message::OpenPermission(permission) => permission.open_settings(),
             Message::SetBlocked { edge, blocked } => {
                 self.send(Command::SetBlocked { edge, blocked })
             }
@@ -426,6 +441,13 @@ impl Ui {
                 self.dropped = Some(path);
             }
             Message::Event(window, event) => {
+                // Back from System Settings: see what was allowed.
+                if Some(window) == self.window
+                    && !self.missing.is_empty()
+                    && matches!(event, Event::Window(window::Event::Focused))
+                {
+                    self.missing = permissions::missing();
+                }
                 if let Some(proxy) = self.proxies.get_mut(&window) {
                     for command in proxy.on_event(&event) {
                         let _ = self.commands.send(command);
@@ -708,9 +730,12 @@ impl Ui {
         }
         if self.state.visitor_here {
             body = body.push(
-                text("Someone is on your screen right now. Ctrl+Alt+Q flicks them out.")
-                    .size(14)
-                    .color(ORANGE),
+                text(format!(
+                    "Someone is on your screen right now. {} flicks them out.",
+                    KEYS[0]
+                ))
+                .size(14)
+                .color(ORANGE),
             );
         }
         if self.state.borrowed > 0 {
@@ -780,9 +805,44 @@ impl Ui {
         panel(body)
     }
 
-    /// What needs an answer now: a dropped file, file offers, a flick.
+    /// What needs an answer now: permissions, a dropped file, file offers,
+    /// a flick.
     fn notices(&self) -> Vec<Element<'_, Message>> {
         let mut notices = Vec::new();
+
+        if !self.missing.is_empty() {
+            let mut ask = column![
+                text("Pokey needs your OK").size(16).font(BOLD),
+                text("Allow Pokey in System Settings, Privacy & Security:")
+                    .size(13)
+                    .color(MUTED),
+            ]
+            .spacing(10);
+            for &permission in &self.missing {
+                ask = ask.push(
+                    row![
+                        column![
+                            text(permission.name()).size(14),
+                            text(permission.why()).size(12).color(MUTED),
+                        ]
+                        .spacing(2),
+                        space::horizontal(),
+                        button(text("Open").size(13))
+                            .padding([6, 12])
+                            .style(secondary_button)
+                            .on_press(Message::OpenPermission(permission)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            ask = ask.push(
+                text("If Pokey still can't after you allow it, quit and open it again.")
+                    .size(12)
+                    .color(MUTED),
+            );
+            notices.push(notice(ask));
+        }
         let connected = |edge: Edge| self.state.friend_on(edge).filter(|f| f.connected);
 
         if let Some(path) = &self.dropped {
@@ -1248,7 +1308,7 @@ impl Ui {
                     .label("Allow effects")
                     .text_size(14)
                     .on_toggle(Message::Effects),
-                "A visitor's gun (Ctrl+Alt+G) shoots holes in your screen, with a bang.",
+                format!("A visitor's gun ({}) shoots holes in your screen, with a bang.", KEYS[2]),
             ),
             setting(
                 toggler(self.state.auto_update)
@@ -1400,7 +1460,7 @@ fn keys_section<'a>() -> Element<'a, Message> {
         row![
             container(text(keys).size(13).font(MONO))
                 .padding([4, 8])
-                .width(116)
+                .width(if cfg!(target_os = "macos") { 136 } else { 116 })
                 .style(|_| container::Style {
                     background: Some(CARD.into()),
                     border: Border {
@@ -1417,18 +1477,12 @@ fn keys_section<'a>() -> Element<'a, Message> {
     };
     column![
         heading("Keys"),
+        key(KEYS[0], "Come home, or flick a visitor off your screen"),
         key(
-            "Ctrl+Alt+Q",
-            "Come home, or flick a visitor off your screen"
-        ),
-        key(
-            "Ctrl+Alt+S",
+            KEYS[1],
             "Lend the window you're using to a neighbor, or pass a borrowed one on"
         ),
-        key(
-            "Ctrl+Alt+G",
-            "While visiting: pull out the gun, or put it away"
-        ),
+        key(KEYS[2], "While visiting: pull out the gun, or put it away"),
     ]
     .spacing(10)
     .into()
@@ -1560,7 +1614,12 @@ fn show_in_folder(path: &std::path::Path) {
     let spawned = std::process::Command::new("explorer")
         .arg(format!("/select,{}", path.display()))
         .spawn();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let spawned = std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
     let spawned = std::process::Command::new("xdg-open")
         .arg(path.parent().unwrap_or(path))
         .spawn();
@@ -1580,7 +1639,23 @@ fn notify(summary: &str, body: &str) -> bool {
             .spawn()
             .is_ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        // AppleScript strings: quotes and backslashes escaped.
+        let quote = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"Pokey\" subtitle \"{}\"",
+            quote(body),
+            quote(summary)
+        );
+        std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (summary, body);
         false

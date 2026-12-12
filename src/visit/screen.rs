@@ -1,7 +1,8 @@
 //! Grabbing a small region of this computer's screen, for the bubble.
 //!
 //! Hyprland: wlr-screencopy region capture (no portal dialog: the open door
-//! is the consent). Windows: GDI `BitBlt` from the screen.
+//! is the consent). Windows: GDI `BitBlt` from the screen. macOS:
+//! CoreGraphics, which needs the Screen Recording permission.
 
 use anyhow::Result;
 
@@ -95,7 +96,11 @@ pub fn native() -> Result<Box<dyn Screen>> {
     {
         Ok(Box::new(windows::Gdi))
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::Quartz))
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         anyhow::bail!("screen capture is not supported on this system")
     }
@@ -400,6 +405,81 @@ mod linux {
     delegate_output!(State);
     delegate_shm!(State);
     delegate_registry!(State);
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::{Context, Result, bail};
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    // The older capture call: ScreenCaptureKit, its replacement, only
+    // hands out frames asynchronously, and the bubble wants one now.
+    #[allow(deprecated)]
+    use objc2_core_graphics::CGWindowListCreateImage;
+    use objc2_core_graphics::{
+        CGDataProvider, CGImage, CGPreflightScreenCaptureAccess, CGWindowImageOption,
+        CGWindowListOption,
+    };
+
+    use super::{Image, Screen};
+    use crate::desktop::Rect;
+
+    pub struct Quartz;
+
+    impl Screen for Quartz {
+        fn grab(&mut self, rect: Rect) -> Result<Image> {
+            if !CGPreflightScreenCaptureAccess() {
+                bail!(
+                    "Pokey may not record the screen: allow it in System Settings, Privacy & Security, Screen Recording"
+                );
+            }
+            let bounds = CGRect {
+                origin: CGPoint {
+                    x: rect.x,
+                    y: rect.y,
+                },
+                size: CGSize {
+                    width: rect.w,
+                    height: rect.h,
+                },
+            };
+            // One pixel per point even on Retina screens: the bubble is
+            // small anyway, and half the pixels are a quarter of the work.
+            #[allow(deprecated)]
+            let image = CGWindowListCreateImage(
+                bounds,
+                CGWindowListOption::OptionOnScreenOnly,
+                0,
+                CGWindowImageOption::NominalResolution,
+            )
+            .context("could not copy the screen")?;
+            let width = CGImage::width(Some(&image));
+            let height = CGImage::height(Some(&image));
+            let row = CGImage::bytes_per_row(Some(&image));
+            let bits = CGImage::bits_per_pixel(Some(&image));
+            if bits != 32 || width == 0 || height == 0 || row < width * 4 {
+                bail!("the screen copy came in a form Pokey can't read ({bits} bits a pixel)");
+            }
+            let provider = CGImage::data_provider(Some(&image));
+            let data = CGDataProvider::data(provider.as_deref())
+                .context("could not read the screen copy")?
+                .to_vec();
+            if data.len() < row * height {
+                bail!("the screen copy is shorter than it says");
+            }
+            // BGRA, rows padded to `row` bytes.
+            let mut rgb = Vec::with_capacity(width * height * 3);
+            for line in data.chunks_exact(row).take(height) {
+                for pixel in line[..width * 4].as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+                }
+            }
+            Ok(Image {
+                width: width as u32,
+                height: height as u32,
+                rgb,
+            })
+        }
+    }
 }
 
 #[cfg(windows)]

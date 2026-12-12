@@ -15,7 +15,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+#[cfg(any(target_os = "linux", windows))]
+use tracing::info;
+use tracing::{debug, warn};
 
 use crate::{app::Command, config::Edge};
 
@@ -196,6 +198,7 @@ mod platform {
     /// Removes the socket (and the Hyprland bind) when dropped.
     pub struct Guard {
         path: PathBuf,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         bound: bool,
         _task: crate::link::AbortOnDrop<()>,
     }
@@ -225,6 +228,8 @@ mod platform {
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path)
             .with_context(|| format!("cannot listen on {}", path.display()))?;
+        #[cfg(target_os = "macos")]
+        let keys = commands.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -240,6 +245,10 @@ mod platform {
         // to the main one: binding them would point them at itself, and
         // unbinding on quit would leave the main one without them.
         let bound = std::env::var_os("POKEY_SOCKET").is_none() && bind_hyprland_key();
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("POKEY_SOCKET").is_none() {
+            macos::register(keys);
+        }
         Ok(Guard {
             path,
             bound,
@@ -278,6 +287,70 @@ mod platform {
         false
     }
 
+    #[cfg(target_os = "macos")]
+    mod macos {
+        //! Ctrl+Option+Q and Ctrl+Option+S as system-wide hotkeys (Carbon,
+        //! through `global-hotkey`). They need the app's event loop on the
+        //! main thread, which iced runs: without the window (`--headless`)
+        //! they never fire.
+
+        use dispatch2::DispatchQueue;
+        use global_hotkey::{
+            GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+            hotkey::{Code, HotKey, Modifiers},
+        };
+        use tokio::sync::mpsc;
+        use tracing::{debug, info, warn};
+
+        use crate::app::Command;
+
+        thread_local! {
+            /// Kept for as long as Pokey runs (main thread).
+            static MANAGER: std::cell::RefCell<Option<GlobalHotKeyManager>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        pub fn register(commands: mpsc::UnboundedSender<Command>) {
+            let mods = Some(Modifiers::CONTROL | Modifiers::ALT);
+            let flick = HotKey::new(mods, Code::KeyQ);
+            let lend = HotKey::new(mods, Code::KeyS);
+            let (flick_id, lend_id) = (flick.id(), lend.id());
+            GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+                if event.state != HotKeyState::Pressed {
+                    return;
+                }
+                let command = if event.id == flick_id {
+                    Command::Flick
+                } else if event.id == lend_id {
+                    Command::Lend(None)
+                } else {
+                    return;
+                };
+                debug!(?command, "hotkey pressed");
+                let _ = commands.send(command);
+            }));
+            DispatchQueue::main().exec_async(move || {
+                let manager = match GlobalHotKeyManager::new() {
+                    Ok(manager) => manager,
+                    Err(e) => {
+                        warn!("no Ctrl+Option+Q: {e}");
+                        return;
+                    }
+                };
+                match manager.register(flick) {
+                    Ok(()) => info!("Ctrl+Option+Q flicks visitors out"),
+                    Err(e) => warn!("Ctrl+Option+Q is taken: {e}"),
+                }
+                // Lending is optional: Ctrl+Option+S may be taken.
+                if let Err(e) = manager.register(lend) {
+                    warn!("Ctrl+Option+S is taken: {e}");
+                }
+                MANAGER.set(Some(manager));
+            });
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn shell_quote(text: &str) -> String {
         if text
             .chars()

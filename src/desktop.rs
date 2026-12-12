@@ -1,6 +1,8 @@
 //! The local desktop: its bounds, and where the real pointer is.
 //!
-//! Hyprland is reached through its IPC socket; Windows through Win32. The
+//! Hyprland is reached through its IPC socket; Windows through Win32; macOS
+//! through CoreGraphics (where desktop coordinates are points from the
+//! top-left of the main display, the same as CoreGraphics'). The
 //! fake desktop backs `--fake-friend`, so the simulated friend never touches
 //! the real pointer.
 
@@ -107,7 +109,11 @@ pub fn native() -> Result<Arc<dyn Desktop>> {
     {
         Ok(Arc::new(windows::Windows))
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Arc::new(macos::Mac))
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         bail!("cursor sharing is not supported on this system yet")
     }
@@ -380,6 +386,74 @@ mod windows {
             // SAFETY: plain Win32 call without pointers.
             if unsafe { SetCursorPos(x.round() as i32, y.round() as i32) } == 0 {
                 bail!("could not move the cursor");
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use anyhow::Context;
+    use objc2_core_foundation::CGPoint;
+    use objc2_core_graphics::{
+        CGAssociateMouseAndMouseCursorPosition, CGDirectDisplayID, CGDisplayBounds, CGError,
+        CGEvent, CGGetActiveDisplayList, CGWarpMouseCursorPosition,
+    };
+
+    use super::*;
+
+    pub struct Mac;
+
+    /// Each active display, in CoreGraphics global coordinates.
+    pub fn displays() -> Result<Vec<Rect>> {
+        let mut ids: [CGDirectDisplayID; 16] = [0; 16];
+        let mut count = 0u32;
+        // SAFETY: both pointers are valid for the sizes given.
+        let error =
+            unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+        if error != CGError::Success || count == 0 {
+            bail!("could not list the displays ({error:?})");
+        }
+        Ok(ids[..count as usize]
+            .iter()
+            .map(|&id| {
+                let bounds = CGDisplayBounds(id);
+                Rect {
+                    x: bounds.origin.x,
+                    y: bounds.origin.y,
+                    w: bounds.size.width,
+                    h: bounds.size.height,
+                }
+            })
+            .collect())
+    }
+
+    impl Desktop for Mac {
+        fn bounds(&self) -> Result<Rect> {
+            let displays = displays()?;
+            Ok(displays[1..]
+                .iter()
+                .fold(displays[0], |all, display| all.union(display)))
+        }
+
+        fn monitors(&self) -> Result<Vec<Rect>> {
+            displays()
+        }
+
+        fn cursor(&self) -> Result<(f64, f64)> {
+            let event = CGEvent::new(None).context("could not read the cursor position")?;
+            let point = CGEvent::location(Some(&event));
+            Ok((point.x, point.y))
+        }
+
+        fn warp(&self, x: f64, y: f64) -> Result<()> {
+            let error = CGWarpMouseCursorPosition(CGPoint { x, y });
+            // Warping holds the pointer still for a moment; let the mouse
+            // move it again straight away.
+            let _ = CGAssociateMouseAndMouseCursorPosition(true);
+            if error != CGError::Success {
+                bail!("could not move the cursor ({error:?})");
             }
             Ok(())
         }

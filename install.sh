@@ -1,10 +1,12 @@
 #!/bin/sh
-# Installs or updates Pokey on Linux:
+# Installs or updates Pokey on Linux and macOS:
 #
 #   curl -fsSL https://raw.githubusercontent.com/randomdevtom/pokey/main/install.sh | sh
 #
-# Puts the binary in ~/.local/bin (override with POKEY_INSTALL_DIR) and adds
-# Pokey to the app launcher. Nothing needs root.
+# Linux: puts the binary in ~/.local/bin (override with POKEY_INSTALL_DIR)
+# and adds Pokey to the app launcher.
+# macOS: puts Pokey.app in ~/Applications, and a `pokey` command in
+# ~/.local/bin that runs it. Nothing needs root.
 set -eu
 
 REPO="randomdevtom/pokey"
@@ -16,17 +18,26 @@ fail() {
     exit 1
 }
 
-[ "$(uname -s)" = "Linux" ] || fail "this installer is for Linux; on Windows use install.ps1"
+case "$(uname -s)" in
+    Linux) os=linux ;;
+    Darwin) os=macos ;;
+    *) fail "this installer is for Linux and macOS; on Windows use install.ps1" ;;
+esac
 case "$(uname -m)" in
     x86_64 | amd64) arch=x86_64 ;;
     aarch64 | arm64) arch=aarch64 ;;
     *) fail "no Pokey build for $(uname -m) yet" ;;
 esac
-for tool in curl sha256sum; do
-    command -v "$tool" >/dev/null 2>&1 || fail "needs $tool"
-done
+command -v curl >/dev/null 2>&1 || fail "needs curl"
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1" | cut -d ' ' -f 1; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+else
+    fail "needs sha256sum or shasum"
+fi
 
-asset="pokey-linux-$arch"
+asset="pokey-$os-$arch"
 url="https://github.com/$REPO/releases/latest/download/$asset"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -36,7 +47,7 @@ curl -fsSL "$url" -o "$tmp/pokey" ||
     fail "could not download $url (no internet, or no Pokey release published yet: see https://github.com/$REPO/releases)"
 curl -fsSL "$url.sha256" -o "$tmp/pokey.sha256" || fail "checksum download failed"
 expected="$(cut -d ' ' -f 1 "$tmp/pokey.sha256")"
-actual="$(sha256sum "$tmp/pokey" | cut -d ' ' -f 1)"
+actual="$(sha256 "$tmp/pokey")"
 [ "$expected" = "$actual" ] || fail "checksum mismatch, not installing"
 
 # A running Pokey would carry on with the old version: stop it (it brings
@@ -51,6 +62,57 @@ if command -v pgrep >/dev/null 2>&1 && pgrep -x -u "$(id -u)" pokey >/dev/null 2
         sleep 0.1
         i=$((i + 1))
     done
+fi
+
+if [ "$os" = macos ]; then
+    APP="${POKEY_APP_DIR:-$HOME/Applications}/Pokey.app"
+    mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$BIN_DIR"
+    cp "$tmp/pokey" "$APP/Contents/MacOS/.pokey.new"
+    chmod 755 "$APP/Contents/MacOS/.pokey.new"
+    mv -f "$APP/Contents/MacOS/.pokey.new" "$APP/Contents/MacOS/pokey"
+    version="$("$APP/Contents/MacOS/pokey" --version 2>/dev/null | cut -d ' ' -f 2)"
+    cat >"$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Pokey</string>
+    <key>CFBundleDisplayName</key><string>Pokey</string>
+    <key>CFBundleIdentifier</key><string>io.github.randomdevtom.pokey</string>
+    <key>CFBundleExecutable</key><string>pokey</string>
+    <key>CFBundleIconFile</key><string>pokey</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>${version:-0}</string>
+    <key>CFBundleVersion</key><string>${version:-0}</string>
+    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+    # The icon, made from the release's picture with the tools macOS has.
+    if curl -fsSL "https://github.com/$REPO/releases/latest/download/pokey.png" -o "$tmp/pokey.png" 2>/dev/null &&
+        command -v iconutil >/dev/null 2>&1; then
+        mkdir -p "$tmp/pokey.iconset"
+        for size in 16 32 128; do
+            sips -z "$size" "$size" "$tmp/pokey.png" --out "$tmp/pokey.iconset/icon_${size}x${size}.png" >/dev/null 2>&1 || true
+            double=$((size * 2))
+            sips -z "$double" "$double" "$tmp/pokey.png" --out "$tmp/pokey.iconset/icon_${size}x${size}@2x.png" >/dev/null 2>&1 || true
+        done
+        iconutil -c icns "$tmp/pokey.iconset" -o "$APP/Contents/Resources/pokey.icns" 2>/dev/null || true
+    fi
+    # Sign the app as a whole (no developer certificate: "ad hoc"), so macOS
+    # knows it as Pokey when it asks for permissions.
+    codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+    ln -sf "$APP/Contents/MacOS/pokey" "$BIN_DIR/pokey"
+    echo "Installed Pokey to $APP"
+    if [ -n "$was_running" ]; then
+        open "$APP" --args --hidden --replace
+        echo "Restarted Pokey with the new version."
+    else
+        open "$APP"
+        echo "Pokey is open. macOS will ask to allow it a few things (Accessibility, Input Monitoring, Screen Recording); the Pokey window says which."
+    fi
+    exit 0
 fi
 
 mkdir -p "$BIN_DIR" "$APP_DIR"

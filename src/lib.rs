@@ -14,6 +14,7 @@ pub mod keys;
 pub mod lend;
 pub mod link;
 pub mod pairing;
+pub mod permissions;
 pub mod protocol;
 pub mod sound;
 #[cfg(target_os = "linux")]

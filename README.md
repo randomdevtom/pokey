@@ -10,11 +10,11 @@ You sit in a **row**: a friend on your left, a friend on your right, and they ca
 
 > **Status:** early development, but it works: pairing, visits, the bubble, flicks, the gun and lending windows (from Hyprland) are all in. See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
-**Platforms:** Linux (Wayland, Hyprland first) and Windows. macOS later.
+**Platforms:** Linux (Wayland, Hyprland first), Windows and macOS (new, still untested on a real Mac: tell us how it goes).
 
 ## Install
 
-**Linux** (x86_64 or ARM64):
+**Linux** (x86_64 or ARM64) and **macOS** (Apple Silicon or Intel):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/randomdevtom/pokey/main/install.sh | sh
@@ -26,13 +26,16 @@ curl -fsSL https://raw.githubusercontent.com/randomdevtom/pokey/main/install.sh 
 irm https://raw.githubusercontent.com/randomdevtom/pokey/main/install.ps1 | iex
 ```
 
-Both download the latest release, check its SHA-256 checksum and install for your user only, with no admin rights. Pokey goes into your app launcher or Start menu and onto your `PATH`. Run the same command again to update: a running Pokey is stopped (bringing lent windows home) and started again on the new version.
+They download the latest release, check its SHA-256 checksum and install for your user only, with no admin rights. Pokey goes into your app launcher, Start menu or `~/Applications`, and onto your `PATH`. Run the same command again to update: a running Pokey is stopped (bringing lent windows home) and started again on the new version.
 
 To uninstall:
 - Linux: `rm ~/.local/bin/pokey ~/.local/share/applications/pokey.desktop`
 - Windows: `Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\Pokey", "$([Environment]::GetFolderPath('Programs'))\Pokey.lnk"`
+- macOS: `rm -r ~/Applications/Pokey.app ~/.local/bin/pokey`
 
-Your settings stay in `~/.config/pokey` or `%APPDATA%\pokey`, next to `pokey.log`.
+Your settings stay in `~/.config/pokey`, `%APPDATA%\pokey` or `~/Library/Application Support/pokey`, next to `pokey.log`.
+
+**On macOS**, Pokey needs your OK for three things, under System Settings, Privacy & Security: **Accessibility** (so visitors can click and type), **Input Monitoring** (so your cursor can cross) and **Screen Recording** (for the bubble). macOS asks the first time; the Pokey window lists what's still missing, with a button to each page. The keys are `Ctrl+Option` instead of `Ctrl+Alt`. Pokey isn't signed with an Apple developer certificate, so after an update macOS may ask for these again. Lending windows from a Mac isn't there yet (a Mac can borrow them), and there's no menu bar icon yet.
 
 After that, Pokey **updates itself**: it checks for a new release when it starts and every 6 hours, checks the download against the release's checksum, and restarts into it when nothing is going on (no visit, no lent windows, no file on its way). Everyone in a row needs the same version, so leave this on: when a neighbor turns out to be newer, Pokey checks for it within minutes; it can be turned off under **You**. `pokey update` installs the latest release right away. (Pokey 0.2.0 and older can't update themselves: run the install command once more.)
 
@@ -127,8 +130,9 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [x] Row mode: a neighbor on each side, cursors walk down the row, windows passed hand to hand
 - [x] File sharing, passed down the row
 - [x] Start at login, desktop notifications for file offers
-- [ ] Lending windows from Windows
-- [ ] Tray icon on Windows
+- [x] macOS build, installer and app (needs testing on a real Mac)
+- [ ] Lending windows from Windows and macOS
+- [ ] Tray icon on Windows, menu bar icon on macOS
 - [ ] Drag a window off the screen to lend it
 - [x] Windows `.exe` build
 - [x] Easy one-step install script

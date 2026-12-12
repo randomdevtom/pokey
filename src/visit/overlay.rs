@@ -20,6 +20,8 @@ pub struct Overlay {
     tx: smithay_client_toolkit::reexports::calloop::channel::Sender<Command>,
     #[cfg(windows)]
     tx: windows::Sender,
+    #[cfg(target_os = "macos")]
+    tx: macos::Sender,
 }
 
 #[derive(Debug, Clone)]
@@ -111,7 +113,13 @@ impl Overlay {
                 tx: windows::spawn()?,
             })
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Overlay {
+                tx: macos::spawn()?,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             Ok(Overlay {})
         }
@@ -236,11 +244,11 @@ impl Overlay {
     }
 
     fn send(&self, command: Command) {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
             let _ = self.tx.send(command);
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             tracing::trace!(?command, "overlay");
         }
@@ -1027,6 +1035,205 @@ mod linux {
     delegate_shm!(State);
     delegate_layer!(State);
     delegate_registry!(State);
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    //! One borderless, click-through window per picture, floating above
+    //! everything on every Space. AppKit wants windows made and changed on
+    //! the main thread, where iced runs the app, so commands go there through
+    //! the main dispatch queue. (Without the window, as with `--headless`,
+    //! nothing drains that queue and the overlays stay hidden.)
+
+    use std::{cell::RefCell, collections::HashMap, sync::Arc};
+
+    use anyhow::Result;
+    use dispatch2::DispatchQueue;
+    use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, rc::Retained};
+    use objc2_app_kit::{
+        NSBackingStoreType, NSColor, NSImage, NSImageScaling, NSImageView,
+        NSScreenSaverWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    };
+    use objc2_core_foundation::CFData;
+    use objc2_core_graphics::{
+        CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGDisplayBounds,
+        CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGMainDisplayID,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    use super::{Command, SpriteKind};
+
+    /// Sends commands to the main thread. The pictures hide when the last
+    /// clone goes.
+    #[derive(Clone)]
+    pub struct Sender {
+        _alive: Arc<Alive>,
+    }
+
+    struct Alive;
+
+    impl Drop for Alive {
+        fn drop(&mut self) {
+            DispatchQueue::main().exec_async(|| {
+                WINDOWS.with_borrow_mut(|windows| {
+                    for window in windows.values_mut() {
+                        hide(window);
+                    }
+                });
+            });
+        }
+    }
+
+    impl Sender {
+        pub fn send(&self, command: Command) -> Result<()> {
+            DispatchQueue::main().exec_async(move || {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                WINDOWS.with_borrow_mut(|windows| apply(windows, command, mtm));
+            });
+            Ok(())
+        }
+    }
+
+    pub fn spawn() -> Result<Sender> {
+        Ok(Sender {
+            _alive: Arc::new(Alive),
+        })
+    }
+
+    struct Window {
+        window: Retained<NSWindow>,
+        view: Retained<NSImageView>,
+        size: (i32, i32),
+        painted: bool,
+        shown: bool,
+    }
+
+    thread_local! {
+        /// The windows, made the first time each picture shows (main thread).
+        static WINDOWS: RefCell<HashMap<SpriteKind, Window>> = RefCell::new(HashMap::new());
+    }
+
+    fn make(kind: SpriteKind, mtm: MainThreadMarker) -> Window {
+        let (w, h) = kind.size();
+        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w as f64, h as f64));
+        // SAFETY: a plain borderless window, made on the main thread.
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        // SAFETY: Pokey keeps its own reference, so AppKit must not free the
+        // window when it closes.
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(false);
+        window.setIgnoresMouseEvents(true);
+        window.setLevel(NSScreenSaverWindowLevel);
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        let view = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect);
+        view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
+        window.setContentView(Some(&view));
+        Window {
+            window,
+            view,
+            size: (w, h),
+            painted: false,
+            shown: false,
+        }
+    }
+
+    fn hide(window: &mut Window) {
+        if window.shown {
+            window.window.orderOut(None);
+            window.shown = false;
+        }
+    }
+
+    fn apply(windows: &mut HashMap<SpriteKind, Window>, command: Command, mtm: MainThreadMarker) {
+        match command {
+            Command::Show {
+                sprite,
+                x,
+                y,
+                pixels,
+            } => {
+                let window = windows.entry(sprite).or_insert_with(|| make(sprite, mtm));
+                if let Some(pixels) = pixels {
+                    let Some(image) = picture(&pixels, window.size) else {
+                        return;
+                    };
+                    window.view.setImage(Some(&image));
+                    window.painted = true;
+                }
+                if !window.painted {
+                    return;
+                }
+                // Cocoa counts from the main display's bottom-left corner,
+                // upwards; Pokey from its top-left, downwards.
+                let main = CGDisplayBounds(CGMainDisplayID());
+                let bottom = main.size.height - y - f64::from(window.size.1);
+                window.window.setFrameOrigin(NSPoint::new(x, bottom));
+                if !window.shown {
+                    window.window.orderFrontRegardless();
+                    window.shown = true;
+                }
+            }
+            Command::Hide { sprite } => {
+                if let Some(window) = windows.get_mut(&sprite) {
+                    hide(window);
+                }
+            }
+        }
+    }
+
+    /// Premultiplied BGRA pixels as an image of `w`×`h` points.
+    fn picture(bgra: &[u8], (w, h): (i32, i32)) -> Option<Retained<NSImage>> {
+        let (w, h) = (w as usize, h as usize);
+        if bgra.len() != w * h * 4 {
+            return None;
+        }
+        let data = CFData::from_bytes(bgra);
+        let provider = CGDataProvider::with_cf_data(Some(&data))?;
+        let space = CGColorSpace::new_device_rgb()?;
+        // Little-endian 32-bit words with alpha first: B, G, R, A in memory.
+        let info = CGBitmapInfo(
+            CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0,
+        );
+        // SAFETY: the provider holds `w`×`h` pixels of 4 bytes, rows packed;
+        // no decode array.
+        let image = unsafe {
+            CGImage::new(
+                w,
+                h,
+                8,
+                32,
+                w * 4,
+                Some(&space),
+                info,
+                Some(&provider),
+                std::ptr::null(),
+                false,
+                CGColorRenderingIntent::RenderingIntentDefault,
+            )
+        }?;
+        Some(NSImage::initWithCGImage_size(
+            NSImage::alloc(),
+            &image,
+            NSSize::new(w as f64, h as f64),
+        ))
+    }
 }
 
 #[cfg(windows)]
