@@ -233,7 +233,7 @@ struct Start {
 }
 
 /// How often Pokey looks for a new release.
-const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const UPDATE_EVERY: Duration = Duration::from_secs(5 * 60);
 /// The least time between update checks prompted by a newer neighbor.
 const MISMATCH_RECHECK: Duration = Duration::from_secs(5 * 60);
 /// The first check waits this long, so starting Pokey stays quick.

@@ -84,7 +84,9 @@ fn run(mut command: Command) -> Result<Vec<u8>> {
 pub fn latest() -> Result<String> {
     // github.com/<repo>/releases/latest redirects to .../releases/tag/v<version>.
     let mut command = curl();
+    // Headers only: cheap enough to ask every few minutes.
     command.args([
+        "--head",
         "--output",
         if cfg!(windows) { "NUL" } else { "/dev/null" },
         "--write-out",
