@@ -150,8 +150,9 @@ Decided 2026-12-12; replaces "one friend" from the first interview.
 - **Everyone sits in a row.** Each person has at most a left and a right neighbor and pairs only with them. A row can be as long as people like; nobody needs to know everyone.
 - **One door for everyone**, plus a **block** switch per friend that keeps just them out.
 - **Cursors walk the row:** crossing your neighbor's far edge takes you on to *their* neighbor. The neighbor relays (your input and the far screen's bubble frames go through them).
-- **Windows travel the row:** `Ctrl+Alt+S` then ← or → hands the focused window to that neighbor. Whoever holds a lent window can hand it on the same way; each hop relays frames and input. Closing it anywhere sends it straight home.
-- **The window shows the row**: everyone in order, you highlighted, who is connected, whose door is open, where your cursor is.
+- **Windows travel the row:** `Ctrl+Alt+S` lends the focused window to the nearer open neighbor (`pokey lend --edge left|right` picks one). A borrowed window has a bar with **Pass to …** / **Give back**; `Ctrl+Alt+S` on it passes it on away from whoever lent it, or gives it back at the end of the row. Each hop relays frames and input (passed windows use ids with the top bit set). Closing it hands it back one step; an owner or holder leaving sends it home or back. (Built instead of the "Ctrl+Alt+S then ←/→" prompt: a bar is easier to discover, and needs no keyboard grab.)
+- **Relaying a visitor:** the host passes input on and sends replies back; `Relayed` tells the next owner who the visitor really is, `Returning` says where they crossed back. One cursor per neighbor at a time: my own cursor can't cross to the neighbor I'm passing a visitor to, and nobody is passed on while I'm out visiting.
+- **The window shows the row**: your seat between the left and right seats, plus "Whole row: …" once someone sits past a neighbor. Each neighbor tells the other who sits past them (`Beyond`), capped at six and cut where the row loops back.
 - Edges are left and right only from now on.
 
 ## Gun and effects
