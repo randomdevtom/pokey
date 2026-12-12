@@ -162,6 +162,8 @@ pub struct Config {
     pub keep_door_open: bool,
     /// The door state when Pokey last ran. Only used with `keep_door_open`.
     pub door_open: bool,
+    /// Turns off installing new releases automatically.
+    pub auto_update_off: bool,
 }
 
 impl Config {

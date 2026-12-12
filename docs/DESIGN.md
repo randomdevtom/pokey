@@ -23,7 +23,8 @@ This document records the decisions made before development started (December 20
 - **Language:** Rust, a single binary, no web UI.
 - **License:** GPL-3.0-or-later. This is required because Pokey uses lan-mouse's `input-capture` crate, which is GPL-3.0.
 - **Peers:** exactly one paired friend in v1. Store friends as a list so more can be added later without migrating data.
-- **Ambition:** a fun open-source project. End-to-end encryption, explicit pairing and the door. No code signing or auto-update for now.
+- **Ambition:** a fun open-source project. End-to-end encryption, explicit pairing and the door. No code signing.
+- **Auto-update** (added later, by request): Pokey checks `github.com/<repo>/releases/latest` at start (after 30 s) and every 6 h, downloads its platform's asset with `curl` (Linux desktops and Windows 10+ ship it), verifies it against the release's `.sha256`, and swaps it in (Linux: rename over the running binary; Windows: move the running `.exe` aside to `pokey.exe.old`, removed on the next start). It restarts into the new version once idle (no visit, no visitor, no lent or borrowed windows, no pairing), starting hidden in the tray if there is one. Development builds and binaries under a `target/` folder never update. The checksum guards against broken downloads, not a compromised release: the trust is the same as the install one-liner's. Turn it off with **Update automatically** in the You card. The protocol version (now 1) is checked at hello; a mismatch is shown in the friend card ("runs an older/newer Pokey").
 
 ## Networking
 

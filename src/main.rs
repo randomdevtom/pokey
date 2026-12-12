@@ -2,7 +2,14 @@
 // `attach_parent_console` for output when started from a terminal.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::{fs::File, time::Duration};
+use std::{
+    fs::File,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -35,6 +42,10 @@ struct Cli {
     #[arg(long)]
     headless: bool,
 
+    /// Wait for a Pokey that is quitting (used when restarting after an update).
+    #[arg(long, hide = true)]
+    replace: bool,
+
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -64,6 +75,8 @@ enum Cmd {
     Flick,
     /// Lend the focused window to your friend (what Ctrl+Alt+S runs).
     Lend,
+    /// Install the latest Pokey release now, if it is newer.
+    Update,
     /// Bring every lent window home.
     BringBack,
     /// Open or close the running Pokey's door.
@@ -93,18 +106,17 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     attach_parent_console();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("pokey=info")),
-        )
-        .with_target(false)
-        .init();
-
     let cli = Cli::parse();
+    init_logging(cli.command.is_none(), cli.fake_friend);
     let runtime = Runtime::new()?;
+    let start = Start {
+        fake: cli.fake_friend,
+        replace: cli.replace,
+    };
     match cli.command {
-        None if cli.headless => runtime.block_on(run_headless(cli.fake_friend)),
-        None => run_window(&runtime, cli.fake_friend, cli.hidden),
+        None if cli.headless => runtime.block_on(run_headless(start)),
+        None => run_window(&runtime, start, cli.hidden),
+        Some(Cmd::Update) => update_now(),
         Some(Cmd::Pair { edge, profile }) => runtime.block_on(pair(edge, profile)),
         Some(Cmd::Join { code, profile }) => runtime.block_on(join(&code, profile)),
         Some(Cmd::Status) => status(),
@@ -117,6 +129,135 @@ fn main() -> Result<()> {
             println!("Friend forgotten.");
             Ok(())
         }
+    }
+}
+
+/// Logs to the terminal, and for the app itself also to `pokey.log` next to
+/// the settings (started from a launcher, the terminal goes nowhere).
+fn init_logging(app: bool, fake: bool) {
+    use tracing_subscriber::{Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+
+    let filter =
+        || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("pokey=info"));
+    let file = app
+        .then(|| {
+            let store = Store::default_location().ok()?;
+            std::fs::create_dir_all(store.dir()).ok()?;
+            let path = store
+                .dir()
+                .join(if fake { "pokey-fake.log" } else { "pokey.log" });
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000) {
+                let _ = std::fs::rename(&path, path.with_extension("old.log"));
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()
+        })
+        .flatten();
+    let terminal = fmt::layer().with_target(false).with_filter(filter());
+    let registry = tracing_subscriber::registry().with(terminal);
+    match file {
+        Some(file) => registry
+            .with(
+                fmt::layer()
+                    .with_target(false)
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(file))
+                    .with_filter(filter()),
+            )
+            .init(),
+        None => registry.init(),
+    }
+}
+
+fn update_now() -> Result<()> {
+    use pokey::update;
+    update::target()?;
+    println!(
+        "Pokey {} is installed. Checking for a newer release…",
+        update::CURRENT
+    );
+    match update::check_and_install()? {
+        Some(version) => {
+            println!("Installed Pokey {version}. A running Pokey switches to it when it restarts.")
+        }
+        None => println!("This is the latest release."),
+    }
+    Ok(())
+}
+
+/// How the app starts.
+#[derive(Clone, Copy)]
+struct Start {
+    /// Against the simulated friend.
+    fake: bool,
+    /// Wait for a quitting Pokey to let go of the lock (after an update).
+    replace: bool,
+}
+
+/// How often Pokey looks for a new release.
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// The first check waits this long, so starting Pokey stays quick.
+const FIRST_UPDATE_CHECK: Duration = Duration::from_secs(30);
+
+/// Checks for releases; once one is installed, waits until nothing is going
+/// on (no visit, no lent windows, no pairing) and asks Pokey to restart.
+async fn auto_update(
+    store: Store,
+    mut state: watch::Receiver<AppState>,
+    commands: mpsc::UnboundedSender<Command>,
+    restart: Arc<AtomicBool>,
+) {
+    use pokey::update;
+    if let Err(e) = update::target() {
+        tracing::debug!("no automatic updates: {e:#}");
+        return;
+    }
+    tokio::time::sleep(FIRST_UPDATE_CHECK).await;
+    loop {
+        let on = store.load_config().map_or(true, |c| !c.auto_update_off);
+        if on {
+            match tokio::task::spawn_blocking(update::check_and_install).await {
+                Ok(Ok(Some(version))) => {
+                    tracing::info!("installed Pokey {version}; restarting into it when idle");
+                    let idle = state
+                        .wait_for(|s| {
+                            !s.visiting
+                                && !s.visitor_here
+                                && s.lending == 0
+                                && s.borrowed == 0
+                                && s.pairing == app::Pairing::Idle
+                        })
+                        .await
+                        .is_ok();
+                    if idle {
+                        restart.store(true, Ordering::SeqCst);
+                        let _ = commands.send(Command::Quit);
+                    }
+                    return;
+                }
+                Ok(Ok(None)) => tracing::debug!("Pokey is up to date"),
+                Ok(Err(e)) => tracing::info!("update check failed: {e:#}"),
+                Err(e) => tracing::warn!("update check crashed: {e}"),
+            }
+        }
+        tokio::time::sleep(UPDATE_EVERY).await;
+    }
+}
+
+/// After an update: start the new Pokey with this one's arguments.
+fn relaunch(window_in_tray: bool) {
+    let mut args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--replace")
+        .collect();
+    if window_in_tray && !args.iter().any(|a| a == "--hidden") {
+        args.push("--hidden".into());
+    }
+    if let Err(e) = pokey::update::relaunch(&args) {
+        tracing::warn!("{e:#}");
     }
 }
 
@@ -133,11 +274,16 @@ struct Core {
     _lock: Option<File>,
     /// Keeps Ctrl+Alt+Q flicking visitors out.
     _eject: Option<pokey::eject::Guard>,
+    /// Set when Pokey quits to restart into an update.
+    restart: Arc<AtomicBool>,
 }
 
 /// `window`: the Pokey window runs (with a tray icon where possible).
-async fn start_core(fake: bool, window: bool) -> Result<Core> {
+async fn start_core(start: Start, window: bool) -> Result<Core> {
+    let Start { fake, replace } = start;
     let mut lock = None;
+    let restart = Arc::new(AtomicBool::new(false));
+    let mut updates_from = None;
     let (endpoint, store, friend_addr, fake) = if fake {
         let fake = fake_friend::start().await?;
         (
@@ -148,7 +294,9 @@ async fn start_core(fake: bool, window: bool) -> Result<Core> {
         )
     } else {
         let store = Store::default_location()?;
-        lock = Some(lock_single_instance(&store)?);
+        lock = Some(lock_single_instance(&store, replace).await?);
+        pokey::update::clean_up();
+        updates_from = Some(store.clone());
         let endpoint = link::bind_endpoint(store.secret_key()?).await?;
         (endpoint, store, None, None)
     };
@@ -184,6 +332,15 @@ async fn start_core(fake: bool, window: bool) -> Result<Core> {
         }
     });
 
+    if let Some(store) = updates_from {
+        tokio::spawn(auto_update(
+            store,
+            state.clone(),
+            commands.clone(),
+            restart.clone(),
+        ));
+    }
+
     let task = tokio::spawn(async move {
         // Keep the simulated friend and the tray's window requests alive.
         let _fake = fake;
@@ -210,22 +367,33 @@ async fn start_core(fake: bool, window: bool) -> Result<Core> {
         task,
         _lock: lock,
         _eject: eject,
+        restart,
     })
 }
 
-fn lock_single_instance(store: &Store) -> Result<File> {
+/// `replace`: a Pokey that is quitting may still hold the lock; wait for it.
+async fn lock_single_instance(store: &Store, replace: bool) -> Result<File> {
     std::fs::create_dir_all(store.dir())?;
     let file = File::create(store.dir().join("pokey.lock"))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            bail!("Pokey is already running (look for its icon in the tray)")
+    let mut waited = Duration::ZERO;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock)
+                if replace && waited < Duration::from_secs(15) =>
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                waited += Duration::from_millis(200);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("Pokey is already running (look for its icon in the tray)")
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }
 
-fn run_window(runtime: &Runtime, fake: bool, hidden: bool) -> Result<()> {
+fn run_window(runtime: &Runtime, start: Start, hidden: bool) -> Result<()> {
     let Core {
         commands,
         state,
@@ -235,7 +403,8 @@ fn run_window(runtime: &Runtime, fake: bool, hidden: bool) -> Result<()> {
         task,
         _lock,
         _eject,
-    } = runtime.block_on(start_core(fake, true))?;
+        restart,
+    } = runtime.block_on(start_core(start, true))?;
 
     let shown = ui::run(ui::Handles {
         commands: commands.clone(),
@@ -252,14 +421,23 @@ fn run_window(runtime: &Runtime, fake: bool, hidden: bool) -> Result<()> {
         .context("Pokey took too long to stop")?;
     stopped??;
     shown.context("the window failed")?;
+    drop((_lock, _eject));
+    if restart.load(Ordering::SeqCst) {
+        relaunch(has_tray);
+    }
     Ok(())
 }
 
-async fn run_headless(fake: bool) -> Result<()> {
-    let core = start_core(fake, false).await?;
+async fn run_headless(start: Start) -> Result<()> {
+    let core = start_core(start, false).await?;
     println!("Type `open`, `close`, `keep`, `forget` or `quit`.");
     tokio::spawn(console(core.commands.clone(), core.state.clone()));
     core.task.await??;
+    let restart = core.restart.load(Ordering::SeqCst);
+    drop((core._lock, core._eject));
+    if restart {
+        relaunch(false);
+    }
     Ok(())
 }
 

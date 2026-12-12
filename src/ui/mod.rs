@@ -165,6 +165,7 @@ enum Message {
     WindowClosed(window::Id),
     ToggleDoor,
     KeepDoorOpen(bool),
+    AutoUpdate(bool),
     NameChanged(String),
     SaveName,
     ColorPicked(Color),
@@ -271,6 +272,7 @@ impl Ui {
             }
             Message::ToggleDoor => self.send(Command::SetDoor(!self.state.door_open)),
             Message::KeepDoorOpen(keep) => self.send(Command::SetKeepDoorOpen(keep)),
+            Message::AutoUpdate(on) => self.send(Command::SetAutoUpdate(on)),
             Message::NameChanged(name) => self.name = name,
             Message::SaveName => {
                 let name = self.name.trim();
@@ -455,7 +457,19 @@ impl Ui {
         } else {
             pill("Offline", MUTED)
         };
-        let detail = if self.state.flicked {
+        let detail = if let Some(theirs) = friend.mismatch {
+            if theirs < crate::protocol::PROTOCOL_VERSION {
+                format!(
+                    "{} runs an older Pokey. They need to update: run the install command again.",
+                    friend.name
+                )
+            } else {
+                format!(
+                    "{} runs a newer Pokey. Update yours: run the install command again, or wait for the automatic update.",
+                    friend.name
+                )
+            }
+        } else if self.state.flicked {
             format!(
                 "{} flicked you out! You can visit again in a few seconds.",
                 friend.name
@@ -677,6 +691,16 @@ impl Ui {
                 text("Color").size(13).color(MUTED),
                 swatches,
                 text("Your cursor and the windows you lend show up in this color on your friend's screen.")
+                    .size(12)
+                    .color(MUTED),
+                toggler(self.state.auto_update)
+                    .label(format!(
+                        "Update automatically (Pokey {})",
+                        crate::update::CURRENT
+                    ))
+                    .text_size(14)
+                    .on_toggle(Message::AutoUpdate),
+                text("New versions install in the background and Pokey restarts into them when nothing is going on. You and your friend need the same version.")
                     .size(12)
                     .color(MUTED),
             ]

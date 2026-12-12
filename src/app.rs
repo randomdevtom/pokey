@@ -17,7 +17,7 @@ use crate::{
     lend::{self, Lender, LenderEvent},
     link::{self, AbortOnDrop, FriendTarget, LinkEvent, Local},
     pairing,
-    protocol::{Input, Message},
+    protocol::{Input, Message, PROTOCOL_VERSION},
     visit::{
         Emulator,
         bubble::Streamer,
@@ -36,6 +36,8 @@ const CONFIG_POLL: Duration = Duration::from_secs(2);
 pub struct AppState {
     pub door_open: bool,
     pub keep_door_open: bool,
+    /// New releases install themselves.
+    pub auto_update: bool,
     pub me: Profile,
     pub friend: Option<FriendState>,
     pub pairing: Pairing,
@@ -173,6 +175,8 @@ pub struct FriendState {
     pub edge: Edge,
     pub connected: bool,
     pub door_open: bool,
+    /// Their protocol version, when it isn't mine: one of us must update.
+    pub mismatch: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -211,6 +215,8 @@ pub enum Command {
     Lend,
     /// Bring every lent window home.
     ReturnLent,
+    /// Install new releases automatically, or not.
+    SetAutoUpdate(bool),
     /// Pokey window → core: input on a proxy of my friend's window; `at` is
     /// the pointer as a fraction of the window.
     BorrowedInput {
@@ -398,6 +404,7 @@ pub async fn run(
         state.send_replace(AppState {
             door_open,
             keep_door_open: config.keep_door_open,
+            auto_update: !config.auto_update_off,
             me: config.me.clone(),
             friend: friend.clone(),
             pairing: pairing.clone(),
@@ -425,6 +432,9 @@ pub async fn run(
                         c.keep_door_open = keep;
                         c.door_open = open;
                     });
+                }
+                Some(Command::SetAutoUpdate(on)) => {
+                    save(&store, &mut config, |c| c.auto_update_off = !on);
                 }
                 Some(Command::SetProfile(profile)) => {
                     local.send_modify(|l| l.profile = profile.clone());
@@ -563,8 +573,13 @@ pub async fn run(
                 if let Some(live) = friend.as_mut() {
                     match event {
                         LinkEvent::Visit(_) => {}
+                        LinkEvent::VersionMismatch { theirs } => {
+                            warn!(theirs, ours = PROTOCOL_VERSION, "your friend runs another version of Pokey");
+                            live.mismatch = Some(theirs);
+                        }
                         LinkEvent::Connected { name, color, door_open } => {
                             live.connected = true;
+                            live.mismatch = None;
                             live.door_open = door_open;
                             save_friend_profile(&store, &mut config, live, name, color);
                         }
@@ -885,6 +900,7 @@ fn friend_state(config: &Config) -> Option<FriendState> {
         edge: f.edge,
         connected: false,
         door_open: false,
+        mismatch: None,
     })
 }
 
@@ -893,6 +909,7 @@ fn keep_live(mut fresh: FriendState, previous: Option<&FriendState>) -> FriendSt
     if let Some(previous) = previous {
         fresh.connected = previous.connected;
         fresh.door_open = previous.door_open;
+        fresh.mismatch = previous.mismatch;
     }
     fresh
 }

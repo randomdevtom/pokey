@@ -1,0 +1,240 @@
+//! Auto-update from Pokey's GitHub releases.
+//!
+//! Pokey asks which release is the latest, downloads the binary for this
+//! system, checks it against the release's `.sha256` file, and swaps it in
+//! for the running one. The caller restarts Pokey when nothing is going on.
+//! Downloads use `curl`, which Linux desktops and Windows 10+ ship.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+
+const REPO: &str = "randomdevtom/pokey";
+
+/// This Pokey's version.
+pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+
+/// The release asset for this system.
+fn asset() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("pokey-linux-x86_64"),
+        ("linux", "aarch64") => Some("pokey-linux-aarch64"),
+        ("windows", "x86_64") => Some("pokey-windows-x86_64.exe"),
+        _ => None,
+    }
+}
+
+/// The binary an update would replace, or why there is none.
+pub fn target() -> Result<PathBuf> {
+    if cfg!(debug_assertions) {
+        bail!("development builds don't update themselves");
+    }
+    asset().context("no Pokey releases are built for this system")?;
+    let exe = std::env::current_exe().context("cannot tell where Pokey is installed")?;
+    let exe = exe.canonicalize().unwrap_or(exe);
+    if exe.components().any(|c| c.as_os_str() == "target") {
+        bail!("Pokey runs from a build directory; it won't replace itself there");
+    }
+    Ok(exe)
+}
+
+fn curl() -> Command {
+    let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    command.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--retry",
+        "2",
+        "--max-time",
+        "300",
+        "--user-agent",
+        "pokey-updater",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+fn run(mut command: Command) -> Result<Vec<u8>> {
+    let output = command
+        .output()
+        .context("cannot run curl to check for updates")?;
+    if !output.status.success() {
+        bail!(
+            "download failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+/// The latest release's version, like `0.3.0`.
+pub fn latest() -> Result<String> {
+    // github.com/<repo>/releases/latest redirects to .../releases/tag/v<version>.
+    let mut command = curl();
+    command.args([
+        "--output",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+        "--write-out",
+        "%{url_effective}",
+        &format!("https://github.com/{REPO}/releases/latest"),
+    ]);
+    let url = String::from_utf8(run(command)?).context("odd answer from GitHub")?;
+    let tag = url.trim().rsplit('/').next().unwrap_or_default();
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    parse(version).with_context(|| format!("no release version in {url}"))?;
+    Ok(version.to_string())
+}
+
+/// `major.minor.patch`, ignoring anything after a `-`.
+fn parse(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version.split('-').next()?;
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+    let parsed = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(parsed)
+}
+
+/// Whether `candidate` is a later version than `current`.
+pub fn newer(candidate: &str, current: &str) -> bool {
+    match (parse(candidate), parse(current)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
+/// Downloads `version`, checks it, and puts it in place of the running
+/// binary (which keeps running until restarted).
+pub fn install(version: &str) -> Result<()> {
+    let exe = target()?;
+    let asset = asset().context("no Pokey releases are built for this system")?;
+    let dir = exe.parent().context("Pokey's folder")?;
+    let url = format!("https://github.com/{REPO}/releases/download/v{version}/{asset}");
+
+    let mut sums = curl();
+    sums.arg(format!("{url}.sha256"));
+    let sums = String::from_utf8(run(sums)?).context("odd checksum file")?;
+    let expected = sums
+        .split_whitespace()
+        .next()
+        .context("empty checksum file")?
+        .to_ascii_lowercase();
+
+    let download = dir.join(".pokey.update");
+    let mut get = curl();
+    get.arg("--output").arg(&download).arg(&url);
+    if let Err(e) = run(get) {
+        let _ = std::fs::remove_file(&download);
+        return Err(e);
+    }
+    let actual = sha256_hex(&std::fs::read(&download)?);
+    if actual != expected {
+        let _ = std::fs::remove_file(&download);
+        bail!("the downloaded Pokey {version} does not match its checksum; not installing it");
+    }
+    swap(&exe, &download)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[cfg(unix)]
+fn swap(exe: &Path, new: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(new, std::fs::Permissions::from_mode(0o755))?;
+    // Renaming over a running binary is fine: it keeps running from the old file.
+    std::fs::rename(new, exe).context("cannot replace the Pokey binary")
+}
+
+#[cfg(windows)]
+fn swap(exe: &Path, new: &Path) -> Result<()> {
+    // A running .exe can't be overwritten, but it can be renamed out of the way.
+    let old = old_exe(exe);
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(exe, &old).context("cannot move the running Pokey aside")?;
+    if let Err(e) = std::fs::rename(new, exe) {
+        let _ = std::fs::rename(&old, exe);
+        return Err(e).context("cannot put the new Pokey in place");
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn swap(_exe: &Path, _new: &Path) -> Result<()> {
+    bail!("updating is not supported on this system")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn old_exe(exe: &Path) -> PathBuf {
+    exe.with_extension("exe.old")
+}
+
+/// Removes what an earlier update left behind.
+pub fn clean_up() {
+    let Ok(exe) = target() else { return };
+    if let Some(dir) = exe.parent() {
+        let _ = std::fs::remove_file(dir.join(".pokey.update"));
+    }
+    if cfg!(windows) {
+        let _ = std::fs::remove_file(old_exe(&exe));
+    }
+}
+
+/// Installs the latest release if it is newer. `Some(version)` when it did.
+pub fn check_and_install() -> Result<Option<String>> {
+    target()?;
+    let latest = latest()?;
+    if !newer(&latest, CURRENT) {
+        return Ok(None);
+    }
+    install(&latest)?;
+    Ok(Some(latest))
+}
+
+/// Starts the (updated) Pokey again with `args`; it waits for this one to quit.
+pub fn relaunch(args: &[String]) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    // On Linux, current_exe of a replaced binary ends in " (deleted)".
+    let exe = target().unwrap_or(exe);
+    let mut command = Command::new(exe);
+    command.args(args).arg("--replace");
+    command.spawn().context("cannot start the updated Pokey")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(newer("0.10.0", "0.9.9"));
+        assert!(newer("1.0.0", "0.3.0"));
+        assert!(!newer("0.3.0", "0.3.0"));
+        assert!(!newer("0.2.9", "0.3.0"));
+        assert!(!newer("garbage", "0.3.0"));
+        assert_eq!(parse("0.3.0-rc1"), Some((0, 3, 0)));
+        assert_eq!(parse("0.3"), None);
+    }
+
+    #[test]
+    fn checksum_is_lowercase_hex() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

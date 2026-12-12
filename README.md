@@ -28,7 +28,9 @@ To uninstall:
 - Linux: `rm ~/.local/bin/pokey ~/.local/share/applications/pokey.desktop`
 - Windows: `Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\Pokey", "$([Environment]::GetFolderPath('Programs'))\Pokey.lnk"`
 
-Your settings stay in `~/.config/pokey` or `%APPDATA%\pokey`.
+Your settings stay in `~/.config/pokey` or `%APPDATA%\pokey`, next to `pokey.log`.
+
+After that, Pokey **updates itself**: it checks for a new release when it starts and every 6 hours, checks the download against the release's checksum, and restarts into it when nothing is going on (no visit, no lent windows). You and your friend need the same version, so leave this on; it can be turned off in the **You** card. `pokey update` installs the latest release right away. (Pokey 0.2.0 and older can't update themselves: run the install command once more.)
 
 ## Try it
 

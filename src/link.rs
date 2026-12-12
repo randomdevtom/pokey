@@ -97,6 +97,9 @@ pub enum LinkEvent {
     Visit(Message),
     /// The connection to the friend went away.
     Disconnected,
+    /// The friend's Pokey speaks another protocol version: one of us must
+    /// update.
+    VersionMismatch { theirs: u16 },
 }
 
 /// What this side tells the friend, kept current by the app.
@@ -261,6 +264,9 @@ async fn session(
         bail!("expected hello, got {hello:?}");
     };
     if version != PROTOCOL_VERSION {
+        let _ = events
+            .send(LinkEvent::VersionMismatch { theirs: version })
+            .await;
         bail!(
             "friend runs protocol version {version}, this Pokey runs {PROTOCOL_VERSION}: update both"
         );

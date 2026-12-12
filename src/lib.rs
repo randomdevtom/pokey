@@ -15,4 +15,5 @@ pub mod protocol;
 #[cfg(target_os = "linux")]
 pub mod tray;
 pub mod ui;
+pub mod update;
 pub mod visit;
