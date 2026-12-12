@@ -6,6 +6,10 @@
 //! - Hyprland: Pokey binds it to `pokey flick`, which tells the running
 //!   Pokey through a local socket.
 //! - Windows: a system-wide hotkey.
+//!
+//! `pokey flick`, `lend`, `door`, `send`, `bring-back` and a second `pokey`
+//! (which asks for the window) reach the running Pokey through a local
+//! socket on Linux and a per-user named pipe on Windows.
 
 use std::path::PathBuf;
 
@@ -84,8 +88,43 @@ pub fn send_file(path: &std::path::Path, edge: Option<Edge>) -> Result<()> {
     send(&format!("send {side} {path}"))
 }
 
+/// One command line from `pokey <command>` (the socket, or the pipe on
+/// Windows).
+fn handle_line(
+    line: &str,
+    commands: &mpsc::UnboundedSender<Command>,
+    open_window: &mpsc::UnboundedSender<()>,
+) {
+    let command = match line.trim() {
+        "flick" => {
+            debug!("eject key pressed");
+            Command::Flick
+        }
+        "lend" => {
+            debug!("lend key pressed");
+            Command::Lend(None)
+        }
+        "lend left" => Command::Lend(Some(Edge::Left)),
+        "lend right" => Command::Lend(Some(Edge::Right)),
+        "door open" => Command::SetDoor(true),
+        "door close" => Command::SetDoor(false),
+        "bring-back" => Command::ReturnLent,
+        "show" => {
+            let _ = open_window.send(());
+            return;
+        }
+        other => match parse_send(other) {
+            Some(command) => command,
+            None => {
+                debug!("unknown command: {other:?}");
+                return;
+            }
+        },
+    };
+    let _ = commands.send(command);
+}
+
 /// `send <left|right|any> <path>` from the socket.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_send(line: &str) -> Option<Command> {
     let rest = line.strip_prefix("send ")?;
     let (side, path) = rest.split_once(' ')?;
@@ -112,7 +151,11 @@ pub fn send(command: &str) -> Result<()> {
         stream.write_all(format!("{command}\n").as_bytes())?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        platform::send_to(&platform::pipe_name(), command)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = command;
         anyhow::bail!("on this system, use the keys instead (Ctrl+Alt+Q, Ctrl+Alt+S)")
@@ -189,40 +232,7 @@ mod platform {
                 };
                 let mut line = String::new();
                 if BufReader::new(stream).read_line(&mut line).await.is_ok() {
-                    match line.trim() {
-                        "flick" => {
-                            debug!("eject key pressed");
-                            let _ = commands.send(Command::Flick);
-                        }
-                        "lend" => {
-                            debug!("lend key pressed");
-                            let _ = commands.send(Command::Lend(None));
-                        }
-                        "lend left" => {
-                            let _ = commands.send(Command::Lend(Some(Edge::Left)));
-                        }
-                        "lend right" => {
-                            let _ = commands.send(Command::Lend(Some(Edge::Right)));
-                        }
-                        "door open" => {
-                            let _ = commands.send(Command::SetDoor(true));
-                        }
-                        "door close" => {
-                            let _ = commands.send(Command::SetDoor(false));
-                        }
-                        "bring-back" => {
-                            let _ = commands.send(Command::ReturnLent);
-                        }
-                        "show" => {
-                            let _ = open_window.send(());
-                        }
-                        other if other.starts_with("send ") => {
-                            if let Some(command) = parse_send(other) {
-                                let _ = commands.send(command);
-                            }
-                        }
-                        other => debug!("unknown command on the socket: {other:?}"),
-                    }
+                    handle_line(&line, &commands, &open_window);
                 }
             }
         });
@@ -291,13 +301,90 @@ mod platform {
 
     use super::*;
 
-    /// The hotkey lives as long as Pokey (its thread is never stopped).
-    pub struct Guard;
+    /// The hotkeys live as long as Pokey (their thread is never stopped);
+    /// the pipe as long as this.
+    pub struct Guard {
+        _pipe: Option<crate::link::AbortOnDrop<()>>,
+    }
+
+    /// The pipe `pokey <command>` talks to, one per user. `POKEY_SOCKET`
+    /// (a pipe name) overrides it.
+    pub fn pipe_name() -> String {
+        if let Some(name) = std::env::var_os("POKEY_SOCKET") {
+            return name.to_string_lossy().into_owned();
+        }
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let user: String = user
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+        format!(r"\\.\pipe\pokey-{user}")
+    }
+
+    /// Sends one command line to the Pokey listening on `name`.
+    pub fn send_to(name: &str, command: &str) -> Result<()> {
+        use std::io::Write;
+
+        use anyhow::Context;
+        let mut pipe = std::fs::OpenOptions::new()
+            .write(true)
+            .open(name)
+            .context("Pokey is not running")?;
+        pipe.write_all(format!("{command}\n").as_bytes())?;
+        Ok(())
+    }
+
+    /// Listens on `name` for command lines until dropped.
+    pub fn serve(
+        name: &str,
+        commands: mpsc::UnboundedSender<Command>,
+        open_window: mpsc::UnboundedSender<()>,
+    ) -> Result<crate::link::AbortOnDrop<()>> {
+        use tokio::{
+            io::{AsyncBufReadExt, BufReader},
+            net::windows::named_pipe::ServerOptions,
+        };
+        let name = name.to_string();
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)?;
+        let task = tokio::spawn(async move {
+            loop {
+                if server.connect().await.is_err() {
+                    break;
+                }
+                // The next one waits for the next client while this is read.
+                let next = match ServerOptions::new().create(&name) {
+                    Ok(next) => next,
+                    Err(e) => {
+                        warn!("the command pipe stopped: {e}");
+                        break;
+                    }
+                };
+                let client = std::mem::replace(&mut server, next);
+                let (commands, open_window) = (commands.clone(), open_window.clone());
+                tokio::spawn(async move {
+                    let mut line = String::new();
+                    if BufReader::new(client).read_line(&mut line).await.is_ok() {
+                        handle_line(&line, &commands, &open_window);
+                    }
+                });
+            }
+        });
+        Ok(crate::link::AbortOnDrop(task))
+    }
 
     pub fn install(
         commands: mpsc::UnboundedSender<Command>,
-        _open_window: mpsc::UnboundedSender<()>,
+        open_window: mpsc::UnboundedSender<()>,
     ) -> Result<Guard> {
+        let pipe = match serve(&pipe_name(), commands.clone(), open_window) {
+            Ok(pipe) => Some(pipe),
+            Err(e) => {
+                warn!("`pokey` commands won't reach this Pokey: {e}");
+                None
+            }
+        };
         let (ready_tx, ready) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("pokey-hotkey".into())
@@ -337,11 +424,55 @@ mod platform {
                 }
             })?;
         match ready.recv() {
-            Ok(true) => {
-                info!("Ctrl+Alt+Q flicks visitors out");
-                Ok(Guard)
+            Ok(true) => info!("Ctrl+Alt+Q flicks visitors out"),
+            _ => warn!("Ctrl+Alt+Q is taken by another program"),
+        }
+        Ok(Guard { _pipe: pipe })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn commands_come_through_the_pipe() {
+            let name = format!(r"\\.\pipe\pokey-test-{}", std::process::id());
+            let (commands, mut commands_rx) = mpsc::unbounded_channel();
+            let (open, mut open_rx) = mpsc::unbounded_channel();
+            let _pipe = serve(&name, commands, open).unwrap();
+            for line in ["door open", "show", "send left C:\\photo.png"] {
+                let name = name.clone();
+                tokio::task::spawn_blocking(move || send_to(&name, line))
+                    .await
+                    .unwrap()
+                    .unwrap();
             }
-            _ => anyhow::bail!("Ctrl+Alt+Q is taken by another program"),
+            let within = std::time::Duration::from_secs(5);
+            let first = tokio::time::timeout(within, commands_rx.recv())
+                .await
+                .unwrap();
+            assert!(matches!(first, Some(Command::SetDoor(true))), "{first:?}");
+            tokio::time::timeout(within, open_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let file = tokio::time::timeout(within, commands_rx.recv())
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    &file,
+                    Some(Command::SendFile {
+                        to: Some(Edge::Left),
+                        ..
+                    })
+                ),
+                "{file:?}"
+            );
+            // A second Pokey can't take the same pipe.
+            let (c2, _) = mpsc::unbounded_channel();
+            let (o2, _) = mpsc::unbounded_channel();
+            assert!(serve(&name, c2, o2).is_err());
         }
     }
 }
