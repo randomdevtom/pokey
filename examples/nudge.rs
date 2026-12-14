@@ -19,6 +19,11 @@ use input_event::{BTN_LEFT, Event, KeyboardEvent, PointerEvent};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
+    // The Windows and macOS emulation start key repeats with spawn_local.
+    tokio::task::LocalSet::new().run_until(nudge()).await
+}
+
+async fn nudge() -> anyhow::Result<()> {
     let mut emulation = InputEmulation::new(None).await?;
     emulation.create(0).await;
     for arg in std::env::args().skip(1) {

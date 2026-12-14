@@ -336,6 +336,12 @@ async fn walk(
         if let Some(gun) = gun {
             let _ = send(gun).await;
         }
+        // A key, as typing would (Shift: harmless anywhere).
+        if step == WALK_IN / 2 {
+            for pressed in [true, false] {
+                let _ = send(Message::Input(Input::Key { key: 42, pressed })).await;
+            }
+        }
         if step > WALK_IN && step < WALK_IN + CIRCLE && (step - WALK_IN).is_multiple_of(70) {
             for pressed in [true, false] {
                 let _ = send(Message::Input(Input::Button {

@@ -34,35 +34,94 @@ const LOCK_MASK: u32 = 2;
 
 /// Injects the visitor's clicks, scrolls and keys on this computer.
 pub enum Emulator {
-    /// The real input emulation, created on first use.
-    Native {
-        emulation: Option<InputEmulation>,
-        pressed: Vec<u32>,
-        caps_locked: bool,
-    },
+    /// The real input emulation, on a thread of its own (started on first
+    /// use).
+    Native { thread: Option<EmulatorThread> },
     /// Logs instead of injecting (the simulated friend).
     Fake,
 }
 
+type Job = (Input, tokio::sync::oneshot::Sender<Result<()>>);
+
+/// The thread that owns the input emulation. On Windows and macOS it starts
+/// key repeats with `spawn_local`, which panics outside a `LocalSet`: the
+/// thread runs everything inside one.
+pub struct EmulatorThread {
+    jobs: tokio::sync::mpsc::UnboundedSender<Job>,
+}
+
+impl EmulatorThread {
+    fn spawn() -> Result<EmulatorThread> {
+        let (jobs, mut rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
+        std::thread::Builder::new()
+            .name("pokey-emulation".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(e) => return tracing::warn!("cannot start input emulation: {e}"),
+                };
+                tokio::task::LocalSet::new().block_on(&runtime, async move {
+                    let mut native = Native::default();
+                    while let Some((input, reply)) = rx.recv().await {
+                        let _ = reply.send(native.apply(input).await);
+                    }
+                    if let Some(mut emulation) = native.emulation.take() {
+                        emulation.terminate().await;
+                    }
+                });
+            })?;
+        Ok(EmulatorThread { jobs })
+    }
+}
+
 impl Emulator {
     pub fn native() -> Self {
-        Emulator::Native {
-            emulation: None,
-            pressed: Vec::new(),
-            caps_locked: false,
-        }
+        Emulator::Native { thread: None }
     }
 
     pub async fn apply(&mut self, input: Input) -> Result<()> {
-        let Emulator::Native {
-            emulation,
-            pressed,
-            caps_locked,
-        } = self
-        else {
+        let Emulator::Native { thread } = self else {
             debug!(?input, "fake friend's computer receives input");
             return Ok(());
         };
+        if thread.is_none() {
+            *thread = Some(EmulatorThread::spawn()?);
+        }
+        let jobs = &thread.as_ref().expect("just made").jobs;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        if jobs.send((input, reply)).is_err() {
+            // The thread is gone (it crashed): start a new one next time.
+            *thread = None;
+            anyhow::bail!("input emulation stopped");
+        }
+        match answer.await {
+            Ok(result) => result,
+            Err(_) => {
+                *thread = None;
+                anyhow::bail!("input emulation stopped")
+            }
+        }
+    }
+}
+
+/// The emulation itself, living on [`EmulatorThread`].
+#[derive(Default)]
+struct Native {
+    emulation: Option<InputEmulation>,
+    pressed: Vec<u32>,
+    caps_locked: bool,
+}
+
+impl Native {
+    async fn apply(&mut self, input: Input) -> Result<()> {
+        let Native {
+            emulation,
+            pressed,
+            caps_locked,
+        } = self;
         if emulation.is_none() {
             let mut created = InputEmulation::new(None).await?;
             created.create(EMULATION_HANDLE).await;

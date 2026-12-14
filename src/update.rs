@@ -216,7 +216,9 @@ fn resign_app(exe: &Path) {
         return;
     };
     // The installer's own keychain for Pokey's certificate, and its password.
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     let keychain = home.join("Library/Keychains/pokey-signing.keychain-db");
     let password = std::fs::read_to_string(
         home.join("Library/Application Support/pokey/signing-keychain-password"),
