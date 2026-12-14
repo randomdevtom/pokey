@@ -110,10 +110,48 @@ fn parse(version: &str) -> Option<(u64, u64, u64)> {
 
 /// Whether `candidate` is a later version than `current`.
 pub fn newer(candidate: &str, current: &str) -> bool {
-    match (parse(candidate), parse(current)) {
+    // A test version comes before its release: 0.10.0-test.1 < 0.10.0.
+    let rank = |v: &str| parse(v).map(|core| (core, !v.contains('-')));
+    match (rank(candidate), rank(current)) {
         (Some(a), Some(b)) => a > b,
         _ => false,
     }
+}
+
+/// The newest test version (a GitHub pre-release, which auto-update never
+/// installs), like "0.10.0-test.1".
+pub fn latest_test() -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Release {
+        tag_name: String,
+        prerelease: bool,
+        draft: bool,
+    }
+    let mut command = curl();
+    command.arg(format!(
+        "https://api.github.com/repos/{REPO}/releases?per_page=30"
+    ));
+    let releases: Vec<Release> =
+        serde_json::from_slice(&run(command)?).context("odd answer from GitHub")?;
+    let tag = releases
+        .into_iter()
+        .find(|r| r.prerelease && !r.draft)
+        .map(|r| r.tag_name)
+        .context("there is no test version right now")?;
+    let version = tag.strip_prefix('v').unwrap_or(&tag).to_owned();
+    parse(&version).with_context(|| format!("no version in the tag {tag}"))?;
+    Ok(version)
+}
+
+/// Installs the newest test version, unless it is the one running.
+pub fn install_test() -> Result<Option<String>> {
+    target()?;
+    let version = latest_test()?;
+    if version == CURRENT {
+        return Ok(None);
+    }
+    install(&version)?;
+    Ok(Some(version))
 }
 
 /// Downloads `version`, checks it, and puts it in place of the running
@@ -279,6 +317,13 @@ mod tests {
         assert!(!newer("0.3.0", "0.3.0"));
         assert!(!newer("0.2.9", "0.3.0"));
         assert!(!newer("garbage", "0.3.0"));
+        assert!(
+            newer("0.10.0", "0.10.0-test.1"),
+            "the release replaces its test"
+        );
+        assert!(!newer("0.10.0-test.1", "0.10.0"));
+        assert!(newer("0.10.0-test.1", "0.9.2"));
+        assert!(!newer("0.10.0-test.1", "0.10.0-test.1"));
         assert_eq!(parse("0.3.0-rc1"), Some((0, 3, 0)));
         assert_eq!(parse("0.3"), None);
     }

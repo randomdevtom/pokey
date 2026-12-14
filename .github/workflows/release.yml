@@ -83,7 +83,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/* \
+          # A tag like v0.10.0-test.1 is a test version: a pre-release,
+          # which /releases/latest (and so auto-update) skips.
+          case "${{ github.ref_name }}" in
+            *-*) pre=--prerelease ;;
+            *) pre= ;;
+          esac
+          gh release create "${{ github.ref_name }}" dist/* $pre \
             --repo "${{ github.repository }}" \
             --title "Pokey ${{ github.ref_name }}" \
             --generate-notes

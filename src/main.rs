@@ -90,7 +90,12 @@ enum Cmd {
         edge: Option<Edge>,
     },
     /// Install the latest Pokey release now, if it is newer.
-    Update,
+    Update {
+        /// Install the newest test version instead (auto-update never
+        /// installs those).
+        #[arg(long)]
+        test: bool,
+    },
     /// Bring every lent window home.
     BringBack,
     /// Fetch the logs of your connected neighbors' Pokeys, to see what went
@@ -135,7 +140,7 @@ fn main() -> Result<()> {
     match cli.command {
         None if cli.headless => runtime.block_on(run_headless(start)),
         None => run_window(&runtime, start, cli.hidden),
-        Some(Cmd::Update) => update_now(),
+        Some(Cmd::Update { test }) => update_now(test),
         Some(Cmd::Pair { edge, profile }) => runtime.block_on(pair(edge, profile)),
         Some(Cmd::Join { code, profile }) => runtime.block_on(join(&code, profile)),
         Some(Cmd::Status) => status(),
@@ -261,9 +266,23 @@ fn init_logging(app: bool, fake: bool) {
     }
 }
 
-fn update_now() -> Result<()> {
+fn update_now(test: bool) -> Result<()> {
     use pokey::update;
     update::target()?;
+    if test {
+        println!(
+            "Pokey {} is installed. Looking for a test version…",
+            update::CURRENT
+        );
+        match update::install_test()? {
+            Some(version) => println!(
+                "Installed test version {version}. Quit Pokey and open it again to use it. \
+                 (Auto-update moves you on when the real release comes out.)"
+            ),
+            None => println!("You already have the newest test version."),
+        }
+        return Ok(());
+    }
     println!(
         "Pokey {} is installed. Checking for a newer release…",
         update::CURRENT

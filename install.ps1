@@ -4,6 +4,8 @@
 #
 # Puts pokey.exe in %LOCALAPPDATA%\Programs\Pokey, adds it to your PATH and
 # to the Start menu. Nothing needs administrator rights.
+#
+# A test version: $env:POKEY_VERSION = 'v0.10.0-test.1'; then the line above.
 
 & {
     $ErrorActionPreference = 'Stop'
@@ -11,7 +13,14 @@
 
     $repo = 'randomdevtom/pokey'
     $asset = 'pokey-windows-x86_64.exe'
-    $url = "https://github.com/$repo/releases/latest/download/$asset"
+    # $env:POKEY_VERSION = 'v0.10.0-test.1' installs that release (a test
+    # version) instead of the latest.
+    if ($env:POKEY_VERSION) {
+        $url = "https://github.com/$repo/releases/download/$($env:POKEY_VERSION)/$asset"
+    }
+    else {
+        $url = "https://github.com/$repo/releases/latest/download/$asset"
+    }
     $dir = Join-Path $env:LOCALAPPDATA 'Programs\Pokey'
     $exe = Join-Path $dir 'pokey.exe'
 
