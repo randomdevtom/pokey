@@ -314,7 +314,10 @@ async fn walk(
         Edge::Bottom => (0.0, 1.0),
     };
     let mut frame = tokio::time::interval(Duration::from_millis(16));
-    for step in 0..WALK_IN + CIRCLE + WALK_OUT {
+    // Only the clock moves the walk on: an event handled in between must
+    // not use up a step, or that step's action (the gun, a shot) is skipped.
+    let mut step = 0;
+    while step < WALK_IN + CIRCLE + WALK_OUT {
         tokio::select! {
             _ = frame.tick() => {}
             event = events.recv() => match event {
@@ -327,6 +330,7 @@ async fn walk(
                     shots += 1;
                     continue;
                 }
+                Some((_, GuestEvent::Eject)) => continue,
                 Some((_, GuestEvent::Home(_))) | None => return (true, frames, shots),
             },
         }
@@ -387,6 +391,7 @@ async fn walk(
         {
             return (true, frames, shots);
         }
+        step += 1;
     }
     (false, frames, shots)
 }

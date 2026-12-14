@@ -122,9 +122,34 @@ CNF
     echo "Made a \"$SIGN_NAME\" certificate for Pokey on this Mac."
 }
 
+# codesign only signs with a certificate macOS trusts for code signing.
+# Trusting Pokey's (yours only, for code signing) takes your password once:
+# macOS asks in a window. Gives up after two minutes rather than hang.
+trust_identity() {
+    trusted() {
+        security find-identity -v -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null |
+            grep -qF "\"$SIGN_NAME\""
+    }
+    trusted && return 0
+    security find-certificate -c "$SIGN_NAME" -p "$SIGN_KEYCHAIN" >"$tmp/sign-cert.pem" 2>/dev/null || return 1
+    echo "macOS may ask for your password now: it's to trust the certificate that signs Pokey on this Mac."
+    security add-trusted-cert -r trustRoot -p codeSign -k "$SIGN_KEYCHAIN" "$tmp/sign-cert.pem" >"$tmp/trust.log" 2>&1 &
+    truster=$!
+    (sleep 120 && kill "$truster" 2>/dev/null) &
+    watchdog=$!
+    status=0
+    wait "$truster" || status=$?
+    kill "$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    if [ "$status" -eq 0 ] && trusted; then
+        return 0
+    fi
+    echo "macOS didn't trust the certificate: $(tail -n 1 "$tmp/trust.log" 2>/dev/null)" >&2
+    return 1
+}
+
 # Signs the app with that certificate, giving up after a minute rather than
-# hanging the install. By name first; a certificate macOS doesn't trust may
-# only be found by its SHA-1 hash.
+# hanging the install. By name first, then by its SHA-1 hash.
 sign_app() {
     security unlock-keychain -p "$(cat "$SIGN_PASS")" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || return 1
     hash="$(security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null |
@@ -186,7 +211,7 @@ PLIST
     # macOS knows every later version as the same Pokey and keeps what you
     # allowed it. Without one, sign "ad hoc" (permissions may need allowing
     # again after updates).
-    if make_identity && sign_app "$APP"; then
+    if make_identity && trust_identity && sign_app "$APP"; then
         echo "Signed Pokey with this Mac's \"$SIGN_NAME\" certificate."
     else
         codesign --force --sign - "$APP" >/dev/null 2>&1 || true

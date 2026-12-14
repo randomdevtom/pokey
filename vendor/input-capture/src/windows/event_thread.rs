@@ -14,17 +14,19 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayDevicesW, EnumDisplaySettingsW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
-    HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW,
-    RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
     WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
@@ -104,7 +106,12 @@ enum RequestType {
     ClientUpdate = 0,
     Release = 1,
     Exit = 2,
+    /// Pokey: put the hooks in again (sent by the thread to itself).
+    Rehook = 3,
 }
+
+/// Pokey: how often the hooks are put in again.
+const REHOOK_EVERY_MS: u32 = 2000;
 
 enum ClientUpdate {
     Create(Position),
@@ -135,6 +142,48 @@ thread_local! {
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
+    /// Pokey: the mouse and keyboard hooks in place
+    static HOOKS: Cell<Option<(HHOOK, HHOOK)>> = const { Cell::new(None) };
+    /// Pokey: a key was captured since the cursor last crossed
+    static KEY_CAPTURED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Pokey: puts the low-level hooks in, replacing any already there.
+///
+/// Windows silently removes a low-level hook whose thread once fails to
+/// answer in time (a busy machine is enough), and says nothing: the
+/// visitor's keys would then type into their own windows, or crossing would
+/// stop. So the hooks are put in again every few seconds and on every
+/// crossing. The new ones go in before the old ones come out, so no event
+/// slips past in between.
+fn install_hooks() {
+    let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) };
+    let keyboard = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(kybrd_proc), None, 0) };
+    match (mouse, keyboard) {
+        (Ok(mouse), Ok(keyboard)) => {
+            if let Some((old_mouse, old_keyboard)) = HOOKS.replace(Some((mouse, keyboard))) {
+                unsafe {
+                    let _ = UnhookWindowsHookEx(old_mouse);
+                    let _ = UnhookWindowsHookEx(old_keyboard);
+                }
+            }
+        }
+        (mouse, keyboard) => {
+            log::warn!(
+                "could not put in the input hooks: mouse {:?}, keyboard {:?}",
+                mouse.as_ref().err(),
+                keyboard.as_ref().err()
+            );
+            unsafe {
+                if let Ok(hook) = mouse {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+                if let Ok(hook) = keyboard {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+            }
+        }
+    }
 }
 
 fn get_msg() -> Option<MSG> {
@@ -189,14 +238,21 @@ fn start_routine(
         cnd.notify_one();
     }
 
-    let mouse_proc: HOOKPROC = Some(mouse_proc);
-    let kybrd_proc: HOOKPROC = Some(kybrd_proc);
     let window_proc: WNDPROC = Some(window_proc);
 
-    /* register hooks */
+    /* Pokey: answer the hooks first, even when the machine is busy: a hook
+     * that answers late is removed (see `install_hooks`). */
     unsafe {
-        let _ = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, None, 0).unwrap();
-        let _ = SetWindowsHookExW(WH_KEYBOARD_LL, kybrd_proc, None, 0).unwrap();
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+
+    /* register hooks */
+    install_hooks();
+    if HOOKS.get().is_none() {
+        log::error!("no input hooks: crossing to a neighbor won't work");
+    }
+    unsafe {
+        let _ = SetTimer(None, 0, REHOOK_EVERY_MS, None);
     }
 
     let instance = unsafe { GetModuleHandleW(None).unwrap() };
@@ -245,9 +301,20 @@ fn start_routine(
     while let Some(msg) = get_msg() {
         // mouse / keybrd proc do not actually return a message
         if msg.hwnd.0.is_null() {
+            /* Pokey: the thread's own timer */
+            if msg.message == WM_TIMER {
+                install_hooks();
+                continue;
+            }
+            /* Pokey: only our own requests from here on (a stray thread
+             * message's wParam is not a request) */
+            if msg.message != WM_USER {
+                continue;
+            }
             /* messages sent via PostThreadMessage */
             match msg.wParam.0 {
                 x if x == RequestType::Exit as usize => break,
+                x if x == RequestType::Rehook as usize => install_hooks(),
                 x if x == RequestType::Release as usize => {
                     ACTIVE_CLIENT.take();
                 }
@@ -321,6 +388,17 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     let active = ACTIVE_CLIENT.get().expect("active client");
     blocking_send_event(active, CaptureEvent::Begin);
 
+    /* Pokey: fresh hooks for the visit, once this event is answered */
+    KEY_CAPTURED.set(false);
+    unsafe {
+        let _ = PostThreadMessageW(
+            GetCurrentThreadId(),
+            WM_USER,
+            WPARAM(RequestType::Rehook as usize),
+            LPARAM(0),
+        );
+    }
+
     ret
 }
 
@@ -362,6 +440,9 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         return LRESULT(1);
     };
 
+    if !KEY_CAPTURED.replace(true) {
+        log::debug!("the keyboard hook is capturing keys");
+    }
     if let Err(e) = try_send_event(client, CaptureEvent::Input(Event::Keyboard(key_event))) {
         log::warn!("e: {e}");
     }

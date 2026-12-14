@@ -81,6 +81,10 @@ pub enum GuestEvent {
     },
     /// My gun's shot landed over there.
     Shot,
+    /// The eject key, caught by the system rather than by the capture (on
+    /// Windows a capture can lose the keyboard): come home from wherever I
+    /// am. The edge it comes with means nothing.
+    Eject,
 }
 
 /// The colors the bubble is drawn in.
@@ -355,6 +359,13 @@ pub async fn run(
                     if visiting == Some(from) {
                         debug!("your shot landed");
                         crate::sound::shot(gun.unwrap_or(Weapon::Pistol));
+                    }
+                }
+                Some((_, GuestEvent::Eject)) => {
+                    if let Some(to) = visiting.take() {
+                        info!("eject key: coming home");
+                        let _ = guest.out.send((to, Message::Leave)).await;
+                        release(&mut capture, guest).await;
                     }
                 }
             },

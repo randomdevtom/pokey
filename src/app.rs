@@ -821,6 +821,12 @@ pub async fn run(
                     pairing_task = None;
                     pairing = Pairing::Idle;
                 }
+                // The eject key: home if I'm out visiting (the capture
+                // usually catches it first; this is when it didn't), else
+                // flick my visitor out.
+                Some(Command::Flick) if *visiting_now.borrow() => {
+                    let _ = guest_tx.send((Edge::Right, GuestEvent::Eject)).await;
+                }
                 Some(Command::Flick) => {
                     let _ = host_tx.send(HostEvent::Flick).await;
                 }

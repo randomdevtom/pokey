@@ -207,6 +207,46 @@ impl InputCaptureState {
     }
 }
 
+// Pokey: evdev codes of the modifier keys.
+const KEY_LEFTCTRL: u32 = 29;
+const KEY_LEFTSHIFT: u32 = 42;
+const KEY_RIGHTSHIFT: u32 = 54;
+const KEY_LEFTALT: u32 = 56;
+const KEY_CAPSLOCK: u32 = 58;
+const KEY_RIGHTCTRL: u32 = 97;
+const KEY_RIGHTALT: u32 = 100;
+const KEY_LEFTMETA: u32 = 125;
+const KEY_RIGHTMETA: u32 = 126;
+
+/// The flags' device-dependent bits: which side's modifier is down
+/// (IOKit's NX_DEVICE*KEYMASK). Keyboards set them; synthesized events
+/// usually don't.
+const DEVICE_MODIFIER_BITS: u64 = 0x2000 | 0x7f;
+
+enum ModifierKey {
+    /// Held down while pressed: `class` is its flag, `device` its side's bit.
+    Held { class: XMods, device: u64 },
+    /// Caps Lock: macOS reports each press as one flags change.
+    CapsLock,
+}
+
+/// Which modifier an evdev key is, if any.
+fn modifier_key(key: u32) -> Option<ModifierKey> {
+    let held = |class, device| Some(ModifierKey::Held { class, device });
+    match key {
+        KEY_LEFTCTRL => held(XMods::ControlMask, 0x01),
+        KEY_RIGHTCTRL => held(XMods::ControlMask, 0x2000),
+        KEY_LEFTSHIFT => held(XMods::ShiftMask, 0x02),
+        KEY_RIGHTSHIFT => held(XMods::ShiftMask, 0x04),
+        KEY_LEFTMETA => held(XMods::Mod4Mask, 0x08),
+        KEY_RIGHTMETA => held(XMods::Mod4Mask, 0x10),
+        KEY_LEFTALT => held(XMods::Mod1Mask, 0x20),
+        KEY_RIGHTALT => held(XMods::Mod1Mask, 0x40),
+        KEY_CAPSLOCK => Some(ModifierKey::CapsLock),
+        _ => None,
+    }
+}
+
 fn get_events(
     ev_type: &CGEventType,
     ev: &CGEvent,
@@ -268,17 +308,50 @@ fn get_events(
                 mods_locked |= XMods::LockMask;
             }
 
-            // check if pressed or released
-            let state = if depressed > *modifier_state { 1 } else { 0 };
+            let previous = *modifier_state;
             *modifier_state = depressed;
-
-            if let Ok(key) = map_key(ev) {
-                let key_event = CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+            let key = |key: u32, state: u8| {
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
                     key,
                     state,
-                }));
-                result.push(key_event);
+                }))
+            };
+
+            // Pokey: the event's keycode names the modifier only when a
+            // keyboard sent it. Synthesized ones (Pokey's own emulation, other
+            // remote-control apps) carry keycode 0, which is A: then which
+            // modifiers went down or up is read from the flags instead.
+            match map_key(ev).ok().and_then(|k| modifier_key(k).map(|m| (k, m))) {
+                Some((k, ModifierKey::CapsLock)) => {
+                    result.push(key(k, 1));
+                    result.push(key(k, 0));
+                }
+                Some((k, ModifierKey::Held { class, device })) => {
+                    let raw = cg_flags.bits();
+                    let down = if raw & DEVICE_MODIFIER_BITS != 0 {
+                        raw & device != 0
+                    } else {
+                        depressed.contains(class)
+                    };
+                    result.push(key(k, u8::from(down)));
+                }
+                None => {
+                    for (class, k) in [
+                        (XMods::ShiftMask, KEY_LEFTSHIFT),
+                        (XMods::ControlMask, KEY_LEFTCTRL),
+                        (XMods::Mod1Mask, KEY_LEFTALT),
+                        (XMods::Mod4Mask, KEY_LEFTMETA),
+                    ] {
+                        if previous.contains(class) != depressed.contains(class) {
+                            result.push(key(k, u8::from(depressed.contains(class))));
+                        }
+                    }
+                    if previous.contains(XMods::LockMask) != depressed.contains(XMods::LockMask) {
+                        result.push(key(KEY_CAPSLOCK, 1));
+                        result.push(key(KEY_CAPSLOCK, 0));
+                    }
+                }
             }
 
             let modifier_event = KeyboardEvent::Modifiers {

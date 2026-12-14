@@ -6,7 +6,7 @@
 set -u
 BIN="$1"; MODE="${2:-window}"
 LOG="$(mktemp -d)/selftest.log"
-export RUST_LOG=pokey=debug,info NO_COLOR=1 RUST_BACKTRACE=1
+export RUST_LOG=pokey=debug,input_capture=debug,info NO_COLOR=1 RUST_BACKTRACE=1
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) export POKEY_SOCKET='\\.\pipe\pokey-selftest' ;;
   *) export POKEY_SOCKET="$(mktemp -d)/pokey.sock" ;;

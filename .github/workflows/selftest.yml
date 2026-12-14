@@ -42,6 +42,10 @@ jobs:
           set -eux
           export POKEY_FILE="$PWD/target/debug/pokey"
           export POKEY_APP_DIR="$RUNNER_TEMP/apps" POKEY_INSTALL_DIR="$RUNNER_TEMP/bin"
+          # Nobody is here to type the password macOS asks for when trusting
+          # the certificate: let this runner's user change trust settings.
+          security authorizationdb read com.apple.trust-settings.user || true
+          sudo security authorizationdb write com.apple.trust-settings.user allow
           sh install.sh
           sh install.sh
           app="$POKEY_APP_DIR/Pokey.app"
