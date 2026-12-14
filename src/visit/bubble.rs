@@ -29,6 +29,9 @@ use crate::{
 
 pub const WIDTH: f64 = 480.0;
 pub const HEIGHT: f64 = 300.0;
+/// The largest frame sent for the full-screen view: half of a big screen.
+pub const FULL_W: u32 = 1280;
+pub const FULL_H: u32 = 800;
 const FPS: u64 = 10;
 const IN_FLIGHT: usize = 2;
 const QUALITY: u8 = 60;
@@ -47,6 +50,8 @@ pub struct Target {
     pub x: f64,
     pub y: f64,
     pub along: f64,
+    /// The visitor shows my screen full-size, not in the bubble.
+    pub full: bool,
 }
 
 /// The owner's end: a thread that grabs and sends frames while there is a
@@ -208,12 +213,22 @@ fn frame(
     // even over a still screen.
     target.x.to_bits().hash(&mut hasher);
     target.y.to_bits().hash(&mut hasher);
+    target.full.hash(&mut hasher);
     let hash = hasher.finish();
     if *last == Some((hash, rect)) {
         return Ok(None);
     }
     *last = Some((hash, rect));
-    let jpeg = encode(&image.shrunk_to_fit(WIDTH as u32, HEIGHT as u32))?;
+    let (w, h) = if target.full {
+        // Half resolution, to keep up over a home connection.
+        (
+            (image.width / 2).clamp(1, FULL_W),
+            (image.height / 2).clamp(1, FULL_H),
+        )
+    } else {
+        (WIDTH as u32, HEIGHT as u32)
+    };
+    let jpeg = encode(&image.shrunk_to_fit(w, h))?;
     Ok(Some(Message::Bubble {
         along: target.along,
         // Where the visitor is inside the frame, so the visitor's side can
@@ -301,6 +316,7 @@ mod tests {
             x,
             y,
             along: 0.5,
+            full: false,
         }
     }
 

@@ -41,6 +41,8 @@ pub struct AppState {
     pub auto_update: bool,
     /// A visitor's gun leaves holes and goes bang on my screen.
     pub effects: bool,
+    /// Visiting shows the neighbor's whole screen over mine.
+    pub whole_screen: bool,
     /// The Pokey window in dark colors.
     pub dark: bool,
     /// Pokey starts (hidden) when I log in.
@@ -271,6 +273,8 @@ pub enum Command {
     SetStartAtLogin(bool),
     /// "Allow effects": gun shots on my screen.
     SetEffects(bool),
+    /// "Show their whole screen when I visit".
+    SetWholeScreen(bool),
     SetDark(bool),
     /// Pokey window → core: input on a proxy of a neighbor's window; `at` is
     /// the pointer as a fraction of the window.
@@ -475,6 +479,7 @@ pub async fn run(
     let (visitor_here_tx, mut visitor_here) = watch::channel(false);
     let (visiting_tx, mut visiting_now) = watch::channel(false);
     let (flicked_tx, mut flicked) = watch::channel(false);
+    let (whole_screen_tx, whole_screen_rx) = watch::channel(!config.whole_screen_off);
     let mut problems = crate::problems::subscribe();
     let overlay = if visiting.overlay {
         Overlay::spawn()
@@ -574,6 +579,7 @@ pub async fn run(
                 out: out_tx.clone(),
                 visiting: visiting_tx,
                 flicked: flicked_tx,
+                whole_screen: whole_screen_rx,
             };
             let span = tracing::Span::current();
             std::thread::Builder::new()
@@ -656,11 +662,13 @@ pub async fn run(
         }
         host_settings.send_if_modified(|s| replace(s, settings));
         colors.send_if_modified(|c| replace(c, colors_for(&config, &neighbors)));
+        whole_screen_tx.send_if_modified(|w| replace(w, !config.whole_screen_off));
         state.send_replace(AppState {
             door_open,
             keep_door_open: config.keep_door_open,
             auto_update: !config.auto_update_off,
             effects: !config.effects_off,
+            whole_screen: !config.whole_screen_off,
             dark: config.dark,
             start_at_login,
             start_at_login_note: start_at_login_note.clone(),
@@ -740,6 +748,9 @@ pub async fn run(
                 },
                 Some(Command::SetEffects(on)) => {
                     save(&store, &mut config, |c| c.effects_off = !on);
+                }
+                Some(Command::SetWholeScreen(on)) => {
+                    save(&store, &mut config, |c| c.whole_screen_off = !on);
                 }
                 Some(Command::SetDark(on)) => {
                     save(&store, &mut config, |c| c.dark = on);

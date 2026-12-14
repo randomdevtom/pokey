@@ -39,11 +39,23 @@ enum Command {
     Hide {
         sprite: SpriteKind,
     },
+    /// Shows `pixels` (premultiplied BGRA, `w`×`h`) with its top-left
+    /// corner at `x`,`y`: the neighbor's whole screen over one of mine.
+    ShowScreen {
+        x: f64,
+        y: f64,
+        w: i32,
+        h: i32,
+        pixels: Arc<Vec<u8>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 enum SpriteKind {
+    /// A neighbor's whole screen over one of my monitors, while I visit.
+    /// Its size is the monitor's; the others have fixed sizes.
+    Screen,
     Cursor,
     Bubble,
     Finger,
@@ -57,6 +69,8 @@ enum SpriteKind {
 impl SpriteKind {
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     const ALL: [SpriteKind; SPRITES] = [
+        // First, so everything else stacks above it.
+        SpriteKind::Screen,
         SpriteKind::Cursor,
         SpriteKind::Bubble,
         SpriteKind::Finger,
@@ -75,6 +89,7 @@ impl SpriteKind {
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     fn size(self) -> (i32, i32) {
         match self {
+            SpriteKind::Screen => (1, 1),
             SpriteKind::Cursor => (SPRITE_W, SPRITE_H),
             SpriteKind::Bubble => (BUBBLE_W, BUBBLE_H),
             SpriteKind::Finger => (FINGER, FINGER),
@@ -88,6 +103,7 @@ impl SpriteKind {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn probe(self) -> (f64, f64) {
         match self {
+            SpriteKind::Screen => (1.0, 1.0),
             SpriteKind::Cursor => HOTSPOT,
             SpriteKind::Bubble => (BUBBLE_W as f64 / 2.0, BUBBLE_H as f64 / 2.0),
             SpriteKind::Finger => (FINGER as f64 / 2.0, FINGER as f64 / 2.0),
@@ -237,6 +253,24 @@ impl Overlay {
         });
     }
 
+    /// Shows a neighbor's whole screen (from [`screen_sprite`], `w`×`h`)
+    /// with its top-left corner at `x`,`y`.
+    pub fn show_screen(&self, x: f64, y: f64, w: i32, h: i32, pixels: Vec<u8>) {
+        self.send(Command::ShowScreen {
+            x,
+            y,
+            w,
+            h,
+            pixels: Arc::new(pixels),
+        });
+    }
+
+    pub fn hide_screen(&self) {
+        self.send(Command::Hide {
+            sprite: SpriteKind::Screen,
+        });
+    }
+
     pub fn hide_flash(&self) {
         self.send(Command::Hide {
             sprite: SpriteKind::Flash,
@@ -354,7 +388,7 @@ pub fn finger_sprite(edge: Edge) -> Vec<u8> {
 /// How many bullet holes can be on screen at once.
 pub const HOLES: u8 = 8;
 /// Every sprite: cursor, bubble, finger, gun, flash and the holes.
-const SPRITES: usize = 5 + HOLES as usize;
+const SPRITES: usize = 6 + HOLES as usize;
 pub const GUN_W: i32 = 60;
 pub const GUN_H: i32 = 38;
 /// Where the muzzle is: the gun's hotspot.
@@ -535,6 +569,66 @@ pub fn cursor_sprite(color: Color) -> Vec<u8> {
 /// Renders a bubble: `frame` inside a rounded border in `border` color, with
 /// the visitor's arrow (`arrow` color) drawn at `cursor` (0..1 each way in
 /// the frame). Premultiplied ARGB8888, little-endian, [`BUBBLE_W`]×[`BUBBLE_H`].
+/// A neighbor's whole screen filling `w`×`h`: scaled to fit, keeping its
+/// shape, centered on black, with the visitor's arrow at `cursor` (fractions
+/// of the frame) drawn at full size on top.
+pub fn screen_sprite(frame: &Image, cursor: (f32, f32), arrow: Color, w: i32, h: i32) -> Vec<u8> {
+    let (w, h) = (w.max(1), h.max(1));
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    // Opaque black everywhere first: the bars around a frame of another shape.
+    for px in pixels.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    let (fw0, fh0) = (frame.width.max(1) as f64, frame.height.max(1) as f64);
+    if frame.width == 0
+        || frame.height == 0
+        || frame.rgb.len() < (frame.width as usize * frame.height as usize * 3)
+    {
+        return pixels;
+    }
+    let scale = (w as f64 / fw0).min(h as f64 / fh0);
+    let fw = ((fw0 * scale).round() as i32).clamp(1, w);
+    let fh = ((fh0 * scale).round() as i32).clamp(1, h);
+    let (fx, fy) = ((w - fw) / 2, (h - fh) / 2);
+    // Nearest source column for each target column, worked out once.
+    let columns: Vec<usize> = (0..fw)
+        .map(|x| (((x as f64 + 0.5) / scale) as u32).min(frame.width - 1) as usize)
+        .collect();
+    for y in 0..fh {
+        let sy = (((y as f64 + 0.5) / scale) as u32).min(frame.height - 1) as usize;
+        let src = &frame.rgb[sy * frame.width as usize * 3..];
+        let row = ((fy + y) * w + fx) as usize * 4;
+        for (x, &sx) in columns.iter().enumerate() {
+            let s = sx * 3;
+            let d = row + x * 4;
+            pixels[d] = src[s + 2];
+            pixels[d + 1] = src[s + 1];
+            pixels[d + 2] = src[s];
+        }
+    }
+
+    // The visitor's arrow, at its real size.
+    let sprite = cursor_sprite(arrow);
+    let tip_x = fx as f64 + cursor.0 as f64 * fw as f64 - HOTSPOT.0;
+    let tip_y = fy as f64 + cursor.1 as f64 * fh as f64 - HOTSPOT.1;
+    for sy in 0..SPRITE_H {
+        for sx in 0..SPRITE_W {
+            let (px, py) = (tip_x.round() as i32 + sx, tip_y.round() as i32 + sy);
+            if px < 0 || py < 0 || px >= w || py >= h {
+                continue;
+            }
+            let s = ((sy * SPRITE_W + sx) * 4) as usize;
+            let d = ((py * w + px) * 4) as usize;
+            let alpha = sprite[s + 3] as u32;
+            for c in 0..4 {
+                pixels[d + c] =
+                    (sprite[s + c] as u32 + pixels[d + c] as u32 * (255 - alpha) / 255) as u8;
+            }
+        }
+    }
+    pixels
+}
+
 pub fn bubble_sprite(frame: &Image, cursor: (f32, f32), border: Color, arrow: Color) -> Vec<u8> {
     let (w, h) = (BUBBLE_W, BUBBLE_H);
     let mut pixels = vec![0u8; (w * h * 4) as usize];
@@ -693,6 +787,7 @@ mod linux {
             pool,
             sprites: SpriteKind::ALL.map(|kind| Sprite {
                 kind,
+                dims: kind.size(),
                 at: None,
                 pixels: None,
                 version: 0,
@@ -734,12 +829,16 @@ mod linux {
         output: wl_output::WlOutput,
         layer: LayerSurface,
         configured: bool,
+        /// The size the compositor last configured.
+        size: (i32, i32),
         /// The version of the pixels attached, `None` when transparent.
         shown: Option<u64>,
     }
 
     struct Sprite {
         kind: SpriteKind,
+        /// The pictures' size: fixed, except for the screen.
+        dims: (i32, i32),
         /// Top-left corner in desktop coordinates, when shown.
         at: Option<(f64, f64)>,
         pixels: Option<Arc<Vec<u8>>>,
@@ -787,6 +886,15 @@ mod linux {
                     self.sprites[index].at = None;
                     self.render(index);
                 }
+                Command::ShowScreen { x, y, w, h, pixels } => {
+                    let index = self.sprite(SpriteKind::Screen);
+                    let sprite = &mut self.sprites[index];
+                    sprite.dims = (w, h);
+                    sprite.pixels = Some(pixels);
+                    sprite.version += 1;
+                    sprite.at = Some((x, y));
+                    self.render(index);
+                }
             }
         }
 
@@ -823,10 +931,17 @@ mod linux {
                 match here {
                     Some((left, top)) => {
                         let version = sprite.version;
+                        let dims = sprite.dims;
                         let surface = &sprite.surfaces[i];
                         surface
                             .layer
                             .set_margin(top.round() as i32, 0, 0, left.round() as i32);
+                        if surface.size != dims {
+                            // A new size: attach once the compositor agrees.
+                            surface.layer.set_size(dims.0 as u32, dims.1 as u32);
+                            surface.layer.commit();
+                            continue;
+                        }
                         if surface.shown != Some(version) {
                             let pixels = sprite.pixels.clone();
                             self.attach(index, i, pixels.as_deref().map(Vec::as_slice));
@@ -848,7 +963,7 @@ mod linux {
 
         /// Attaches `pixels`, or a transparent buffer when `None`.
         fn attach(&mut self, index: usize, surface: usize, pixels: Option<&[u8]>) {
-            let (w, h) = self.sprites[index].kind.size();
+            let (w, h) = self.sprites[index].surfaces[surface].size;
             let (buffer, canvas) =
                 match self
                     .pool
@@ -879,6 +994,7 @@ mod linux {
                     surface.set_input_region(Some(region.wl_region()));
                 }
                 let name = match sprite.kind {
+                    SpriteKind::Screen => "pokey-screen",
                     SpriteKind::Cursor => "pokey-cursor",
                     SpriteKind::Bubble => "pokey-bubble",
                     SpriteKind::Finger => "pokey-finger",
@@ -903,6 +1019,7 @@ mod linux {
                     output: output.clone(),
                     layer,
                     configured: false,
+                    size: (w, h),
                     shown: None,
                 });
             }
@@ -995,7 +1112,7 @@ mod linux {
             _: &Connection,
             _: &QueueHandle<Self>,
             layer: &LayerSurface,
-            _: LayerSurfaceConfigure,
+            configure: LayerSurfaceConfigure,
             _: u32,
         ) {
             for index in 0..self.sprites.len() {
@@ -1006,6 +1123,15 @@ mod linux {
                 else {
                     continue;
                 };
+                let (w, h) = configure.new_size;
+                if w > 0 && h > 0 {
+                    let surface = &mut self.sprites[index].surfaces[i];
+                    if surface.size != (w as i32, h as i32) {
+                        surface.size = (w as i32, h as i32);
+                        // Whatever was attached is the old size.
+                        surface.shown = None;
+                    }
+                }
                 if !self.sprites[index].surfaces[i].configured {
                     self.sprites[index].surfaces[i].configured = true;
                     // A layer surface needs a buffer to map; start transparent.
@@ -1193,6 +1319,31 @@ mod macos {
             Command::Hide { sprite } => {
                 if let Some(window) = windows.get_mut(&sprite) {
                     hide(window);
+                }
+            }
+            Command::ShowScreen { x, y, w, h, pixels } => {
+                let window = windows
+                    .entry(SpriteKind::Screen)
+                    .or_insert_with(|| make(SpriteKind::Screen, mtm));
+                if window.size != (w, h) {
+                    let size = NSSize::new(f64::from(w), f64::from(h));
+                    window.window.setContentSize(size);
+                    window
+                        .view
+                        .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), size));
+                    window.size = (w, h);
+                }
+                let Some(image) = picture(&pixels, window.size) else {
+                    return;
+                };
+                window.view.setImage(Some(&image));
+                window.painted = true;
+                let main = CGDisplayBounds(CGMainDisplayID());
+                let bottom = main.size.height - y - f64::from(h);
+                window.window.setFrameOrigin(NSPoint::new(x, bottom));
+                if !window.shown {
+                    window.window.orderFrontRegardless();
+                    window.shown = true;
                 }
             }
         }
@@ -1412,6 +1563,18 @@ mod windows {
                         window.shown = false;
                     }
                 }
+                Command::ShowScreen { x, y, w, h, pixels } => {
+                    let Some(window) = windows.get_mut(&SpriteKind::Screen) else {
+                        return;
+                    };
+                    window.size = (w, h);
+                    window.pixels = Some(pixels);
+                    paint(window, x.round() as i32, y.round() as i32);
+                    if !window.shown {
+                        ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
+                        window.shown = true;
+                    }
+                }
             }
         }
     }
@@ -1483,6 +1646,43 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_fills_and_keeps_shape() {
+        // A 4x2 red frame shown on an 8x8 screen: it fills the width, sits
+        // in the middle, black bars above and below.
+        let frame = Image {
+            width: 4,
+            height: 2,
+            rgb: [255u8, 0, 0].repeat(8),
+        };
+        let white = Color {
+            r: 255,
+            g: 255,
+            b: 255,
+        };
+        let pixels = screen_sprite(&frame, (2.0, 2.0), white, 8, 8);
+        assert_eq!(pixels.len(), 8 * 8 * 4);
+        let at = |x: usize, y: usize| &pixels[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4];
+        assert_eq!(at(0, 0), &[0, 0, 0, 255], "bar above");
+        assert_eq!(at(0, 7), &[0, 0, 0, 255], "bar below");
+        assert_eq!(at(0, 2), &[0, 0, 255, 255], "red, as BGRA");
+        assert_eq!(at(7, 5), &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn screen_survives_a_bad_frame() {
+        let frame = Image {
+            width: 10,
+            height: 10,
+            rgb: vec![0; 5],
+        };
+        let red = Color { r: 255, g: 0, b: 0 };
+        assert_eq!(
+            screen_sprite(&frame, (0.5, 0.5), red, 3, 2).len(),
+            3 * 2 * 4
+        );
+    }
 
     fn pixel(pixels: &[u8], width: i32, x: i32, y: i32) -> [u8; 4] {
         let i = ((y * width + x) * 4) as usize;

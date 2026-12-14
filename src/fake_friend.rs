@@ -280,6 +280,7 @@ pub async fn visit_script(
                 info!("fake friend visits your screen");
                 visiting.send_replace(true);
                 let _ = out.send((edge, Message::Enter { along: 0.4 })).await;
+                let _ = out.send((edge, Message::View { full: true })).await;
                 let (sent_home, frames, shots) = walk(edge, &mut events, &out).await;
                 info!(frames, shots, "fake friend saw your screen in their bubble");
                 if !sent_home {

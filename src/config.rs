@@ -201,6 +201,9 @@ pub struct Config {
     pub auto_update_off: bool,
     /// Turns off gun effects (bullet holes, bangs) on my screen.
     pub effects_off: bool,
+    /// Visiting shows the neighbor's screen in the small bubble instead of
+    /// over my whole screen.
+    pub whole_screen_off: bool,
     /// The Pokey window in dark colors.
     pub dark: bool,
 }

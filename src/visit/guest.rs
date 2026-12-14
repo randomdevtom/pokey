@@ -109,6 +109,8 @@ pub struct Guest {
     pub visiting: watch::Sender<bool>,
     /// True for a while after the friend flicked me out.
     pub flicked: watch::Sender<bool>,
+    /// Show the neighbor's whole screen over mine while visiting.
+    pub whole_screen: watch::Receiver<bool>,
 }
 
 /// Where the bubble goes on my desktop: against `edge`, centered on how far
@@ -140,25 +142,63 @@ impl Guest {
         self.visiting.send_replace(visiting);
         if !visiting && let Some(overlay) = &self.overlay {
             overlay.hide_bubble();
+            overlay.hide_screen();
         }
     }
 
-    async fn show_bubble(&self, edge: Edge, along: f64, cursor: (f32, f32), jpeg: &[u8]) {
+    /// Shows a frame of the neighbor's screen: over my whole monitor where I
+    /// crossed (`crossed` along `edge`), or in the bubble.
+    async fn show_bubble(
+        &self,
+        edge: Edge,
+        along: f64,
+        cursor: (f32, f32),
+        jpeg: &[u8],
+        crossed: f64,
+    ) {
         let _ = self.out.send((edge, Message::BubbleAck)).await;
         let Some(overlay) = &self.overlay else { return };
         let frame = match bubble::decode(jpeg) {
             Ok(frame) => frame,
-            Err(e) => return debug!("bad bubble frame: {e:#}"),
+            Err(e) => return warn!("bad frame of your neighbor's screen: {e:#}"),
         };
-        let Ok(bounds) = self.desktop.bounds() else {
-            return;
+        let bounds = match self.desktop.bounds() {
+            Ok(bounds) => bounds,
+            Err(e) => return warn!("cannot show your neighbor's screen: {e:#}"),
         };
-        let (x, y) = bubble_position(bounds, edge, along);
         let colors = *self.colors.borrow();
-        let pixels =
-            super::overlay::bubble_sprite(&frame, cursor, colors.neighbor(edge), colors.me);
-        overlay.show_bubble(x, y, pixels);
+        if *self.whole_screen.borrow() {
+            let monitors = self.desktop.monitors().unwrap_or_else(|_| vec![bounds]);
+            let monitor = monitor_on(&monitors, bounds, edge, crossed);
+            let (w, h) = (monitor.w.round() as i32, monitor.h.round() as i32);
+            let pixels = super::overlay::screen_sprite(&frame, cursor, colors.me, w, h);
+            overlay.hide_bubble();
+            overlay.show_screen(monitor.x, monitor.y, w, h, pixels);
+        } else {
+            let (x, y) = bubble_position(bounds, edge, along);
+            let pixels =
+                super::overlay::bubble_sprite(&frame, cursor, colors.neighbor(edge), colors.me);
+            overlay.hide_screen();
+            overlay.show_bubble(x, y, pixels);
+        }
     }
+}
+
+/// My monitor at fraction `along` of `edge` of my desktop.
+pub fn monitor_on(monitors: &[Rect], bounds: Rect, edge: Edge, along: f64) -> Rect {
+    let (x, y) = bounds.point_on(edge, along);
+    // Just inside the edge, which is the desktop's far border.
+    let (x, y) = match edge {
+        Edge::Left => (x + 1.0, y),
+        Edge::Right => (x - 1.0, y),
+        Edge::Top => (x, y + 1.0),
+        Edge::Bottom => (x, y - 1.0),
+    };
+    monitors
+        .iter()
+        .find(|m| m.contains(x, y))
+        .copied()
+        .unwrap_or(bounds)
 }
 
 /// Runs the capture side until `permit` is dropped.
@@ -179,6 +219,8 @@ pub async fn run(
     let mut visiting: Option<Edge> = None;
     // After a flick, that edge stays closed until then.
     let mut cooldown: Option<(Edge, tokio::time::Instant)> = None;
+    // Where along my edge I crossed: the monitor the full view covers.
+    let mut crossed = 0.5;
     // The gun stays out across visits until switched off.
     let mut gun = false;
     // The gun key's G, whose release the friend never sees either.
@@ -304,7 +346,7 @@ pub async fn run(
                 }
                 Some((from, GuestEvent::Bubble { along, cursor, jpeg })) => {
                     if visiting == Some(from) {
-                        guest.show_bubble(from, along, cursor, &jpeg).await;
+                        guest.show_bubble(from, along, cursor, &jpeg, crossed).await;
                     }
                 }
                 Some((from, GuestEvent::Shot)) => {
@@ -353,7 +395,10 @@ pub async fn run(
                     info!(%edge, "crossing to your neighbor");
                     visiting = Some(edge);
                     guest.set_visiting(true);
+                    crossed = along;
                     let _ = guest.out.send((edge, Message::Enter { along })).await;
+                    let full = *guest.whole_screen.borrow();
+                    let _ = guest.out.send((edge, Message::View { full })).await;
                     if gun {
                         let _ = guest.out.send((edge, Message::Gun { on: true })).await;
                     }

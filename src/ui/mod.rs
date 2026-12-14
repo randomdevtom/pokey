@@ -287,6 +287,7 @@ enum Message {
     AutoUpdate(bool),
     StartAtLogin(bool),
     Effects(bool),
+    WholeScreen(bool),
     Dark(bool),
     NameChanged(String),
     SaveName,
@@ -566,6 +567,7 @@ impl Ui {
             Message::AutoUpdate(on) => self.send(Command::SetAutoUpdate(on)),
             Message::StartAtLogin(on) => self.send(Command::SetStartAtLogin(on)),
             Message::Effects(on) => self.send(Command::SetEffects(on)),
+            Message::WholeScreen(on) => self.send(Command::SetWholeScreen(on)),
             Message::Dark(on) => self.send(Command::SetDark(on)),
             Message::NameChanged(name) => self.name = name,
             Message::SaveName => {
@@ -1530,6 +1532,14 @@ impl Ui {
                     .text_size(14)
                     .on_toggle(Message::Dark),
                 "Night-blue paper and chalk instead of white paper and ink.",
+            ),
+            setting(
+                toggler(self.state.whole_screen)
+                    .style(switch_style)
+                    .label("Show their whole screen when I visit")
+                    .text_size(14)
+                    .on_toggle(Message::WholeScreen),
+                "Off: their screen shows small, in a bubble at the edge.",
             ),
             setting(
                 toggler(self.state.effects)

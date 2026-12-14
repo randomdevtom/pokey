@@ -237,6 +237,7 @@ impl Host {
                 x: visit.pos.0,
                 y: visit.pos.1,
                 along: visit.bounds.along(visit.from, visit.pos.0, visit.pos.1),
+                full: visit.full,
             }
         }));
     }
