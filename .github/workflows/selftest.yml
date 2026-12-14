@@ -24,6 +24,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --bins --examples
+      - name: Keyboard hook probe
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo run --example hookprobe
       - name: A fake friend visits
         shell: bash
         run: scripts/selftest.sh target/debug/pokey ${{ matrix.mode }}
