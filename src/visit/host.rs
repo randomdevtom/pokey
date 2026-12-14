@@ -25,7 +25,7 @@ use super::{
 use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
-    protocol::{HomeReason, Input, Message, Outbox},
+    protocol::{HomeReason, Input, Message, Outbox, Weapon},
 };
 
 /// A visitor holding a button this long without sending anything gets their
@@ -33,6 +33,10 @@ use crate::{
 const STUCK_BUTTON_TIMEOUT: Duration = Duration::from_secs(2);
 /// Minimum time between pointer warps while dragging.
 const DRAG_WARP_INTERVAL: Duration = Duration::from_millis(8);
+/// The AK fires this often while its trigger is held.
+const AK_INTERVAL: Duration = Duration::from_millis(100);
+/// Rounds in the AK's magazine: a held trigger stops after these.
+const MAGAZINE: u32 = 30;
 /// A flicked visitor can't come back for this long.
 pub const FLICK_COOLDOWN: Duration = Duration::from_secs(10);
 /// One frame of the flick animation.
@@ -96,12 +100,23 @@ struct Visit {
     owner_pointer: Option<(f64, f64)>,
     last_input: Instant,
     last_warp: Instant,
-    /// The visitor switched their cursor to the gun.
-    gun: bool,
-    /// Whether the gun (not the arrow) is on screen.
-    showing_gun: bool,
+    /// The visitor's gun, if they switched their cursor to one.
+    gun: Option<Weapon>,
+    /// Which gun (not the arrow) is on screen.
+    showing_gun: Option<Weapon>,
+    /// The AK's trigger, while it is held.
+    trigger: Option<Trigger>,
     /// The visitor wants my whole screen at full size, not the bubble.
     full: bool,
+}
+
+/// The AK firing: which button holds the trigger, when the next round goes
+/// and how many went already.
+#[derive(Debug, Clone, Copy)]
+struct Trigger {
+    button: u32,
+    next: Instant,
+    round: u32,
 }
 
 pub struct Host {
@@ -130,7 +145,7 @@ struct Relay {
     /// Where they went on to.
     to: Edge,
     who: Visitor,
-    gun: bool,
+    gun: Option<Weapon>,
     full: bool,
     /// Where along `to` they crossed (where to put them if they are turned
     /// back), updated by `Returning`.
@@ -184,41 +199,97 @@ impl Host {
         let (Some(visit), Some(overlay)) = (self.visit.as_mut(), self.overlay.as_ref()) else {
             return;
         };
-        let gun = visit.gun && settings.effects;
+        let gun = visit.gun.filter(|_| settings.effects);
         let (x, y) = visit.pos;
         if redraw || gun != visit.showing_gun {
             let visitor = &visit.who;
-            if gun {
+            if let Some(weapon) = gun {
                 overlay.hide_cursor();
-                overlay.show_gun(x, y, visitor.color);
+                self.effects.show_gun(overlay, x, y, weapon, visitor.color);
             } else {
-                overlay.hide_gun();
+                self.effects.hide_gun(overlay);
                 overlay.show_cursor(x, y, visitor.color, &visitor.name);
             }
             visit.showing_gun = gun;
-        } else if gun {
-            overlay.move_gun(x, y);
+        } else if gun.is_some() {
+            self.effects.move_gun(overlay, x, y);
         } else {
             overlay.move_cursor(x, y);
         }
     }
 
-    /// The visitor fired: a hole, a flash and a bang here, and a bang over
-    /// there.
-    async fn shoot(&mut self) {
+    /// The visitor fired: a hole, a burst and a bang here, and a bang over
+    /// there. `round` counts the AK's shots in one spray: it climbs and
+    /// spreads as it keeps firing.
+    async fn shoot(&mut self, round: u32) {
         let Some(visit) = &self.visit else { return };
         if !self.settings.borrow().effects {
             return;
         }
+        let weapon = visit.gun.unwrap_or(Weapon::Pistol);
         let (from, (x, y)) = (visit.from, visit.pos);
+        let (x, y) = match weapon {
+            Weapon::Pistol => (x, y),
+            Weapon::Ak => {
+                let wobble = ((f64::from(round) * 12.9898).sin() * 43_758.545).fract();
+                let spread = (3.0 + f64::from(round) * 1.1).min(18.0);
+                (x + wobble * spread, y - (f64::from(round) * 5.0).min(60.0))
+            }
+        };
+        let (x, y) = visit.bounds.clamp(x, y);
+        // An imaginary computer (tests, the fake friend) shakes nothing and
+        // makes no sound.
+        let native = matches!(self.emulator, Emulator::Native { .. });
+        let monitor = visit
+            .monitors
+            .iter()
+            .find(|m| m.contains(x, y))
+            .copied()
+            .filter(|_| native);
         if let Some(overlay) = &self.overlay {
-            self.effects.shoot(overlay, x, y);
+            if weapon == Weapon::Ak {
+                self.effects
+                    .climb(overlay, (f64::from(round) * 1.6).min(14.0));
+            }
+            self.effects.shoot(overlay, x, y, weapon, round, monitor);
         }
-        // An imaginary computer (tests, the fake friend) makes no sound.
-        if matches!(self.emulator, Emulator::Native { .. }) {
-            crate::sound::bang();
+        if native {
+            crate::sound::shot(weapon);
         }
         let _ = self.out.send((from, Message::Shot)).await;
+    }
+
+    /// The AK's next round, while its trigger is held.
+    async fn auto_fire(&mut self) {
+        let Some(visit) = self.visit.as_mut() else {
+            return;
+        };
+        let Some(trigger) = visit.trigger.as_mut() else {
+            return;
+        };
+        if visit.gun != Some(Weapon::Ak) {
+            visit.trigger = None;
+            return;
+        }
+        let round = trigger.round;
+        trigger.round += 1;
+        // Never fire a catch-up burst after a stall.
+        trigger.next = (trigger.next + AK_INTERVAL).max(Instant::now());
+        if trigger.round >= MAGAZINE {
+            debug!("the AK's magazine is empty");
+            visit.trigger = None;
+        }
+        self.shoot(round).await;
+        if self.visit.as_ref().is_some_and(|v| v.trigger.is_none()) {
+            self.level_gun();
+        }
+    }
+
+    /// The AK stops climbing once it stops firing.
+    fn level_gun(&self) {
+        if let Some(overlay) = &self.overlay {
+            self.effects.climb(overlay, 0.0);
+        }
     }
 
     /// Points the bubble at the visitor (or stops it).
@@ -245,7 +316,9 @@ impl Host {
     pub async fn run(mut self, mut events: mpsc::Receiver<HostEvent>) {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
+            let next_round = self.visit.as_ref().and_then(|v| v.trigger).map(|t| t.next);
             tokio::select! {
+                _ = fire_at(next_round) => self.auto_fire().await,
                 event = events.recv() => match event {
                     None => break,
                     Some(HostEvent::Message(from, message)) => self.on_message(from, message).await,
@@ -330,10 +403,12 @@ impl Host {
                     self.draw_pointer(true);
                 }
             }
-            Message::Gun { on } => {
+            Message::Gun { weapon } => {
                 if let Some(visit) = self.visit.as_mut() {
-                    debug!(on, "visitor's gun");
-                    visit.gun = on;
+                    debug!(?weapon, "visitor's gun");
+                    visit.gun = weapon;
+                    visit.trigger = None;
+                    self.level_gun();
                     self.draw_pointer(false);
                 }
             }
@@ -385,7 +460,7 @@ impl Host {
         };
         let who = settings.visitor(from);
         info!("{} is visiting", who.name);
-        self.begin_visit(from, from, along, who, false, false, bounds);
+        self.begin_visit(from, from, along, who, None, false, bounds);
     }
 
     /// Puts a visitor on my screen: replies go to `from`, and they appear
@@ -397,7 +472,7 @@ impl Host {
         entered: Edge,
         along: f64,
         who: Visitor,
-        gun: bool,
+        gun: Option<Weapon>,
         full: bool,
         bounds: Rect,
     ) {
@@ -416,7 +491,8 @@ impl Host {
             last_input: now,
             last_warp: now,
             gun,
-            showing_gun: false,
+            showing_gun: None,
+            trigger: None,
             full,
         });
         self.draw_pointer(true);
@@ -440,8 +516,8 @@ impl Host {
                     let _ = self.out.send((to, Message::Leave)).await;
                     self.end_relay(false).await;
                 }
-                Message::Gun { on } => {
-                    relay.gun = on;
+                Message::Gun { weapon } => {
+                    relay.gun = weapon;
                     let to = relay.to;
                     let _ = self.out.send((to, message)).await;
                 }
@@ -508,8 +584,8 @@ impl Host {
                 },
             ))
             .await;
-        if gun {
-            let _ = self.out.send((to, Message::Gun { on: true })).await;
+        if gun.is_some() {
+            let _ = self.out.send((to, Message::Gun { weapon: gun })).await;
         }
         if full {
             let _ = self.out.send((to, Message::View { full: true })).await;
@@ -613,11 +689,26 @@ impl Host {
                 self.follow();
             }
             Input::Button { button, pressed } => {
-                if pressed && visit.gun {
+                if pressed && visit.gun.is_some() {
                     // A gun shoots instead of clicking (and with effects
-                    // off, does nothing). Releases still go through, so a
-                    // drag started before the gun came out ends properly.
-                    self.shoot().await;
+                    // off, does nothing); the AK keeps firing until the
+                    // button comes up. Releases still go through, so a drag
+                    // started before the gun came out ends properly.
+                    if visit.gun == Some(Weapon::Ak) {
+                        visit.trigger = Some(Trigger {
+                            button,
+                            next: Instant::now() + AK_INTERVAL,
+                            round: 1,
+                        });
+                    }
+                    self.shoot(0).await;
+                    return Ok(());
+                }
+                if !pressed && visit.trigger.is_some_and(|t| t.button == button) {
+                    // The trigger's button never went down here: the gun
+                    // took it.
+                    visit.trigger = None;
+                    self.level_gun();
                     return Ok(());
                 }
                 if pressed {
@@ -734,10 +825,10 @@ impl Host {
             let _ = self.desktop.warp(x, y);
         }
         if let Some(overlay) = &self.overlay {
-            overlay.hide_gun();
+            self.effects.hide_gun(overlay);
             if hide_cursor {
                 overlay.hide_cursor();
-            } else if visit.showing_gun {
+            } else if visit.showing_gun.is_some() {
                 // The flick animates the arrow: bring it back for that.
                 overlay.show_cursor(visit.pos.0, visit.pos.1, visit.who.color, &visit.who.name);
             }
@@ -818,4 +909,12 @@ async fn animate_flick(overlay: Overlay, from: (f64, f64), edge: Edge, bounds: R
     }
     overlay.hide_cursor();
     overlay.hide_finger();
+}
+
+/// Waits until `at`, or forever without one.
+async fn fire_at(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
 }

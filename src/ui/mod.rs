@@ -1807,7 +1807,10 @@ fn keys_section<'a>() -> Element<'a, Message> {
             KEYS[1],
             "Lend the window you're using to a neighbor, or pass a borrowed one on"
         ),
-        key(KEYS[2], "While visiting: pull out the gun, or put it away"),
+        key(
+            KEYS[2],
+            "While visiting: pistol, then AK-47, then put it away"
+        ),
     ]
     .spacing(10)
     .into()

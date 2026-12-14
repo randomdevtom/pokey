@@ -2,6 +2,7 @@
 
 pub mod bubble;
 pub mod effects;
+pub mod fx;
 pub mod guest;
 pub mod host;
 pub mod overlay;

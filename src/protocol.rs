@@ -13,7 +13,7 @@ use crate::config::{Color, Edge, Profile};
 pub const ALPN: &[u8] = b"pokey/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 1 << 20;
@@ -85,8 +85,8 @@ pub enum Message {
     LendReturn { id: u32 },
     /// Owner → friend: the window is home; close its proxy.
     LendEnded { id: u32 },
-    /// Visitor → owner: my cursor is a gun now (or an arrow again).
-    Gun { on: bool },
+    /// Visitor → owner: my cursor is this gun now (`None`: an arrow again).
+    Gun { weapon: Option<Weapon> },
     /// Owner → visitor: your shot landed (play the bang too).
     Shot,
     /// A relay → the next owner, right after `Enter`: the visitor is really
@@ -135,6 +135,33 @@ pub struct Person {
 
 /// Input forwarded from the visitor. Keys and buttons are Linux evdev codes
 /// on every platform.
+/// What the visitor's gun is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Weapon {
+    /// One shot a click.
+    Pistol,
+    /// Fires while the button is held.
+    Ak,
+}
+
+impl Weapon {
+    /// What the gun key gives next: pistol, then the AK, then no gun.
+    pub fn next(gun: Option<Weapon>) -> Option<Weapon> {
+        match gun {
+            None => Some(Weapon::Pistol),
+            Some(Weapon::Pistol) => Some(Weapon::Ak),
+            Some(Weapon::Ak) => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Weapon::Pistol => "pistol",
+            Weapon::Ak => "AK-47",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Input {
     Motion {
@@ -374,7 +401,10 @@ mod tests {
             },
             Message::LendReturn { id: 3 },
             Message::LendEnded { id: 3 },
-            Message::Gun { on: true },
+            Message::Gun {
+                weapon: Some(Weapon::Ak),
+            },
+            Message::Gun { weapon: None },
             Message::Shot,
             Message::Relayed {
                 name: "Sam".into(),

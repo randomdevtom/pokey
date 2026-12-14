@@ -4,7 +4,8 @@
 //! cargo run --example nudge -- <dx>,<dy>,<steps> [wait:<ms>] [click]
 //!     [keys:<code>+<code>+...] ...
 //!
-//! `click` presses and releases the left button; `keys:` holds Linux key
+//! `click` presses and releases the left button (`press` and `release`
+//! do one each); `keys:` holds Linux key
 //! codes down in order and lets them go in reverse (29+56+16 is
 //! Ctrl+Alt+Q).
 //!
@@ -29,6 +30,15 @@ async fn nudge() -> anyhow::Result<()> {
     for arg in std::env::args().skip(1) {
         if let Some(ms) = arg.strip_prefix("wait:") {
             tokio::time::sleep(Duration::from_millis(ms.parse()?)).await;
+            continue;
+        }
+        if arg == "press" || arg == "release" {
+            let button = Event::Pointer(PointerEvent::Button {
+                time: 0,
+                button: BTN_LEFT,
+                state: u8::from(arg == "press").into(),
+            });
+            emulation.consume(button, 0).await?;
             continue;
         }
         if arg == "click" {

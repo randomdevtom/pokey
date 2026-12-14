@@ -86,8 +86,9 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 ### Pull a gun
 
-- While you visit, press `Ctrl+Alt+G` and your cursor becomes a pistol. Clicks shoot instead of clicking: a muzzle flash, a bullet hole in your friend's screen and a bang on both computers. Holes fade after 10 seconds.
-- Press `Ctrl+Alt+G` again to put it away.
+- While you visit, press `Ctrl+Alt+G` and your cursor becomes a pistol. Clicks shoot instead of clicking: the gun kicks, a muzzle flash and shockwave, sparks, debris, smoke and a spent casing fly, the screen around the hit shakes, a cracked-glass hole stays in your friend's screen, and both computers go bang. Holes fade after 10 seconds.
+- Press `Ctrl+Alt+G` again for an AK-47: it fires ten rounds a second while you hold the button, climbing and spreading as it goes (30 to a magazine: let go and pull again).
+- Press `Ctrl+Alt+G` a third time to put the gun away.
 - The owner can turn **Allow effects** off in the Pokey window; then shots do nothing on their screen.
 
 ### Flick out intruders

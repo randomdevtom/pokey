@@ -29,15 +29,26 @@ logs=no
 NUDGE="$(dirname "$BIN")/examples/nudge"
 crossed=no
 if [ "${CROSS:-yes}" = yes ]; then
-  for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    "$NUDGE" -40,0,10 40,0,60 || echo "selftest: nudge failed"
-    sleep 2
+  # Start right after the fake friend opens their door (it closes it again
+  # 20 seconds later), so the visit isn't cut short.
+  opened="$(grep -ac "fake friend opens their door" "$LOG")"
+  for _ in $(seq 1 45); do
+    [ "$(grep -ac "fake friend opens their door" "$LOG")" -gt "$opened" ] && break
+    sleep 1
+  done
+  # Walk right in small steps and stop as soon as the pointer crosses, so it
+  # doesn't carry on across the friend's screen to the next neighbor.
+  "$NUDGE" -40,0,5 || echo "selftest: nudge failed"
+  for _ in $(seq 1 80); do
+    "$NUDGE" 40,0,3 || echo "selftest: nudge failed"
     if grep -aq "crossing to your neighbor" "$LOG"; then crossed=yes; break; fi
-    sleep 2 # the fake friend's door may be closed for a while
   done
   if [ "$crossed" = yes ]; then
-    sleep 3
-    "$NUDGE" keys:29+56+34 wait:500 click wait:1500 keys:29+56+16 || echo "selftest: nudge failed"
+    # Into the friend's screen a little, then gun, shot, and home.
+    # Pistol: one click. AK (the gun key again): hold the button.
+    "$NUDGE" 30,10,4 wait:300 keys:29+56+34 wait:500 click wait:1200 \
+      keys:29+56+34 wait:500 press wait:700 release wait:1200 keys:29+56+16 \
+      || echo "selftest: nudge failed"
     sleep 2
   fi
 fi
@@ -65,14 +76,17 @@ check "still running after the visits" "$alive" "pid $P"
 check "no panics" "$([ "$panics" = 0 ] && echo yes || echo no)" "$panics panics"
 check "a visit happened" "$([ -n "$visit" ] && echo yes || echo no)" "${visit:-no visit logged}"
 check "the visitor saw this screen" "$([ "${frames:-0}" -gt 0 ] && echo yes || echo no)" "${frames:-0} frames"
-check "shots landed" "$([ "${shots:-0}" -gt 0 ] && echo yes || echo no)" "${shots:-0} shots"
+check "shots landed (pistol, then an AK spray)" "$([ "${shots:-0}" -ge 4 ] && echo yes || echo no)" "${shots:-0} shots"
 check "neighbor's log fetched" "$logs" "pokey logs"
 check "clicks and moves applied" "$([ "$inputs" = 0 ] && echo yes || echo no)" "$inputs failures"
 if [ "${CROSS:-yes}" = yes ]; then
   check "crossed to the neighbor" "$crossed" "edge crossing"
   check "saw the neighbor's whole screen" "$(has "showed your neighbor's whole screen")" "full view"
   check "pulled the gun" "$(has "gun out")" "Ctrl+Alt+G"
-  check "a shot landed over there" "$(has "your shot landed")" "click with the gun"
+  landed=$(grep -ac "your shot landed" "$LOG")
+  check "a shot landed over there" "$([ "$landed" -ge 1 ] && echo yes || echo no)" "click with the gun"
+  check "switched to the AK" "$(has "gun out: AK-47")" "Ctrl+Alt+G twice"
+  check "the AK kept firing" "$([ "$landed" -ge 4 ] && echo yes || echo no)" "$landed shots landed"
   check "came home with the eject key" "$(has "eject key: coming home")" "Ctrl+Alt+Q"
 fi
 [ "$ok" = yes ]

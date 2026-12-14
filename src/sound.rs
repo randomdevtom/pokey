@@ -6,21 +6,29 @@ use std::{path::PathBuf, sync::OnceLock};
 
 use tracing::debug;
 
+use crate::protocol::Weapon;
+
 const RATE: u32 = 44_100;
 const LENGTH: f64 = 0.35;
 
-/// Plays the bang without waiting for it.
-pub fn bang() {
-    static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let Some(path) = FILE.get_or_init(write_bang).clone() else {
+/// Plays a shot of `weapon` without waiting for it.
+pub fn shot(weapon: Weapon) {
+    static PISTOL: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static AK: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let file = match weapon {
+        Weapon::Pistol => PISTOL.get_or_init(|| write("bang", &bang_samples(LENGTH, 1.0))),
+        // Shorter and sharper, so ten a second don't smear into a roar.
+        Weapon::Ak => AK.get_or_init(|| write("rat", &bang_samples(0.14, 1.8))),
+    };
+    let Some(path) = file.clone() else {
         return;
     };
     std::thread::spawn(move || play(&path));
 }
 
-fn write_bang() -> Option<PathBuf> {
-    let path = std::env::temp_dir().join(format!("pokey-bang-{}.wav", std::process::id()));
-    match std::fs::write(&path, wav(&bang_samples())) {
+fn write(name: &str, samples: &[i16]) -> Option<PathBuf> {
+    let path = std::env::temp_dir().join(format!("pokey-{name}-{}.wav", std::process::id()));
+    match std::fs::write(&path, wav(samples)) {
         Ok(()) => Some(path),
         Err(e) => {
             debug!("no bang sound: {e}");
@@ -30,8 +38,9 @@ fn write_bang() -> Option<PathBuf> {
 }
 
 /// A shot: a burst of noise over a low thump, both dying away fast.
-fn bang_samples() -> Vec<i16> {
-    let count = (f64::from(RATE) * LENGTH) as usize;
+/// `sharp` makes it die away faster.
+fn bang_samples(length: f64, sharp: f64) -> Vec<i16> {
+    let count = (f64::from(RATE) * length) as usize;
     let mut noise: u32 = 0x9e37_79b9;
     let mut low = 0.0f64;
     (0..count)
@@ -43,8 +52,8 @@ fn bang_samples() -> Vec<i16> {
             let white = f64::from(noise) / f64::from(u32::MAX) * 2.0 - 1.0;
             // A little low-passing makes it a bang rather than a hiss.
             low += (white - low) * 0.35;
-            let crack = low * (-t * 22.0).exp();
-            let thump = (t * 2.0 * std::f64::consts::PI * 70.0).sin() * (-t * 14.0).exp();
+            let crack = low * (-t * 22.0 * sharp).exp();
+            let thump = (t * 2.0 * std::f64::consts::PI * 70.0).sin() * (-t * 14.0 * sharp).exp();
             let attack = (t / 0.002).min(1.0);
             let sample = (crack * 0.8 + thump * 0.6) * attack;
             (sample.clamp(-1.0, 1.0) * f64::from(i16::MAX) * 0.9) as i16
@@ -118,7 +127,11 @@ mod tests {
 
     #[test]
     fn the_bang_is_a_short_loud_wav() {
-        let samples = bang_samples();
+        assert_eq!(
+            bang_samples(0.14, 1.8).len(),
+            (f64::from(RATE) * 0.14) as usize
+        );
+        let samples = bang_samples(LENGTH, 1.0);
         assert_eq!(samples.len(), (f64::from(RATE) * LENGTH) as usize);
         assert!(samples.iter().any(|s| s.unsigned_abs() > 10_000), "audible");
         assert!(

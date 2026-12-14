@@ -16,7 +16,7 @@ use super::{bubble, host::FLICK_COOLDOWN, overlay::Overlay};
 use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
-    protocol::{HomeReason, Input, Message, Outbox},
+    protocol::{HomeReason, Input, Message, Outbox, Weapon},
 };
 
 /// Gap between the bubble and the edge of the screen.
@@ -27,7 +27,7 @@ const SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The eject key while visiting: Ctrl+Alt+Q.
 const EJECT: [Linux; 3] = [Linux::KeyLeftCtrl, Linux::KeyLeftAlt, Linux::KeyQ];
-/// The gun key while visiting: Ctrl+Alt+G switches arrow and gun.
+/// The gun key while visiting: Ctrl+Alt+G goes pistol, AK-47, no gun.
 const GUN: [Linux; 3] = [Linux::KeyLeftCtrl, Linux::KeyLeftAlt, Linux::KeyG];
 
 /// Each edge is its own capture.
@@ -224,7 +224,7 @@ pub async fn run(
     // Where along my edge I crossed: the monitor the full view covers.
     let mut crossed = 0.5;
     // The gun stays out across visits until switched off.
-    let mut gun = false;
+    let mut gun: Option<Weapon> = None;
     // The gun key's G, whose release the friend never sees either.
     let mut swallowed: Option<u32> = None;
 
@@ -354,7 +354,7 @@ pub async fn run(
                 Some((from, GuestEvent::Shot)) => {
                     if visiting == Some(from) {
                         debug!("your shot landed");
-                        crate::sound::bang();
+                        crate::sound::shot(gun.unwrap_or(Weapon::Pistol));
                     }
                 }
             },
@@ -402,8 +402,8 @@ pub async fn run(
                     let _ = guest.out.send((edge, Message::Enter { along })).await;
                     let full = *guest.whole_screen.borrow();
                     let _ = guest.out.send((edge, Message::View { full })).await;
-                    if gun {
-                        let _ = guest.out.send((edge, Message::Gun { on: true })).await;
+                    if gun.is_some() {
+                        let _ = guest.out.send((edge, Message::Gun { weapon: gun })).await;
                     }
                 }
                 Some(Ok((_, CaptureEvent::Input(event)))) => {
@@ -418,10 +418,13 @@ pub async fn run(
                         visiting = None;
                         release(&mut capture, guest).await;
                     } else if pressed(&GUN) {
-                        gun = !gun;
-                        info!("gun {}", if gun { "out" } else { "away" });
+                        gun = Weapon::next(gun);
+                        match gun {
+                            Some(weapon) => info!("gun out: {}", weapon.name()),
+                            None => info!("gun away"),
+                        }
                         swallowed = Some(Linux::KeyG as u32);
-                        let _ = guest.out.send((to, Message::Gun { on: gun })).await;
+                        let _ = guest.out.send((to, Message::Gun { weapon: gun })).await;
                     } else if let Event::Keyboard(KeyboardEvent::Key { key, state: 0, .. }) = event
                         && swallowed == Some(key)
                     {

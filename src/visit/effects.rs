@@ -1,52 +1,222 @@
-//! Gun effects on the owner's screen: bullet holes that fade out, and the
-//! muzzle flash.
+//! Gun effects on the owner's screen: the visitor's gun and its kick,
+//! bullet holes that fade out, each shot's burst (flash, sparks, debris,
+//! smoke, casing) and the jolt that shakes the screen around a hit.
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        mpsc as std_mpsc,
     },
     time::Duration,
 };
 
-use super::overlay::{HOLES, Overlay};
+use tracing::debug;
+
+use super::{
+    fx,
+    overlay::{BURSTS, HOLES, Overlay},
+    screen,
+};
+use crate::{config::Color, desktop::Rect, protocol::Weapon};
 
 /// How long a hole stays before it starts fading.
 const HOLD: Duration = Duration::from_secs(8);
 /// How long the fade takes, in steps.
 const FADE: Duration = Duration::from_secs(2);
 const FADE_STEPS: u32 = 10;
-const FLASH: Duration = Duration::from_millis(80);
+/// Time between frames of a burst, a kick and a jolt.
+const FRAME: Duration = Duration::from_millis(40);
 
-/// The holes on screen: each slot remembers which shot it shows, so an old
-/// fade never hides a newer hole in the same slot.
-#[derive(Default)]
+/// The gun as it is drawn now.
+#[derive(Clone, Copy)]
+struct GunLook {
+    weapon: Weapon,
+    color: Color,
+    pos: (f64, f64),
+    /// How far the AK has climbed while firing, in degrees.
+    climb: f64,
+    shown: bool,
+}
+
+/// A request to shake the screen around a hit.
+struct JoltJob {
+    x: f64,
+    y: f64,
+    monitor: Rect,
+    strong: bool,
+}
+
+/// The gun, holes and bursts on screen. Each hole and burst slot remembers
+/// which shot it shows, so an old animation never touches a newer one.
 pub struct Effects {
-    slots: [Arc<AtomicU64>; HOLES as usize],
-    flash: Arc<AtomicU64>,
-    next: u8,
+    holes: [Arc<AtomicU64>; HOLES as usize],
+    next_hole: u8,
+    bursts: [Arc<AtomicU64>; BURSTS as usize],
+    next_burst: u8,
+    gun: Arc<Mutex<Option<GunLook>>>,
+    /// Counts kicks, so a new one takes over from an old one.
+    kick: Arc<AtomicU64>,
+    shots: u64,
+    /// The jolt's thread (it grabs the screen), started on the first jolt.
+    jolt: Option<std_mpsc::Sender<JoltJob>>,
+}
+
+impl Default for Effects {
+    fn default() -> Effects {
+        Effects {
+            holes: Default::default(),
+            next_hole: 0,
+            bursts: Default::default(),
+            next_burst: 0,
+            gun: Arc::new(Mutex::new(None)),
+            kick: Arc::new(AtomicU64::new(0)),
+            shots: 0,
+            jolt: None,
+        }
+    }
 }
 
 impl Effects {
-    /// A shot at `x`,`y`: a flash, and a hole that fades after [`HOLD`].
-    pub fn shoot(&mut self, overlay: &Overlay, x: f64, y: f64) {
-        let slot = self.next;
-        self.next = (self.next + 1) % HOLES;
-        let shot = Arc::clone(&self.slots[slot as usize]);
-        let this_shot = shot.fetch_add(1, Ordering::SeqCst) + 1;
-        overlay.show_hole(slot, x, y, 1.0);
-        overlay.show_flash(x, y);
+    /// Shows the visitor's gun with its muzzle at `x`,`y`.
+    pub fn show_gun(&self, overlay: &Overlay, x: f64, y: f64, weapon: Weapon, color: Color) {
+        *self.gun.lock().unwrap() = Some(GunLook {
+            weapon,
+            color,
+            pos: (x, y),
+            climb: 0.0,
+            shown: true,
+        });
+        self.kick.fetch_add(1, Ordering::SeqCst);
+        overlay.show_gun(x, y, Some(fx::gun(weapon, color, 0.0, 0.0)));
+    }
 
-        let flash = Arc::clone(&self.flash);
-        let this_flash = flash.fetch_add(1, Ordering::SeqCst) + 1;
-        let flash_overlay = overlay.clone();
+    pub fn move_gun(&self, overlay: &Overlay, x: f64, y: f64) {
+        if let Some(look) = self.gun.lock().unwrap().as_mut() {
+            look.pos = (x, y);
+        }
+        overlay.show_gun(x, y, None);
+    }
+
+    pub fn hide_gun(&self, overlay: &Overlay) {
+        if let Some(look) = self.gun.lock().unwrap().as_mut() {
+            look.shown = false;
+        }
+        self.kick.fetch_add(1, Ordering::SeqCst);
+        overlay.hide_gun();
+    }
+
+    /// Tips the AK up by `degrees` while it keeps firing (0: back level).
+    pub fn climb(&self, overlay: &Overlay, degrees: f64) {
+        let look = {
+            let mut gun = self.gun.lock().unwrap();
+            let Some(look) = gun.as_mut() else { return };
+            if look.climb == degrees {
+                return;
+            }
+            look.climb = degrees;
+            *look
+        };
+        if look.shown && degrees == 0.0 {
+            overlay.show_gun(
+                look.pos.0,
+                look.pos.1,
+                Some(fx::gun(look.weapon, look.color, 0.0, 0.0)),
+            );
+        }
+    }
+
+    /// A shot landing at `x`,`y`: the gun kicks, a burst plays, a hole stays
+    /// a while. With `jolt` (the monitor the hit is on) the screen around it
+    /// shakes too. `round` counts the AK's shots in one spray.
+    pub fn shoot(
+        &mut self,
+        overlay: &Overlay,
+        x: f64,
+        y: f64,
+        weapon: Weapon,
+        round: u32,
+        jolt: Option<Rect>,
+    ) {
+        self.shots += 1;
+        let seed = self.shots;
+        self.kick(overlay, weapon);
+        self.hole(overlay, x, y, weapon, seed);
+        self.burst(overlay, x, y, weapon, seed);
+        let strong = weapon == Weapon::Pistol;
+        if let Some(monitor) = jolt
+            && (strong || round.is_multiple_of(3))
+        {
+            let job = JoltJob {
+                x,
+                y,
+                monitor,
+                strong,
+            };
+            let sender = self.jolt.get_or_insert_with(|| start_jolt(overlay.clone()));
+            if let Err(std_mpsc::SendError(job)) = sender.send(job) {
+                // The thread is gone: start a new one.
+                let _ = self.jolt.insert(start_jolt(overlay.clone())).send(job);
+            }
+        }
+    }
+
+    /// The gun jumps up and back, then settles.
+    fn kick(&self, overlay: &Overlay, weapon: Weapon) {
+        let this_kick = self.kick.fetch_add(1, Ordering::SeqCst) + 1;
+        let (kick, gun, overlay) = (
+            Arc::clone(&self.kick),
+            Arc::clone(&self.gun),
+            overlay.clone(),
+        );
+        let (steps, frame): (&[(f64, f64)], Duration) = match weapon {
+            Weapon::Pistol => (
+                &[
+                    (26.0, 12.0),
+                    (18.0, 8.0),
+                    (9.0, 4.0),
+                    (3.0, 1.0),
+                    (0.0, 0.0),
+                ],
+                FRAME,
+            ),
+            Weapon::Ak => (
+                &[(6.0, 9.0), (3.0, 4.0), (0.0, 0.0)],
+                Duration::from_millis(30),
+            ),
+        };
         tokio::spawn(async move {
-            tokio::time::sleep(FLASH).await;
-            if flash.load(Ordering::SeqCst) == this_flash {
-                flash_overlay.hide_flash();
+            for &(angle, back) in steps {
+                if kick.load(Ordering::SeqCst) != this_kick {
+                    return;
+                }
+                let Some(look) = *gun.lock().unwrap() else {
+                    return;
+                };
+                if !look.shown {
+                    return;
+                }
+                overlay.show_gun(
+                    look.pos.0,
+                    look.pos.1,
+                    Some(fx::gun(look.weapon, look.color, angle + look.climb, back)),
+                );
+                tokio::time::sleep(frame).await;
             }
         });
+    }
 
+    /// A cracked-glass hole that stays, then fades.
+    fn hole(&mut self, overlay: &Overlay, x: f64, y: f64, weapon: Weapon, seed: u64) {
+        let slot = self.next_hole;
+        self.next_hole = (self.next_hole + 1) % HOLES;
+        let shot = Arc::clone(&self.holes[slot as usize]);
+        let this_shot = shot.fetch_add(1, Ordering::SeqCst) + 1;
+        let scale = match weapon {
+            Weapon::Pistol => 1.0,
+            Weapon::Ak => 0.62,
+        };
+        overlay.show_hole(slot, x, y, fx::hole(seed, scale, 1.0));
         let overlay = overlay.clone();
         tokio::spawn(async move {
             tokio::time::sleep(HOLD).await;
@@ -56,7 +226,7 @@ impl Effects {
                 }
                 let opacity = 1.0 - f64::from(step) / f64::from(FADE_STEPS);
                 if step < FADE_STEPS {
-                    overlay.show_hole(slot, x, y, opacity);
+                    overlay.show_hole(slot, x, y, fx::hole(seed, scale, opacity));
                 }
                 tokio::time::sleep(FADE / FADE_STEPS).await;
             }
@@ -64,5 +234,135 @@ impl Effects {
                 overlay.hide_hole(slot);
             }
         });
+    }
+
+    /// The burst: flash, shockwave, sparks, debris, smoke and casing.
+    fn burst(&mut self, overlay: &Overlay, x: f64, y: f64, weapon: Weapon, seed: u64) {
+        let slot = self.next_burst;
+        self.next_burst = (self.next_burst + 1) % BURSTS;
+        let shot = Arc::clone(&self.bursts[slot as usize]);
+        let this_shot = shot.fetch_add(1, Ordering::SeqCst) + 1;
+        let overlay = overlay.clone();
+        tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            loop {
+                if shot.load(Ordering::SeqCst) != this_shot {
+                    return;
+                }
+                let t = started.elapsed().as_secs_f64();
+                if t >= fx::burst_length(weapon) {
+                    break;
+                }
+                // Drawn off the async threads: a frame is real work.
+                let Ok(pixels) =
+                    tokio::task::spawn_blocking(move || fx::burst(weapon, seed, t)).await
+                else {
+                    break;
+                };
+                if shot.load(Ordering::SeqCst) != this_shot {
+                    return;
+                }
+                overlay.show_burst(slot, x, y, pixels);
+                tokio::time::sleep(FRAME).await;
+            }
+            if shot.load(Ordering::SeqCst) == this_shot {
+                overlay.hide_burst(slot);
+            }
+        });
+    }
+}
+
+/// The jolt's thread: grabs the screen around a hit, shows it shaking over
+/// the real thing for a moment, then takes it away. Hits that come while it
+/// is busy are skipped (all but the latest).
+fn start_jolt(overlay: Overlay) -> std_mpsc::Sender<JoltJob> {
+    let (tx, rx) = std_mpsc::channel::<JoltJob>();
+    let spawned = std::thread::Builder::new()
+        .name("pokey-jolt".into())
+        .spawn(move || {
+            let mut grabber: Option<Box<dyn screen::Screen>> = None;
+            while let Ok(first) = rx.recv() {
+                let job = rx.try_iter().last().unwrap_or(first);
+                if grabber.is_none() {
+                    match screen::native() {
+                        Ok(made) => grabber = Some(made),
+                        Err(e) => {
+                            debug!("no jolt: cannot grab the screen: {e:#}");
+                            continue;
+                        }
+                    }
+                }
+                let rect = jolt_rect(job.x, job.y, job.monitor);
+                let image = match grabber.as_mut().expect("just made").grab(rect) {
+                    Ok(image) => image,
+                    Err(e) => {
+                        debug!("no jolt: {e:#}");
+                        grabber = None;
+                        continue;
+                    }
+                };
+                let shakes: &[(i32, i32)] = if job.strong {
+                    &[(-9, 6), (8, -7), (-6, 4), (4, -3), (-2, 1)]
+                } else {
+                    &[(-3, 2), (3, -2)]
+                };
+                for &(dx, dy) in shakes {
+                    overlay.show_jolt(rect.x, rect.y, fx::jolt(&image, dx, dy));
+                    std::thread::sleep(FRAME);
+                }
+                overlay.hide_jolt();
+            }
+        });
+    if let Err(e) = spawned {
+        debug!("no jolt thread: {e}");
+    }
+    tx
+}
+
+/// The part of the screen the jolt shakes: around the hit, inside its
+/// monitor.
+fn jolt_rect(x: f64, y: f64, monitor: Rect) -> Rect {
+    let w = f64::from(fx::JOLT_W).min(monitor.w).floor();
+    let h = f64::from(fx::JOLT_H).min(monitor.h).floor();
+    Rect {
+        x: (x - w / 2.0).clamp(monitor.x, monitor.right() - w).round(),
+        y: (y - h / 2.0).clamp(monitor.y, monitor.bottom() - h).round(),
+        w,
+        h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_jolt_stays_on_its_monitor() {
+        let monitor = Rect {
+            x: 100.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let corner = jolt_rect(105.0, 3.0, monitor);
+        assert_eq!((corner.x, corner.y), (100.0, 0.0));
+        assert_eq!(
+            (corner.w, corner.h),
+            (f64::from(fx::JOLT_W), f64::from(fx::JOLT_H))
+        );
+        let far = jolt_rect(2019.0, 1079.0, monitor);
+        assert_eq!(far.x + far.w, 2020.0);
+        assert_eq!(far.y + far.h, 1080.0);
+        let tiny = jolt_rect(
+            10.0,
+            10.0,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 300.0,
+                h: 200.0,
+            },
+        );
+        assert_eq!((tiny.w, tiny.h), (300.0, 200.0));
     }
 }

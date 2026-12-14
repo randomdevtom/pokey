@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="46" viewBox="0 0 132 46">
+  <defs>
+    <linearGradient id="wd" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#B5652B"/><stop offset="1" stop-color="#6E3412"/></linearGradient>
+    <linearGradient id="mt" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6A6E78"/><stop offset=".5" stop-color="#3A3D45"/><stop offset="1" stop-color="#22242A"/></linearGradient>
+  </defs>
+  <rect x="2" y="7" width="30" height="3.4" rx="1" fill="url(#mt)"/>
+  <rect x="6" y="3" width="2.4" height="5" fill="#2A2C33"/>
+  <rect x="20" y="4.6" width="30" height="3" rx="1" fill="url(#mt)"/>
+  <path d="M30 6 L56 5.5 L57 14 L31 14.5 Z" fill="url(#wd)" stroke="#3B1A06" stroke-width=".8"/>
+  <path d="M55 4 L98 4 L99 16 L55 16 Z" fill="url(#mt)" stroke="#16171B" stroke-width=".8"/>
+  <rect x="62" y="6" width="22" height="2" fill="#8D919C"/>
+  <path d="M66 15.5 C66 26 63 34 58 42 L67 44 C72 36 75 26 75 15.5 Z" fill="url(#mt)" stroke="#16171B" stroke-width=".8"/>
+  <path d="M84 15.5 L83 33 L91 33 L93 15.5 Z" fill="url(#wd)" stroke="#3B1A06" stroke-width=".8"/>
+  <path d="M80 15.5 C80 20 84 21 86 18" fill="none" stroke="#16171B" stroke-width="1.2"/>
+  <path d="M97 5 L130 9 L130 24 L120 24 L98 15.5 Z" fill="url(#wd)" stroke="#3B1A06" stroke-width=".8"/>
+  <rect x="127.5" y="9" width="3" height="15" fill="#2A1206"/>
+</svg>

@@ -1,0 +1,741 @@
+//! The gun's pictures, drawn in software: the guns themselves (with their
+//! kick), cracked-glass bullet holes, the burst of a shot (flash, shockwave,
+//! sparks, debris, smoke and the spent casing) and the jolt, a shaken copy of
+//! the screen around a hit. Everything comes out as premultiplied BGRA.
+
+use std::f64::consts::TAU;
+
+use crate::{config::Color, protocol::Weapon};
+
+use super::screen::Image;
+
+/// Size of the gun sprite: room for the AK, its kick and its climb.
+pub const GUN_W: i32 = 170;
+pub const GUN_H: i32 = 80;
+/// Where the muzzle sits in the gun sprite: the gun's hotspot.
+pub const GUN_MUZZLE: (f64, f64) = (20.0, 30.0);
+
+/// Size of a bullet hole sprite.
+pub const HOLE: i32 = 112;
+
+/// Size of a burst sprite, centered on the hit.
+pub const BURST_W: i32 = 320;
+pub const BURST_H: i32 = 300;
+const BURST_CENTER: (f64, f64) = (160.0, 150.0);
+
+/// How much screen the jolt shakes around a hit.
+pub const JOLT_W: i32 = 420;
+pub const JOLT_H: i32 = 300;
+/// How far the jolt's edges fade into the real screen.
+const JOLT_FEATHER: f64 = 48.0;
+
+/// The guns' pictures: straight RGBA, pointing left.
+struct Picture {
+    rgba: &'static [u8],
+    w: i32,
+    h: i32,
+    /// The muzzle's tip.
+    muzzle: (f64, f64),
+    /// What the kick turns around: the grip.
+    pivot: (f64, f64),
+}
+
+const PISTOL: Picture = Picture {
+    rgba: include_bytes!("../../assets/gun.rgba"),
+    w: 60,
+    h: 38,
+    muzzle: (2.0, 7.0),
+    pivot: (44.0, 30.0),
+};
+
+const AK: Picture = Picture {
+    rgba: include_bytes!("../../assets/ak47.rgba"),
+    w: 132,
+    h: 46,
+    muzzle: (2.0, 8.7),
+    pivot: (88.0, 26.0),
+};
+
+impl Weapon {
+    fn picture(self) -> &'static Picture {
+        match self {
+            Weapon::Pistol => &PISTOL,
+            Weapon::Ak => &AK,
+        }
+    }
+}
+
+/// A picture being drawn: premultiplied RGBA, 0..1.
+pub struct Canvas {
+    w: i32,
+    h: i32,
+    px: Vec<[f32; 4]>,
+}
+
+type Rgb = [f64; 3];
+
+impl Canvas {
+    pub fn new(w: i32, h: i32) -> Canvas {
+        Canvas {
+            w,
+            h,
+            px: vec![[0.0; 4]; (w * h) as usize],
+        }
+    }
+
+    /// Paints `rgb` (0..255) at `alpha` over pixel `x`,`y`.
+    fn over(&mut self, x: i32, y: i32, rgb: Rgb, alpha: f64) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || alpha <= 0.0 {
+            return;
+        }
+        let a = alpha.min(1.0) as f32;
+        let p = &mut self.px[(y * self.w + x) as usize];
+        for c in 0..3 {
+            p[c] = rgb[c] as f32 / 255.0 * a + p[c] * (1.0 - a);
+        }
+        p[3] = a + p[3] * (1.0 - a);
+    }
+
+    /// Pixels a shape can touch, clipped to the canvas.
+    fn span(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> (i32, i32, i32, i32) {
+        (
+            (x0.floor() as i32).max(0),
+            (y0.floor() as i32).max(0),
+            (x1.ceil() as i32).min(self.w - 1),
+            (y1.ceil() as i32).min(self.h - 1),
+        )
+    }
+
+    /// A solid disc with a soft, one-pixel edge.
+    fn disc(&mut self, cx: f64, cy: f64, r: f64, rgb: Rgb, alpha: f64) {
+        let (x0, y0, x1, y1) = self.span(cx - r - 1.0, cy - r - 1.0, cx + r + 1.0, cy + r + 1.0);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)).sqrt();
+                self.over(x, y, rgb, alpha * (r - d + 0.5).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    /// A soft glow fading out to radius `r`.
+    fn glow(&mut self, cx: f64, cy: f64, r: f64, rgb: Rgb, alpha: f64) {
+        let (x0, y0, x1, y1) = self.span(cx - r, cy - r, cx + r, cy + r);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)).sqrt();
+                let t = (1.0 - d / r).max(0.0);
+                self.over(x, y, rgb, alpha * t * t);
+            }
+        }
+    }
+
+    /// A line with round ends; its color runs from `from` to `to`.
+    #[allow(clippy::too_many_arguments)]
+    fn line(&mut self, a: (f64, f64), b: (f64, f64), width: f64, from: Rgb, to: Rgb, alpha: f64) {
+        let r = width / 2.0;
+        let (x0, y0, x1, y1) = self.span(
+            a.0.min(b.0) - r - 1.0,
+            a.1.min(b.1) - r - 1.0,
+            a.0.max(b.0) + r + 1.0,
+            a.1.max(b.1) + r + 1.0,
+        );
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length2 = (dx * dx + dy * dy).max(1e-9);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                let t = (((px - a.0) * dx + (py - a.1) * dy) / length2).clamp(0.0, 1.0);
+                let d = ((px - a.0 - t * dx).powi(2) + (py - a.1 - t * dy).powi(2)).sqrt();
+                let coverage = (r - d + 0.5).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    let rgb = [
+                        from[0] + (to[0] - from[0]) * t,
+                        from[1] + (to[1] - from[1]) * t,
+                        from[2] + (to[2] - from[2]) * t,
+                    ];
+                    self.over(x, y, rgb, alpha * coverage);
+                }
+            }
+        }
+    }
+
+    /// Connected lines, each pixel covered once (no darker joints).
+    fn polyline(&mut self, points: &[(f64, f64)], width: f64, rgb: Rgb, alpha: f64) {
+        if points.len() < 2 {
+            return;
+        }
+        let r = width / 2.0;
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for &(x, y) in points {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        let (x0, y0, x1, y1) = self.span(x0 - r - 1.0, y0 - r - 1.0, x1 + r + 1.0, y1 + r + 1.0);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                let mut nearest = f64::MAX;
+                for pair in points.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                    let length2 = (dx * dx + dy * dy).max(1e-9);
+                    let t = (((px - a.0) * dx + (py - a.1) * dy) / length2).clamp(0.0, 1.0);
+                    let d = (px - a.0 - t * dx).powi(2) + (py - a.1 - t * dy).powi(2);
+                    nearest = nearest.min(d);
+                }
+                let coverage = (r - nearest.sqrt() + 0.5).clamp(0.0, 1.0);
+                self.over(x, y, rgb, alpha * coverage);
+            }
+        }
+    }
+
+    /// A circle's outline.
+    fn ring(&mut self, cx: f64, cy: f64, radius: f64, width: f64, rgb: Rgb, alpha: f64) {
+        let outer = radius + width / 2.0 + 1.0;
+        let (x0, y0, x1, y1) = self.span(cx - outer, cy - outer, cx + outer, cy + outer);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)).sqrt();
+                let coverage = (width / 2.0 - (d - radius).abs() + 0.5).clamp(0.0, 1.0);
+                self.over(x, y, rgb, alpha * coverage);
+            }
+        }
+    }
+
+    /// A filled polygon, 4×4 samples a pixel.
+    fn polygon(&mut self, points: &[(f64, f64)], rgb: Rgb, alpha: f64) {
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for &(x, y) in points {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        let (x0, y0, x1, y1) = self.span(x0, y0, x1, y1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let mut inside = 0;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let px = x as f64 + (sx as f64 + 0.5) / 4.0;
+                        let py = y as f64 + (sy as f64 + 0.5) / 4.0;
+                        if contains(points, px, py) {
+                            inside += 1;
+                        }
+                    }
+                }
+                self.over(x, y, rgb, alpha * f64::from(inside) / 16.0);
+            }
+        }
+    }
+
+    /// Premultiplied BGRA bytes.
+    pub fn bgra(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.px.len() * 4);
+        for p in &self.px {
+            let byte = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+            out.extend_from_slice(&[byte(p[2]), byte(p[1]), byte(p[0]), byte(p[3])]);
+        }
+        out
+    }
+}
+
+fn contains(points: &[(f64, f64)], x: f64, y: f64) -> bool {
+    let mut inside = false;
+    let mut j = points.len() - 1;
+    for i in 0..points.len() {
+        let (xi, yi) = points[i];
+        let (xj, yj) = points[j];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// A small, repeatable random number source (no dependency, same pattern
+/// for the same seed).
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Dice {
+        Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn next(&mut self) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn range(&mut self, low: f64, high: f64) -> f64 {
+        low + (high - low) * self.next()
+    }
+}
+
+/// The visitor's gun, outlined in their color so it's clear whose it is,
+/// turned up by `angle` degrees (the kick and the climb) and pushed back by
+/// `back` pixels. The muzzle at rest is at [`GUN_MUZZLE`].
+pub fn gun(weapon: Weapon, color: Color, angle: f64, back: f64) -> Vec<u8> {
+    let picture = weapon.picture();
+    let (w, h) = (GUN_W, GUN_H);
+    // Where the picture's origin sits in the sprite, at rest.
+    let origin = (
+        GUN_MUZZLE.0 - picture.muzzle.0,
+        GUN_MUZZLE.1 - picture.muzzle.1,
+    );
+    let pivot = (origin.0 + picture.pivot.0, origin.1 + picture.pivot.1);
+    // Clockwise turns a left-pointing muzzle up.
+    let (sin, cos) = (angle.to_radians()).sin_cos();
+    let sample = |sx: f64, sy: f64| -> [f64; 4] {
+        // Bilinear, straight RGBA.
+        let (fx, fy) = (sx - 0.5, sy - 0.5);
+        let (ix, iy) = (fx.floor() as i32, fy.floor() as i32);
+        let (tx, ty) = (fx - ix as f64, fy - iy as f64);
+        let mut out = [0.0; 4];
+        for (dx, dy, weight) in [
+            (0, 0, (1.0 - tx) * (1.0 - ty)),
+            (1, 0, tx * (1.0 - ty)),
+            (0, 1, (1.0 - tx) * ty),
+            (1, 1, tx * ty),
+        ] {
+            let (x, y) = (ix + dx, iy + dy);
+            if x < 0 || y < 0 || x >= picture.w || y >= picture.h {
+                continue;
+            }
+            let i = ((y * picture.w + x) * 4) as usize;
+            let a = f64::from(picture.rgba[i + 3]) / 255.0 * weight;
+            for c in 0..3 {
+                out[c] += f64::from(picture.rgba[i + c]) * a;
+            }
+            out[3] += a;
+        }
+        out
+    };
+    // The gun itself, premultiplied, in sprite space.
+    let mut body = vec![[0.0f64; 4]; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            // Undo the push back and the turn about the pivot.
+            let (px, py) = (x as f64 + 0.5 - back, y as f64 + 0.5);
+            let (rx, ry) = (px - pivot.0, py - pivot.1);
+            let (ux, uy) = (rx * cos + ry * sin, -rx * sin + ry * cos);
+            body[(y * w + x) as usize] = sample(ux + pivot.0 - origin.0, uy + pivot.1 - origin.1);
+        }
+    }
+    let alpha = |x: i32, y: i32| -> f64 {
+        if x < 0 || y < 0 || x >= w || y >= h {
+            0.0
+        } else {
+            body[(y * w + x) as usize][3]
+        }
+    };
+    let ring = [f64::from(color.r), f64::from(color.g), f64::from(color.b)];
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let p = body[(y * w + x) as usize];
+            let a = p[3].min(1.0);
+            // The outline: the gun grown by 2 px, under the gun.
+            let mut grown: f64 = 0.0;
+            for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    if dx * dx + dy * dy <= 4 {
+                        grown = grown.max(alpha(x + dx, y + dy));
+                    }
+                }
+            }
+            let under = grown.min(1.0) * (1.0 - a);
+            let byte = |v: f64| v.round().clamp(0.0, 255.0) as u8;
+            pixels.extend_from_slice(&[
+                byte(p[2] + ring[2] * under),
+                byte(p[1] + ring[1] * under),
+                byte(p[0] + ring[0] * under),
+                byte((a + under) * 255.0),
+            ]);
+        }
+    }
+    pixels
+}
+
+/// A bullet hole in glass: a dark, jagged core and a spiderweb of cracks.
+/// `seed` picks the pattern, `scale` its size (the AK's are smaller) and
+/// `opacity` fades it out.
+pub fn hole(seed: u64, scale: f64, opacity: f64) -> Vec<u8> {
+    let mut canvas = Canvas::new(HOLE, HOLE);
+    let c = HOLE as f64 / 2.0;
+    let mut dice = Dice::new(seed + 1);
+    let at = |x: f64, y: f64| (c + x * scale, c + y * scale);
+    let mut cracks: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut jag = |dice: &mut Dice, x0: f64, y0: f64, angle: f64, length: f64, steps: u32| {
+        let mut points = vec![at(x0, y0)];
+        let (mut x, mut y) = (x0, y0);
+        for _ in 0..steps {
+            let a = angle + dice.range(-0.35, 0.35);
+            let l = length / f64::from(steps) * dice.range(0.7, 1.3);
+            x += a.cos() * l;
+            y += a.sin() * l;
+            points.push(at(x, y));
+        }
+        cracks.push(points);
+    };
+    let spokes = 9;
+    for i in 0..spokes {
+        let a = f64::from(i) / f64::from(spokes) * TAU + dice.range(-0.2, 0.2);
+        let length = dice.range(26.0, 44.0);
+        jag(&mut dice, a.cos() * 7.0, a.sin() * 7.0, a, length, 4);
+        if dice.next() < 0.6 {
+            let b = a + if dice.next() < 0.5 { -1.0 } else { 1.0 } * dice.range(0.4, 0.8);
+            let r0 = dice.range(14.0, 22.0);
+            let length = dice.range(8.0, 16.0);
+            jag(&mut dice, a.cos() * r0, a.sin() * r0, b, length, 2);
+        }
+    }
+    // Broken rings around the core.
+    for r in [13.0, 22.0] {
+        let start = dice.range(0.0, TAU);
+        for k in 0..5 {
+            let s = start + f64::from(k) / 5.0 * TAU + dice.range(0.0, 0.3);
+            let e = s + dice.range(0.5, 1.0);
+            let arc: Vec<(f64, f64)> = (0..=6)
+                .map(|j| {
+                    let t = s + (e - s) * f64::from(j) / 6.0;
+                    at(t.cos() * r, t.sin() * r)
+                })
+                .collect();
+            cracks.push(arc);
+        }
+    }
+    canvas.disc(c, c, 12.0 * scale, [255.0; 3], 0.18 * opacity);
+    for crack in &cracks {
+        canvas.polyline(crack, 2.6, [255.0, 255.0, 255.0], 0.85 * opacity);
+    }
+    for crack in &cracks {
+        canvas.polyline(crack, 1.1, [20.0, 20.0, 30.0], 0.75 * opacity);
+    }
+    let core: Vec<(f64, f64)> = (0..12)
+        .map(|i| {
+            let a = f64::from(i) / 12.0 * TAU;
+            let r = dice.range(5.5, 8.5);
+            at(a.cos() * r, a.sin() * r)
+        })
+        .collect();
+    let mut rim = core.clone();
+    rim.push(core[0]);
+    canvas.polyline(&rim, 2.8, [255.0, 255.0, 255.0], 0.9 * opacity);
+    canvas.polygon(&core, [13.0, 13.0, 20.0], opacity);
+    canvas.bgra()
+}
+
+/// How long a shot's burst lasts, in seconds.
+pub fn burst_length(weapon: Weapon) -> f64 {
+    match weapon {
+        Weapon::Pistol => 1.45,
+        Weapon::Ak => 1.0,
+    }
+}
+
+fn ease_out(t: f64) -> f64 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+fn ease_in(t: f64) -> f64 {
+    t.clamp(0.0, 1.0).powi(2)
+}
+
+/// Height of something thrown up `up` pixels that then falls `fall` below
+/// where it started, at progress `p` (0..1). Negative is up.
+fn toss(p: f64, up: f64, fall: f64) -> f64 {
+    if p < 0.3 {
+        -up * ease_out(p / 0.3)
+    } else {
+        -up + (up + fall) * ease_in((p - 0.3) / 0.7)
+    }
+}
+
+/// One frame of a shot's burst, `t` seconds after it, centered on the hit
+/// (and, for the casing, the muzzle). `casing_dx` says where the gun throws
+/// its casing from, right of the muzzle.
+pub fn burst(weapon: Weapon, seed: u64, t: f64) -> Vec<u8> {
+    let mut canvas = Canvas::new(BURST_W, BURST_H);
+    let (cx, cy) = BURST_CENTER;
+    let big = weapon == Weapon::Pistol;
+    let size: f64 = if big { 1.0 } else { 0.62 };
+    let mut dice = Dice::new(seed + 77);
+
+    // Smoke, under everything else.
+    let puffs: &[f64] = if big { &[0.04, 0.14, 0.26] } else { &[0.04] };
+    let smoke_length = if big { 1.15 } else { 0.8 };
+    for &delay in puffs {
+        let (dx, rise, drift) = (
+            dice.range(-10.0, 10.0),
+            dice.range(40.0, 70.0),
+            dice.range(-20.0, 20.0),
+        );
+        let p = (t - delay) / smoke_length;
+        if (0.0..1.0).contains(&p) {
+            let e = ease_out(p);
+            let r = 22.0 * (0.3 + 1.7 * e) * size.max(0.8);
+            canvas.glow(
+                cx + dx * size + drift * e,
+                cy - rise * e,
+                r,
+                [200.0, 200.0, 210.0],
+                0.8 * (1.0 - p),
+            );
+        }
+    }
+
+    // The flash's glow and the shockwave ring.
+    if t < 0.15 {
+        let k = 1.0 - t / 0.15;
+        canvas.glow(cx, cy, 48.0 * size, [255.0, 220.0, 120.0], 0.9 * k);
+    }
+    if big && t < 0.32 {
+        let p = t / 0.32;
+        let r = 30.0 * (0.2 + 2.4 * ease_out(p));
+        let fade = 1.0 - p;
+        canvas.ring(
+            cx,
+            cy,
+            r,
+            3.0 + 4.0 * fade,
+            [255.0, 180.0, 60.0],
+            0.6 * fade,
+        );
+        canvas.ring(
+            cx,
+            cy,
+            r,
+            1.5 + 3.0 * fade,
+            [255.0, 255.0, 255.0],
+            0.95 * fade,
+        );
+    }
+
+    // Sparks: streaks shooting out, white-hot heads and orange tails.
+    let sparks = if big { 16 } else { 7 };
+    for k in 0..sparks {
+        let angle = f64::from(k) / f64::from(sparks) * TAU + dice.range(-0.17, 0.17);
+        let reach = dice.range(55.0, 120.0) * size;
+        let length = dice.range(260.0, 420.0) / 1000.0;
+        let streak = dice.range(8.0, 16.0) * size;
+        let p = t / length;
+        if p < 1.0 {
+            let head = 6.0 + (reach - 6.0) * ease_out(p);
+            let tail = (head - streak * (1.4 - 1.1 * p)).max(0.0);
+            let (dx, dy) = angle.sin_cos();
+            let (dx, dy) = (dy, dx);
+            canvas.line(
+                (cx + dx * tail, cy + dy * tail),
+                (cx + dx * head, cy + dy * head),
+                3.0,
+                [255.0, 140.0, 30.0],
+                [255.0, 255.0, 235.0],
+                1.0 - p,
+            );
+        }
+    }
+
+    // Debris: chips of screen tossed out, spinning, falling.
+    let chips = if big { 8 } else { 3 };
+    for _ in 0..chips {
+        let dx = dice.range(-80.0, 80.0) * size;
+        let up = dice.range(25.0, 55.0) * size;
+        let fall = dice.range(70.0, 140.0) * size;
+        let chip = dice.range(3.0, 6.0) * size.max(0.7);
+        let length = dice.range(0.6, 0.9);
+        let spin = dice.range(300.0, 900.0) * if dice.next() < 0.5 { -1.0 } else { 1.0 };
+        let p = t / length;
+        if p < 1.0 {
+            let (x, y) = (cx + dx * p, cy + toss(p, up, fall));
+            let (s, c) = (spin * p).to_radians().sin_cos();
+            let corner = |u: f64, v: f64| (x + u * c - v * s, y + u * s + v * c);
+            let (hw, hh) = (chip / 2.0, chip * 0.35);
+            let quad = [
+                corner(-hw, -hh),
+                corner(hw, -hh),
+                corner(hw, hh),
+                corner(-hw, hh),
+            ];
+            let fade = if p > 0.85 { (1.0 - p) / 0.15 } else { 1.0 };
+            let mut edge = quad.to_vec();
+            edge.push(quad[0]);
+            canvas.polyline(&edge, 1.6, [255.0, 255.0, 255.0], 0.7 * fade);
+            canvas.polygon(&quad, [58.0, 58.0, 70.0], fade);
+        }
+    }
+
+    // The spent casing, thrown up and right from the gun.
+    let casing_dx = match weapon {
+        Weapon::Pistol => 28.0,
+        Weapon::Ak => 70.0,
+    };
+    let p = t / 0.8;
+    if p < 1.0 {
+        let (x, y) = (cx + casing_dx + 70.0 * p, cy - 3.0 + toss(p, 48.0, 120.0));
+        let (s, c) = (900.0 * p).to_radians().sin_cos();
+        let corner = |u: f64, v: f64| (x + u * c - v * s, y + u * s + v * c);
+        let quad = [
+            corner(-4.5, -2.0),
+            corner(4.5, -2.0),
+            corner(4.5, 2.0),
+            corner(-4.5, 2.0),
+        ];
+        let mut edge = quad.to_vec();
+        edge.push(quad[0]);
+        canvas.polyline(&edge, 1.4, [107.0, 74.0, 16.0], 1.0);
+        canvas.polygon(&quad, [230.0, 184.0, 84.0], 1.0);
+        canvas.line(
+            corner(-3.5, -1.0),
+            corner(3.5, -1.0),
+            1.0,
+            [255.0, 232.0, 150.0],
+            [255.0, 232.0, 150.0],
+            0.9,
+        );
+    }
+
+    // The muzzle flash: a star that pops in three steps.
+    if t < 0.12 {
+        let step = (t / 0.04) as usize;
+        let (grow, turn, alpha): (f64, f64, f64) =
+            [(1.35, 0.0, 1.0), (1.0, 22.0, 1.0), (0.7, -10.0, 0.8)][step.min(2)];
+        let star = |scale: f64| -> Vec<(f64, f64)> {
+            (0..16)
+                .map(|i| {
+                    let long = if i % 4 == 0 { 34.0 } else { 34.0 * 0.7 };
+                    let r = if i % 2 == 0 { long } else { 9.0 } * scale * grow * size;
+                    let a = f64::from(i) / 16.0 * TAU + turn.to_radians();
+                    (cx + a.cos() * r, cy + a.sin() * r * 0.8)
+                })
+                .collect()
+        };
+        canvas.polygon(&star(1.0), [255.0, 90.0, 31.0], alpha);
+        canvas.polygon(&star(0.72), [255.0, 176.0, 32.0], alpha);
+        canvas.polygon(&star(0.45), [255.0, 243.0, 176.0], alpha);
+        canvas.disc(cx, cy, 6.0 * size, [255.0; 3], alpha);
+    }
+    canvas.bgra()
+}
+
+/// The jolt: `image` (the screen around a hit, [`JOLT_W`]×[`JOLT_H`] at
+/// most) moved by `dx`,`dy`, its edges fading into the real screen so it
+/// looks like the screen itself shook.
+pub fn jolt(image: &Image, dx: i32, dy: i32) -> Vec<u8> {
+    let (w, h) = (JOLT_W, JOLT_H);
+    let (iw, ih) = (image.width as i32, image.height as i32);
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            if x >= iw || y >= ih {
+                pixels.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let (sx, sy) = ((x - dx).clamp(0, iw - 1), (y - dy).clamp(0, ih - 1));
+            let i = ((sy * iw + sx) * 3) as usize;
+            let edge = f64::from(x.min(y).min(iw - 1 - x).min(ih - 1 - y));
+            let t = (edge / JOLT_FEATHER).clamp(0.0, 1.0);
+            let a = t * t * (3.0 - 2.0 * t);
+            let byte = |v: u8| (f64::from(v) * a).round() as u8;
+            pixels.extend_from_slice(&[
+                byte(image.rgb[i + 2]),
+                byte(image.rgb[i + 1]),
+                byte(image.rgb[i]),
+                (a * 255.0).round() as u8,
+            ]);
+        }
+    }
+    pixels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: Color = Color {
+        r: 0xe5,
+        g: 0x48,
+        b: 0x4d,
+    };
+
+    fn coverage(pixels: &[u8]) -> usize {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count()
+    }
+
+    #[test]
+    fn sprites_have_their_sizes() {
+        for weapon in [Weapon::Pistol, Weapon::Ak] {
+            assert_eq!(
+                gun(weapon, RED, 0.0, 0.0).len(),
+                (GUN_W * GUN_H * 4) as usize
+            );
+            assert_eq!(
+                gun(weapon, RED, 26.0, 12.0).len(),
+                (GUN_W * GUN_H * 4) as usize
+            );
+            assert_eq!(
+                burst(weapon, 3, 0.05).len(),
+                (BURST_W * BURST_H * 4) as usize
+            );
+        }
+        assert_eq!(hole(1, 1.0, 1.0).len(), (HOLE * HOLE * 4) as usize);
+    }
+
+    #[test]
+    fn the_muzzle_is_at_the_hotspot() {
+        for weapon in [Weapon::Pistol, Weapon::Ak] {
+            let pixels = gun(weapon, RED, 0.0, 0.0);
+            let (x, y) = (GUN_MUZZLE.0 as i32 + 1, GUN_MUZZLE.1 as i32);
+            assert!(pixels[((y * GUN_W + x) * 4 + 3) as usize] > 0, "{weapon:?}");
+        }
+    }
+
+    #[test]
+    fn the_kick_turns_the_muzzle_up() {
+        let rest = gun(Weapon::Pistol, RED, 0.0, 0.0);
+        let kicked = gun(Weapon::Pistol, RED, 26.0, 12.0);
+        let top = |pixels: &[u8]| {
+            (0..GUN_H)
+                .find(|y| (0..GUN_W).any(|x| pixels[((y * GUN_W + x) * 4 + 3) as usize] > 0))
+                .unwrap()
+        };
+        assert!(top(&kicked) < top(&rest));
+    }
+
+    #[test]
+    fn a_burst_dies_away() {
+        for weapon in [Weapon::Pistol, Weapon::Ak] {
+            assert!(coverage(&burst(weapon, 9, 0.02)) > 1000);
+            assert_eq!(coverage(&burst(weapon, 9, burst_length(weapon))), 0);
+        }
+    }
+
+    #[test]
+    fn holes_differ_and_fade() {
+        assert_ne!(hole(1, 1.0, 1.0), hole(2, 1.0, 1.0));
+        assert!(coverage(&hole(1, 0.62, 1.0)) < coverage(&hole(1, 1.0, 1.0)));
+        assert_eq!(coverage(&hole(1, 1.0, 0.0)), 0);
+    }
+
+    #[test]
+    fn the_jolt_moves_and_fades_at_the_edges() {
+        let image = Image {
+            width: JOLT_W as u32,
+            height: JOLT_H as u32,
+            rgb: (0..JOLT_W * JOLT_H)
+                .flat_map(|i| [(i % 251) as u8, 0, 0])
+                .collect(),
+        };
+        let still = jolt(&image, 0, 0);
+        let moved = jolt(&image, 6, -4);
+        assert_eq!(still.len(), (JOLT_W * JOLT_H * 4) as usize);
+        assert_ne!(still, moved);
+        assert_eq!(still[3], 0, "corner fades out");
+        let middle = (((JOLT_H / 2) * JOLT_W + JOLT_W / 2) * 4 + 3) as usize;
+        assert_eq!(still[middle], 255);
+    }
+}

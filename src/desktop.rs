@@ -252,6 +252,29 @@ pub mod hyprland {
             Ok(())
         }
 
+        /// Turns Hyprland's open and move animations off for Pokey's overlay
+        /// layers (namespaces `pokey-…`): a bullet hole or a burst that
+        /// slides in from the corner looks broken. Lasts until Hyprland
+        /// reloads its config.
+        pub fn still_overlays(&self) -> Result<()> {
+            let reply = self.request(
+                "eval hl.layer_rule({ name = \"pokey-overlays\", match = { namespace = \"pokey-.*\" }, no_anim = true })",
+            )?;
+            if reply.trim() == "ok" {
+                return Ok(());
+            }
+            // The hyprlang config, newer and older rule syntax.
+            for rule in [
+                "keyword layerrule no_anim on, match:namespace ^(pokey-.*)$",
+                "keyword layerrule noanim, ^(pokey-.*)$",
+            ] {
+                if self.request(rule)?.trim() == "ok" {
+                    return Ok(());
+                }
+            }
+            bail!("Hyprland refused the no-animation layer rule: {reply}")
+        }
+
         /// Removes the bind on `keys`.
         pub fn unbind(&self, (mods, key): (&str, &str)) -> Result<()> {
             let lua_keys = format!("{} + {key}", mods.replace(' ', " + "));

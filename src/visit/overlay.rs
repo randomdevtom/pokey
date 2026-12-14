@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use super::fx::{BURST_H, BURST_W, GUN_H, GUN_MUZZLE, GUN_W, HOLE, JOLT_H, JOLT_W};
 use crate::{
     config::{Color, Edge},
     visit::screen::Image,
@@ -59,32 +60,40 @@ enum SpriteKind {
     Cursor,
     Bubble,
     Finger,
+    /// A shaken copy of my screen around a hit.
+    Jolt,
     /// The visitor's gun, in place of the arrow.
     Gun,
     /// Bullet holes, reused in turn.
     Hole(u8),
-    Flash,
+    /// A shot's flash, sparks, debris, smoke and casing, reused in turn.
+    Burst(u8),
 }
 
 impl SpriteKind {
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
-    const ALL: [SpriteKind; SPRITES] = [
-        // First, so everything else stacks above it.
-        SpriteKind::Screen,
-        SpriteKind::Cursor,
-        SpriteKind::Bubble,
-        SpriteKind::Finger,
-        SpriteKind::Gun,
-        SpriteKind::Hole(0),
-        SpriteKind::Hole(1),
-        SpriteKind::Hole(2),
-        SpriteKind::Hole(3),
-        SpriteKind::Hole(4),
-        SpriteKind::Hole(5),
-        SpriteKind::Hole(6),
-        SpriteKind::Hole(7),
-        SpriteKind::Flash,
-    ];
+    const ALL: [SpriteKind; SPRITES] = {
+        // In stacking order: the screen first, so everything else is above
+        // it, then the jolt over it, the holes, the pointers and the bursts.
+        let mut all = [SpriteKind::Screen; SPRITES];
+        all[1] = SpriteKind::Jolt;
+        let mut i = 0;
+        while i < HOLES as usize {
+            all[2 + i] = SpriteKind::Hole(i as u8);
+            i += 1;
+        }
+        let after = 2 + HOLES as usize;
+        all[after] = SpriteKind::Cursor;
+        all[after + 1] = SpriteKind::Bubble;
+        all[after + 2] = SpriteKind::Finger;
+        all[after + 3] = SpriteKind::Gun;
+        let mut j = 0;
+        while j < BURSTS as usize {
+            all[after + 4 + j] = SpriteKind::Burst(j as u8);
+            j += 1;
+        }
+        all
+    };
 
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     fn size(self) -> (i32, i32) {
@@ -93,9 +102,10 @@ impl SpriteKind {
             SpriteKind::Cursor => (SPRITE_W, SPRITE_H),
             SpriteKind::Bubble => (BUBBLE_W, BUBBLE_H),
             SpriteKind::Finger => (FINGER, FINGER),
+            SpriteKind::Jolt => (JOLT_W, JOLT_H),
             SpriteKind::Gun => (GUN_W, GUN_H),
             SpriteKind::Hole(_) => (HOLE, HOLE),
-            SpriteKind::Flash => (FLASH, FLASH),
+            SpriteKind::Burst(_) => (BURST_W, BURST_H),
         }
     }
 
@@ -107,9 +117,10 @@ impl SpriteKind {
             SpriteKind::Cursor => HOTSPOT,
             SpriteKind::Bubble => (BUBBLE_W as f64 / 2.0, BUBBLE_H as f64 / 2.0),
             SpriteKind::Finger => (FINGER as f64 / 2.0, FINGER as f64 / 2.0),
+            SpriteKind::Jolt => (JOLT_W as f64 / 2.0, JOLT_H as f64 / 2.0),
             SpriteKind::Gun => GUN_MUZZLE,
             SpriteKind::Hole(_) => (HOLE as f64 / 2.0, HOLE as f64 / 2.0),
-            SpriteKind::Flash => (FLASH as f64 / 2.0, FLASH as f64 / 2.0),
+            SpriteKind::Burst(_) => (BURST_W as f64 / 2.0, BURST_H as f64 / 2.0),
         }
     }
 }
@@ -201,22 +212,14 @@ impl Overlay {
         });
     }
 
-    /// Shows the visitor's gun with its muzzle at `x`,`y`.
-    pub fn show_gun(&self, x: f64, y: f64, color: Color) {
+    /// Shows the visitor's gun (a [`fx::gun`] picture) with its muzzle at
+    /// `x`,`y`; without `pixels` it only moves.
+    pub fn show_gun(&self, x: f64, y: f64, pixels: Option<Vec<u8>>) {
         self.send(Command::Show {
             sprite: SpriteKind::Gun,
             x: x - GUN_MUZZLE.0,
             y: y - GUN_MUZZLE.1,
-            pixels: Some(Arc::new(gun_sprite(color))),
-        });
-    }
-
-    pub fn move_gun(&self, x: f64, y: f64) {
-        self.send(Command::Show {
-            sprite: SpriteKind::Gun,
-            x: x - GUN_MUZZLE.0,
-            y: y - GUN_MUZZLE.1,
-            pixels: None,
+            pixels: pixels.map(Arc::new),
         });
     }
 
@@ -226,14 +229,14 @@ impl Overlay {
         });
     }
 
-    /// Shows bullet hole `slot` (of [`HOLES`]) centered on `x`,`y`, at
-    /// `opacity` (0..1, for fading out).
-    pub fn show_hole(&self, slot: u8, x: f64, y: f64, opacity: f64) {
+    /// Shows bullet hole `slot` (of [`HOLES`], a [`fx::hole`] picture)
+    /// centered on `x`,`y`.
+    pub fn show_hole(&self, slot: u8, x: f64, y: f64, pixels: Vec<u8>) {
         self.send(Command::Show {
             sprite: SpriteKind::Hole(slot % HOLES),
             x: x - HOLE as f64 / 2.0,
             y: y - HOLE as f64 / 2.0,
-            pixels: Some(Arc::new(hole_sprite(slot, opacity))),
+            pixels: Some(Arc::new(pixels)),
         });
     }
 
@@ -243,13 +246,37 @@ impl Overlay {
         });
     }
 
-    /// Shows the muzzle flash centered on `x`,`y`.
-    pub fn show_flash(&self, x: f64, y: f64) {
+    /// Shows a frame of burst `slot` (of [`BURSTS`], a [`fx::burst`]
+    /// picture) centered on `x`,`y`.
+    pub fn show_burst(&self, slot: u8, x: f64, y: f64, pixels: Vec<u8>) {
         self.send(Command::Show {
-            sprite: SpriteKind::Flash,
-            x: x - FLASH as f64 / 2.0,
-            y: y - FLASH as f64 / 2.0,
-            pixels: Some(Arc::new(flash_sprite())),
+            sprite: SpriteKind::Burst(slot % BURSTS),
+            x: x - BURST_W as f64 / 2.0,
+            y: y - BURST_H as f64 / 2.0,
+            pixels: Some(Arc::new(pixels)),
+        });
+    }
+
+    pub fn hide_burst(&self, slot: u8) {
+        self.send(Command::Hide {
+            sprite: SpriteKind::Burst(slot % BURSTS),
+        });
+    }
+
+    /// Shows a frame of the jolt (a [`fx::jolt`] picture) with its top-left
+    /// corner at `x`,`y`.
+    pub fn show_jolt(&self, x: f64, y: f64, pixels: Vec<u8>) {
+        self.send(Command::Show {
+            sprite: SpriteKind::Jolt,
+            x,
+            y,
+            pixels: Some(Arc::new(pixels)),
+        });
+    }
+
+    pub fn hide_jolt(&self) {
+        self.send(Command::Hide {
+            sprite: SpriteKind::Jolt,
         });
     }
 
@@ -268,12 +295,6 @@ impl Overlay {
     pub fn hide_screen(&self) {
         self.send(Command::Hide {
             sprite: SpriteKind::Screen,
-        });
-    }
-
-    pub fn hide_flash(&self) {
-        self.send(Command::Hide {
-            sprite: SpriteKind::Flash,
         });
     }
 
@@ -385,141 +406,13 @@ pub fn finger_sprite(edge: Edge) -> Vec<u8> {
 }
 
 /// The classic arrow, in sprite pixels.
-/// How many bullet holes can be on screen at once.
-pub const HOLES: u8 = 8;
-/// Every sprite: cursor, bubble, finger, gun, flash and the holes.
-const SPRITES: usize = 6 + HOLES as usize;
-pub const GUN_W: i32 = 60;
-pub const GUN_H: i32 = 38;
-/// Where the muzzle is: the gun's hotspot.
-const GUN_MUZZLE: (f64, f64) = (2.0, 7.0);
-const HOLE: i32 = 40;
-const FLASH: i32 = 48;
-
-/// Draws a sprite from a shader: `shade(x, y)` gives the color and coverage
-/// (0..1) at a point; each pixel averages 3×3 samples. Premultiplied BGRA.
-fn paint(w: i32, h: i32, shade: impl Fn(f64, f64) -> Option<([f64; 3], f64)>) -> Vec<u8> {
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-    for py in 0..h {
-        for px in 0..w {
-            let (mut rgb, mut alpha) = ([0.0f64; 3], 0.0f64);
-            for sy in 0..3 {
-                for sx in 0..3 {
-                    let x = px as f64 + (sx as f64 + 0.5) / 3.0;
-                    let y = py as f64 + (sy as f64 + 0.5) / 3.0;
-                    if let Some((color, a)) = shade(x, y) {
-                        let a = a.clamp(0.0, 1.0) / 9.0;
-                        for c in 0..3 {
-                            rgb[c] += color[c] * a;
-                        }
-                        alpha += a;
-                    }
-                }
-            }
-            pixels.extend_from_slice(&[
-                rgb[2].round().min(255.0) as u8,
-                rgb[1].round().min(255.0) as u8,
-                rgb[0].round().min(255.0) as u8,
-                (alpha * 255.0).round().min(255.0) as u8,
-            ]);
-        }
-    }
-    pixels
-}
-
-/// The gun picture (straight RGBA, [`GUN_W`]×[`GUN_H`], pointing left),
-/// made from `assets/gun.png`.
-const GUN_PICTURE: &[u8] = include_bytes!("../../assets/gun.rgba");
-
-/// The visitor's pistol, outlined in their color so it's clear whose it is.
-pub fn gun_sprite(color: Color) -> Vec<u8> {
-    let (w, h) = (GUN_W, GUN_H);
-    let alpha = |x: i32, y: i32| -> f64 {
-        if x < 0 || y < 0 || x >= w || y >= h {
-            return 0.0;
-        }
-        f64::from(GUN_PICTURE[((y * w + x) * 4 + 3) as usize]) / 255.0
-    };
-    let ring_color = [f64::from(color.r), f64::from(color.g), f64::from(color.b)];
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let i = ((y * w + x) * 4) as usize;
-            let a = alpha(x, y);
-            // The outline: the gun grown by 2 px, under the gun.
-            let mut ring: f64 = 0.0;
-            for dy in -2i32..=2 {
-                for dx in -2i32..=2 {
-                    if dx * dx + dy * dy <= 4 {
-                        ring = ring.max(alpha(x + dx, y + dy));
-                    }
-                }
-            }
-            let ring = ring * (1.0 - a);
-            // RGBA in, premultiplied BGRA out.
-            let mut bgr = [0u8; 3];
-            for (c, out) in bgr.iter_mut().enumerate() {
-                let gun = f64::from(GUN_PICTURE[i + 2 - c]) * a;
-                *out = (gun + ring_color[2 - c] * ring).round().min(255.0) as u8;
-            }
-            let coverage = ((a + ring) * 255.0).round().min(255.0) as u8;
-            pixels.extend_from_slice(&[bgr[0], bgr[1], bgr[2], coverage]);
-        }
-    }
-    pixels
-}
-
-/// A bullet hole: a dark core, scorched ring and glass-like cracks. Each
-/// slot gets its own crack pattern.
-pub fn hole_sprite(slot: u8, opacity: f64) -> Vec<u8> {
-    let c = HOLE as f64 / 2.0;
-    let turn = f64::from(slot) * 0.83;
-    paint(HOLE, HOLE, |x, y| {
-        let (dx, dy) = (x - c, y - c);
-        let r = (dx * dx + dy * dy).sqrt();
-        let angle = dy.atan2(dx);
-        if r < 4.2 {
-            return Some(([8.0, 8.0, 10.0], opacity));
-        }
-        if r < 7.5 {
-            let t = (r - 4.2) / 3.3;
-            return Some(([70.0, 62.0, 58.0], opacity * (1.0 - t * 0.6)));
-        }
-        // Cracks: thin bright lines at fixed angles, of varying length.
-        for i in 0..7 {
-            let a = turn + f64::from(i) * 0.9 + (f64::from(i) * 1.7).sin() * 0.3;
-            let length = 11.0 + (f64::from(i) * 2.3 + turn).sin().abs() * 8.0;
-            let mut diff = (angle - a).rem_euclid(std::f64::consts::TAU);
-            if diff > std::f64::consts::PI {
-                diff = std::f64::consts::TAU - diff;
-            }
-            if r < length && diff * r < 0.7 {
-                return Some((
-                    [235.0, 238.0, 245.0],
-                    opacity * 0.85 * (1.0 - r / length * 0.5),
-                ));
-            }
-        }
-        None
-    })
-}
-
-/// The muzzle flash: a yellow-white star fading to orange.
-pub fn flash_sprite() -> Vec<u8> {
-    let c = FLASH as f64 / 2.0;
-    paint(FLASH, FLASH, |x, y| {
-        let (dx, dy) = (x - c, y - c);
-        let r = (dx * dx + dy * dy).sqrt();
-        let angle = dy.atan2(dx);
-        let reach = 9.0 + 12.0 * (angle * 4.0).cos().abs().powf(3.0);
-        if r > reach {
-            return None;
-        }
-        let t = r / reach;
-        let color = [255.0, 245.0 - 110.0 * t, 190.0 - 170.0 * t];
-        Some((color, 1.0 - t * t * 0.5))
-    })
-}
+/// How many bullet holes can be on screen at once (an AK spray makes many).
+pub const HOLES: u8 = 24;
+/// How many shots' bursts can play at once.
+pub const BURSTS: u8 = 4;
+/// Every sprite: screen, jolt, cursor, bubble, finger, gun, the holes and
+/// the bursts.
+const SPRITES: usize = 6 + HOLES as usize + BURSTS as usize;
 
 const ARROW: [(f64, f64); 7] = [
     (1.5, 1.5),
@@ -768,6 +661,12 @@ mod linux {
     use super::{BUBBLE_H, BUBBLE_W, Command, SpriteKind};
 
     pub fn spawn() -> anyhow::Result<channel::Sender<Command>> {
+        // Hyprland animates layers appearing and moving: no sliding holes.
+        if let Ok(hyprland) = crate::desktop::hyprland::Hyprland::connect()
+            && let Err(e) = hyprland.still_overlays()
+        {
+            warn!("overlays may animate: {e:#}");
+        }
         let conn = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
@@ -995,9 +894,10 @@ mod linux {
                     SpriteKind::Cursor => "pokey-cursor",
                     SpriteKind::Bubble => "pokey-bubble",
                     SpriteKind::Finger => "pokey-finger",
+                    SpriteKind::Jolt => "pokey-jolt",
                     SpriteKind::Gun => "pokey-gun",
                     SpriteKind::Hole(_) => "pokey-hole",
-                    SpriteKind::Flash => "pokey-flash",
+                    SpriteKind::Burst(_) => "pokey-burst",
                 };
                 let layer = self.layer_shell.create_layer_surface(
                     qh,

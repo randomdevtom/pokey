@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use pokey::{
     config::{Color, Edge},
     desktop::{Desktop, FakeDesktop},
-    protocol::{HomeReason, Input, Message},
+    protocol::{HomeReason, Input, Message, Weapon},
     visit::{
         Emulator,
         host::{Host, HostEvent, HostSettings, HostWatches, Visitor},
@@ -189,7 +189,10 @@ async fn a_gun_shoots_instead_of_clicking() {
     h.send(Message::Enter { along: 0.5 }).await;
     h.wait_here(true).await;
     h.motion(-500.0, 0.0).await;
-    h.send(Message::Gun { on: true }).await;
+    h.send(Message::Gun {
+        weapon: Some(Weapon::Pistol),
+    })
+    .await;
 
     h.button(true).await;
     h.button(false).await;
@@ -213,7 +216,7 @@ async fn a_gun_shoots_instead_of_clicking() {
     assert_eq!(h.desktop.cursor().unwrap(), (100.0, 100.0));
 
     // Gun away: clicks are clicks again.
-    h.send(Message::Gun { on: false }).await;
+    h.send(Message::Gun { weapon: None }).await;
     h.button(true).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_ne!(
@@ -221,6 +224,46 @@ async fn a_gun_shoots_instead_of_clicking() {
         (100.0, 100.0),
         "a click borrows the pointer"
     );
+    h.button(false).await;
+}
+
+#[tokio::test]
+async fn the_ak_fires_while_the_button_is_held() {
+    let mut h = host(true);
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    h.motion(-500.0, 0.0).await;
+    h.send(Message::Gun {
+        weapon: Some(Weapon::Ak),
+    })
+    .await;
+
+    h.button(true).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    h.button(false).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut shots = 0;
+    while let Ok((_, message)) = h.out.try_recv() {
+        if message == Message::Shot {
+            shots += 1;
+        }
+    }
+    assert!((4..=6).contains(&shots), "about ten a second: {shots}");
+
+    // Let go: it stops.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(h.out.try_recv().is_err(), "no shots after the release");
+
+    // A held trigger stops by itself once the magazine is empty.
+    h.button(true).await;
+    tokio::time::sleep(Duration::from_millis(3600)).await;
+    let mut shots = 0;
+    while let Ok((_, message)) = h.out.try_recv() {
+        if message == Message::Shot {
+            shots += 1;
+        }
+    }
+    assert_eq!(shots, 30, "one magazine");
     h.button(false).await;
 }
 

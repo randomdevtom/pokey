@@ -18,7 +18,7 @@ use crate::{
     app::{self, AppState, Command, GuestKind, Visiting},
     config::{Color, Config, Edge, Friend, Profile, Store},
     link::{AbortOnDrop, bind_local_endpoint},
-    protocol::{Input, Message, Outbox},
+    protocol::{Input, Message, Outbox, Weapon},
     visit::guest::GuestEvent,
 };
 
@@ -32,6 +32,8 @@ const VISIT_EVERY: Duration = Duration::from_secs(15);
 /// One visit: walk in, circle, walk back out. 60 frames a second.
 const WALK_IN: u32 = 60;
 const CIRCLE: u32 = 240;
+/// When, on the circle, the fake friend swaps the pistol for the AK.
+const AK_FROM: u32 = 150;
 const WALK_OUT: u32 = 80;
 const FAKE_NAME: &str = "Fake Friend";
 const NEIGHBOR_NAME: &str = "Fake Neighbor";
@@ -328,9 +330,15 @@ async fn walk(
                 Some((_, GuestEvent::Home(_))) | None => return (true, frames, shots),
             },
         }
+        // The pistol for a couple of shots, then the AK for a short spray.
         let gun = match step.checked_sub(WALK_IN) {
-            Some(0) => Some(Message::Gun { on: true }),
-            Some(CIRCLE) => Some(Message::Gun { on: false }),
+            Some(0) => Some(Message::Gun {
+                weapon: Some(Weapon::Pistol),
+            }),
+            Some(AK_FROM) => Some(Message::Gun {
+                weapon: Some(Weapon::Ak),
+            }),
+            Some(CIRCLE) => Some(Message::Gun { weapon: None }),
             _ => None,
         };
         if let Some(gun) = gun {
@@ -342,7 +350,7 @@ async fn walk(
                 let _ = send(Message::Input(Input::Key { key: 42, pressed })).await;
             }
         }
-        if step > WALK_IN && step < WALK_IN + CIRCLE && (step - WALK_IN).is_multiple_of(70) {
+        if step > WALK_IN && step < WALK_IN + AK_FROM && (step - WALK_IN).is_multiple_of(70) {
             for pressed in [true, false] {
                 let _ = send(Message::Input(Input::Button {
                     button: BTN_LEFT,
@@ -350,6 +358,19 @@ async fn walk(
                 }))
                 .await;
             }
+        }
+        // Holding the AK's trigger about half a second.
+        let spray = match step.checked_sub(WALK_IN + AK_FROM) {
+            Some(10) => Some(true),
+            Some(40) => Some(false),
+            _ => None,
+        };
+        if let Some(pressed) = spray {
+            let _ = send(Message::Input(Input::Button {
+                button: BTN_LEFT,
+                pressed,
+            }))
+            .await;
         }
         let (dx, dy) = if step < WALK_IN {
             (inward.0 * 6.0, inward.1 * 6.0)
