@@ -93,6 +93,9 @@ enum Cmd {
     Update,
     /// Bring every lent window home.
     BringBack,
+    /// Fetch the logs of your connected neighbors' Pokeys, to see what went
+    /// wrong on their side.
+    Logs,
     /// Open or close the running Pokey's door.
     Door {
         #[arg(value_enum)]
@@ -143,6 +146,7 @@ fn main() -> Result<()> {
         }
         Some(Cmd::Lend { edge }) => pokey::eject::send_lend(edge),
         Some(Cmd::BringBack) => pokey::eject::send_bring_back(),
+        Some(Cmd::Logs) => fetch_logs(),
         Some(Cmd::Door { state }) => pokey::eject::send_door(matches!(state, DoorState::Open)),
         Some(Cmd::Forget { edge }) => {
             let store = Store::default_location()?;
@@ -166,6 +170,43 @@ fn main() -> Result<()> {
 
 /// Logs to the terminal, and for the app itself also to `pokey.log` next to
 /// the settings (started from a launcher, the terminal goes nowhere).
+/// `pokey logs`: asks the running Pokey for the neighbors' logs and lists
+/// the ones that arrive.
+fn fetch_logs() -> Result<()> {
+    let dir = pokey::logs::neighbors_dir().context("no settings folder")?;
+    let asked = std::time::SystemTime::now();
+    let fresh = || -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t >= asked)
+            })
+            .map(|e| e.path())
+            .collect()
+    };
+    pokey::eject::send("logs")?;
+    println!("Asked your neighbors for their logs...");
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < until && fresh().is_empty() {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Give a second neighbor a moment to answer too.
+    std::thread::sleep(Duration::from_secs(2));
+    let found = fresh();
+    anyhow::ensure!(
+        !found.is_empty(),
+        "no neighbor answered: are they connected, with Pokey 0.10 or newer?"
+    );
+    for path in found {
+        println!("{}", path.display());
+    }
+    Ok(())
+}
+
 fn init_logging(app: bool, fake: bool) {
     use tracing_subscriber::{Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 

@@ -276,6 +276,8 @@ pub enum Command {
     /// "Show their whole screen when I visit".
     SetWholeScreen(bool),
     SetDark(bool),
+    /// Ask every connected neighbor for their log (`pokey logs`).
+    FetchLogs,
     /// Pokey window → core: input on a proxy of a neighbor's window; `at` is
     /// the pointer as a fraction of the window.
     BorrowedInput {
@@ -749,6 +751,12 @@ pub async fn run(
                 Some(Command::SetEffects(on)) => {
                     save(&store, &mut config, |c| c.effects_off = !on);
                 }
+                Some(Command::FetchLogs) => {
+                    for n in neighbors.iter().filter(|n| n.state.connected) {
+                        info!("asking {} for their log", n.state.name);
+                        let _ = n.out.try_send(Message::LogRequest);
+                    }
+                }
                 Some(Command::SetWholeScreen(on)) => {
                     save(&store, &mut config, |c| c.whole_screen_off = !on);
                 }
@@ -993,6 +1001,22 @@ pub async fn run(
                         | Message::FileStop { .. }),
                     ) => {
                         let _ = files_tx.send(FilesEvent::FromFriend(edge, message.clone())).await;
+                    }
+                    LinkEvent::Visit(Message::LogRequest) => {
+                        info!("{} asked for this computer's log", n.state.name);
+                        let text = crate::logs::own_log()
+                            .map(|path| crate::logs::tail(&path))
+                            .unwrap_or_default();
+                        let _ = n.out.try_send(Message::Log { text });
+                    }
+                    LinkEvent::Visit(Message::Log { text }) => {
+                        let saved = crate::logs::neighbors_dir()
+                            .ok_or_else(|| anyhow::anyhow!("no settings folder"))
+                            .and_then(|dir| crate::logs::save(&dir, &n.state.name, text));
+                        match saved {
+                            Ok(path) => info!("saved {}'s log to {}", n.state.name, path.display()),
+                            Err(e) => warn!("could not save {}'s log: {e:#}", n.state.name),
+                        }
                     }
                     LinkEvent::FriendDoor { open: false } => {
                         let _ = lender_tx.send(LenderEvent::ReturnFrom(edge)).await;

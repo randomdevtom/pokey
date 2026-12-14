@@ -115,6 +115,10 @@ pub enum Message {
     FileCancel { id: u32 },
     /// Receiver → sender: stop sending it.
     FileStop { id: u32 },
+    /// Send me the end of your log (`pokey logs`).
+    LogRequest,
+    /// The end of my log, as asked.
+    Log { text: String },
     /// The people past me in the row, on my side away from you, nearest
     /// first (so you can show the whole row).
     Beyond { people: Vec<Person> },
@@ -395,6 +399,10 @@ mod tests {
             Message::FileDone { id: 2 },
             Message::FileCancel { id: 2 },
             Message::FileStop { id: 2 },
+            Message::LogRequest,
+            Message::Log {
+                text: "INFO door opened\n".into(),
+            },
             Message::Beyond {
                 people: vec![Person {
                     id: [7; 32],

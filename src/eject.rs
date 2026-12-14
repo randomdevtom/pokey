@@ -111,6 +111,7 @@ fn handle_line(
         "door open" => Command::SetDoor(true),
         "door close" => Command::SetDoor(false),
         "bring-back" => Command::ReturnLent,
+        "logs" => Command::FetchLogs,
         "show" => {
             let _ = open_window.send(());
             return;

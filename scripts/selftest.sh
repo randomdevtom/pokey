@@ -21,6 +21,8 @@ sleep 12
 "$BIN" door open || echo "selftest: could not open the door"
 # The fake friend visits every 15 s; give it two visits.
 sleep 40
+logs=no
+"$BIN" logs && logs=yes
 alive=yes
 kill -0 "$P" 2>/dev/null || alive=no
 kill "$P" 2>/dev/null; wait "$P" 2>/dev/null
@@ -45,5 +47,6 @@ check "no panics" "$([ "$panics" = 0 ] && echo yes || echo no)" "$panics panics"
 check "a visit happened" "$([ -n "$visit" ] && echo yes || echo no)" "${visit:-no visit logged}"
 check "the visitor saw this screen" "$([ "${frames:-0}" -gt 0 ] && echo yes || echo no)" "${frames:-0} frames"
 check "shots landed" "$([ "${shots:-0}" -gt 0 ] && echo yes || echo no)" "${shots:-0} shots"
+check "neighbor's log fetched" "$logs" "pokey logs"
 check "clicks and moves applied" "$([ "$inputs" = 0 ] && echo yes || echo no)" "$inputs failures"
 [ "$ok" = yes ]

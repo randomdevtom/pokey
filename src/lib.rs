@@ -13,6 +13,7 @@ pub mod icon;
 pub mod keys;
 pub mod lend;
 pub mod link;
+pub mod logs;
 pub mod pairing;
 pub mod permissions;
 pub mod problems;
