@@ -166,8 +166,9 @@ fn swap(exe: &Path, new: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Signs Pokey.app again around its new binary (ad hoc, as the installer
-/// did), so macOS still sees one whole app.
+/// Signs Pokey.app again around its new binary, as the installer did: with
+/// this Mac's own Pokey certificate when there is one (so macOS keeps the
+/// permissions it gave), else ad hoc.
 #[cfg(target_os = "macos")]
 fn resign_app(exe: &Path) {
     let Some(app) = exe
@@ -176,11 +177,37 @@ fn resign_app(exe: &Path) {
     else {
         return;
     };
-    let signed = Command::new("codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(app)
-        .output();
-    if !signed.is_ok_and(|out| out.status.success()) {
+    // A keychain prompt nobody answers must not hold the update up.
+    let sign = |identity: &str| {
+        let Ok(mut child) = Command::new("codesign")
+            .args(["--force", "--sign", identity])
+            .arg(app)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
+    };
+    if sign("Pokey Local Signing") {
+        return;
+    }
+    tracing::warn!("no Pokey certificate to sign with: macOS may ask for permissions again");
+    if !sign("-") {
         tracing::warn!("could not sign {} again", app.display());
     }
 }

@@ -7,6 +7,9 @@
 # and adds Pokey to the app launcher.
 # macOS: puts Pokey.app in ~/Applications, and a `pokey` command in
 # ~/.local/bin that runs it. Nothing needs root.
+#
+# POKEY_VERSION=v0.10.0-test.1 installs that release (a test version)
+# instead of the latest; POKEY_FILE=/path/to/pokey installs a local build.
 set -eu
 
 REPO="randomdevtom/pokey"
@@ -38,17 +41,25 @@ else
 fi
 
 asset="pokey-$os-$arch"
-url="https://github.com/$REPO/releases/latest/download/$asset"
+if [ -n "${POKEY_VERSION:-}" ]; then
+    url="https://github.com/$REPO/releases/download/$POKEY_VERSION/$asset"
+else
+    url="https://github.com/$REPO/releases/latest/download/$asset"
+fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-echo "Downloading $asset..."
-curl -fsSL "$url" -o "$tmp/pokey" ||
-    fail "could not download $url (no internet, or no Pokey release published yet: see https://github.com/$REPO/releases)"
-curl -fsSL "$url.sha256" -o "$tmp/pokey.sha256" || fail "checksum download failed"
-expected="$(cut -d ' ' -f 1 "$tmp/pokey.sha256")"
-actual="$(sha256 "$tmp/pokey")"
-[ "$expected" = "$actual" ] || fail "checksum mismatch, not installing"
+if [ -n "${POKEY_FILE:-}" ]; then
+    cp "$POKEY_FILE" "$tmp/pokey" || fail "cannot read $POKEY_FILE"
+else
+    echo "Downloading $asset${POKEY_VERSION:+ ($POKEY_VERSION)}..."
+    curl -fsSL "$url" -o "$tmp/pokey" ||
+        fail "could not download $url (no internet, or no Pokey release published yet: see https://github.com/$REPO/releases)"
+    curl -fsSL "$url.sha256" -o "$tmp/pokey.sha256" || fail "checksum download failed"
+    expected="$(cut -d ' ' -f 1 "$tmp/pokey.sha256")"
+    actual="$(sha256 "$tmp/pokey")"
+    [ "$expected" = "$actual" ] || fail "checksum mismatch, not installing"
+fi
 
 # A running Pokey would carry on with the old version: stop it (it brings
 # lent windows home first) and start the new one once installed.
@@ -63,6 +74,51 @@ if command -v pgrep >/dev/null 2>&1 && pgrep -x -u "$(id -u)" pokey >/dev/null 2
         i=$((i + 1))
     done
 fi
+
+SIGN_NAME="Pokey Local Signing"
+KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+
+# Makes a code-signing certificate for Pokey in the login keychain, once.
+# It never leaves this Mac and only signs Pokey.
+make_identity() {
+    security find-certificate -c "$SIGN_NAME" "$KEYCHAIN" >/dev/null 2>&1 && return 0
+    [ -x /usr/bin/openssl ] || return 1
+    d="$tmp/sign"
+    mkdir -p "$d"
+    cat >"$d/cert.cnf" <<CNF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $SIGN_NAME
+[ext]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+CNF
+    /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -config "$d/cert.cnf" \
+        -keyout "$d/key.pem" -out "$d/cert.pem" >/dev/null 2>&1 || return 1
+    pass="pokey-$$-$(date +%s)"
+    /usr/bin/openssl pkcs12 -export -inkey "$d/key.pem" -in "$d/cert.pem" -name "$SIGN_NAME" \
+        -passout "pass:$pass" -out "$d/id.p12" >/dev/null 2>&1 || return 1
+    security import "$d/id.p12" -k "$KEYCHAIN" -P "$pass" -T /usr/bin/codesign >/dev/null 2>&1 || return 1
+    rm -f "$d/key.pem" "$d/id.p12"
+    echo "Made a \"$SIGN_NAME\" certificate in your login keychain (if macOS asks, allow codesign to use it: Always Allow)."
+}
+
+# Signs the app with the identity named $1, giving up after a minute (a
+# keychain prompt nobody answers must not hang the install).
+sign_app() {
+    codesign --force --sign "$1" "$2" >/dev/null 2>&1 &
+    signer=$!
+    (sleep 60 && kill "$signer" 2>/dev/null) &
+    watchdog=$!
+    status=0
+    wait "$signer" || status=$?
+    kill "$watchdog" 2>/dev/null || true
+    [ "$status" -eq 0 ] && codesign --verify "$2" >/dev/null 2>&1
+}
 
 if [ "$os" = macos ]; then
     APP="${POKEY_APP_DIR:-$HOME/Applications}/Pokey.app"
@@ -100,9 +156,15 @@ PLIST
         done
         iconutil -c icns "$tmp/pokey.iconset" -o "$APP/Contents/Resources/pokey.icns" 2>/dev/null || true
     fi
-    # Sign the app as a whole (no developer certificate: "ad hoc"), so macOS
-    # knows it as Pokey when it asks for permissions.
-    codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+    # Sign the app as a whole with a certificate made on this Mac, once, so
+    # macOS knows every later version as the same Pokey and keeps what you
+    # allowed it. Without one, sign "ad hoc" (permissions may need allowing
+    # again after updates).
+    if make_identity && sign_app "$SIGN_NAME" "$APP"; then
+        echo "Signed Pokey with this Mac's \"$SIGN_NAME\" certificate."
+    else
+        codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+    fi
     ln -sf "$APP/Contents/MacOS/pokey" "$BIN_DIR/pokey"
     echo "Installed Pokey to $APP"
     if [ -n "$was_running" ]; then
