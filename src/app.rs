@@ -592,11 +592,33 @@ pub async fn run(
                         .build();
                     // The macOS capture spawns local tasks: it needs a
                     // LocalSet around it, or it panics on start.
+                    let (mut permit_rx, mut guest_rx) = (permit_rx, guest_rx);
+                    // If the capture code panics, start it again instead of
+                    // leaving crossing broken until Pokey restarts.
+                    let guarded = async {
+                        loop {
+                            let run = std::panic::AssertUnwindSafe(guest::run(
+                                &guest,
+                                &mut permit_rx,
+                                &mut guest_rx,
+                            ));
+                            match futures::FutureExt::catch_unwind(run).await {
+                                Ok(()) => break,
+                                Err(_) => {
+                                    tracing::error!("cursor capture crashed; starting it again");
+                                    guest.set_visiting(false);
+                                    crate::problems::set(
+                                        crate::problems::Area::Crossing,
+                                        "Pokey's cursor capture crashed and is starting again.",
+                                    );
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                }
+                            }
+                        }
+                    };
                     match runtime {
-                        Ok(runtime) => tokio::task::LocalSet::new().block_on(
-                            &runtime,
-                            guest::run(guest, permit_rx, guest_rx).instrument(span),
-                        ),
+                        Ok(runtime) => tokio::task::LocalSet::new()
+                            .block_on(&runtime, guarded.instrument(span)),
                         Err(e) => warn!("cannot start cursor capture: {e}"),
                     }
                     let _ = guest_done_tx.send(());

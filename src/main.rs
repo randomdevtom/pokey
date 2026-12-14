@@ -125,6 +125,7 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     init_logging(cli.command.is_none(), cli.fake_friend);
+    log_panics();
     let runtime = Runtime::new()?;
     let start = Start {
         fake: cli.fake_friend,
@@ -205,6 +206,21 @@ fn fetch_logs() -> Result<()> {
         println!("{}", path.display());
     }
     Ok(())
+}
+
+/// Writes panics to the log too: started from a launcher, Pokey's terminal
+/// goes nowhere, and a crash would leave no trace.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!(
+            "crashed in thread {}: {info}\n{backtrace}",
+            thread.name().unwrap_or("unnamed")
+        );
+        default(info);
+    }));
 }
 
 fn init_logging(app: bool, fake: bool) {

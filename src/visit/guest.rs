@@ -138,7 +138,7 @@ pub fn bubble_position(bounds: Rect, edge: Edge, along: f64) -> (f64, f64) {
 }
 
 impl Guest {
-    fn set_visiting(&self, visiting: bool) {
+    pub(crate) fn set_visiting(&self, visiting: bool) {
         self.visiting.send_replace(visiting);
         if !visiting && let Some(overlay) = &self.overlay {
             overlay.hide_bubble();
@@ -206,9 +206,9 @@ pub fn monitor_on(monitors: &[Rect], bounds: Rect, edge: Edge, along: f64) -> Re
 /// `permit` lists the edges of my desktop I may cross: each leads to a
 /// neighbor who is connected with their door open.
 pub async fn run(
-    guest: Guest,
-    mut permit: watch::Receiver<Vec<Edge>>,
-    mut events: mpsc::Receiver<(Edge, GuestEvent)>,
+    guest: &Guest,
+    permit: &mut watch::Receiver<Vec<Edge>>,
+    events: &mut mpsc::Receiver<(Edge, GuestEvent)>,
 ) {
     let mut capture: Option<InputCapture> = None;
     let mut armed: Vec<Edge> = Vec::new();
@@ -236,7 +236,7 @@ pub async fn run(
         if wanted != armed {
             if visiting.is_some_and(|e| !wanted.contains(&e)) {
                 visiting = None;
-                release(&mut capture, &guest).await;
+                release(&mut capture, guest).await;
             }
             if let Some(c) = capture.as_mut() {
                 for edge in armed.iter().filter(|e| !wanted.contains(e)) {
@@ -319,7 +319,7 @@ pub async fn run(
                 retry_at = None;
                 if capture.is_some() {
                     // An edge failed to arm: start over from scratch.
-                    release(&mut capture, &guest).await;
+                    release(&mut capture, guest).await;
                     if let Some(mut c) = capture.take() {
                         let _ = c.terminate().await;
                     }
@@ -336,7 +336,7 @@ pub async fn run(
                     if visiting == Some(from) {
                         info!(?reason, "back home");
                         visiting = None;
-                        release(&mut capture, &guest).await;
+                        release(&mut capture, guest).await;
                     }
                     if reason == HomeReason::Flicked {
                         info!("flicked out: you can visit again in {} s", FLICK_COOLDOWN.as_secs());
@@ -385,7 +385,7 @@ pub async fn run(
                     };
                     if armed_at.elapsed() < SETTLE {
                         debug!("cursor was already at the edge; move into it to visit");
-                        release(&mut capture, &guest).await;
+                        release(&mut capture, guest).await;
                         continue;
                     }
                     let along = match (guest.desktop.bounds(), guest.desktop.cursor()) {
@@ -413,7 +413,7 @@ pub async fn run(
                         info!("eject key: coming home");
                         let _ = guest.out.send((to, Message::Leave)).await;
                         visiting = None;
-                        release(&mut capture, &guest).await;
+                        release(&mut capture, guest).await;
                     } else if pressed(&GUN) {
                         gun = !gun;
                         info!("gun {}", if gun { "out" } else { "away" });
@@ -433,7 +433,7 @@ pub async fn run(
 
     if let Some(to) = visiting {
         let _ = guest.out.send((to, Message::Leave)).await;
-        release(&mut capture, &guest).await;
+        release(&mut capture, guest).await;
     }
     if let Some(mut c) = capture {
         let _ = c.terminate().await;
