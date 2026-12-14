@@ -40,8 +40,8 @@ mod probe {
             WindowsAndMessaging::{
                 CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
                 DispatchMessageW, FindWindowW, GetForegroundWindow, GetMessageW,
-                GetWindowThreadProcessId, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
-                SW_SHOW, SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage,
+                GetWindowThreadProcessId, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOW,
+                SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage,
                 WH_KEYBOARD_LL, WH_MOUSE_LL, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
             },
         },
