@@ -54,7 +54,8 @@ jobs:
           # Do what typing the password does, with admin rights instead.
           keychain="$HOME/Library/Keychains/pokey-signing.keychain-db"
           security find-certificate -c "Pokey Local Signing" -p "$keychain" > "$RUNNER_TEMP/pokey-cert.pem"
-          sudo security authorizationdb write com.apple.trust-settings.admin allow
+          # (Some runner images refuse this rule change; root may not need it.)
+          sudo security authorizationdb write com.apple.trust-settings.admin allow || true
           sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/pokey-cert.pem"
           security find-identity -v -p codesigning "$keychain"
           # Now trusted: the next installs sign with it and never ask.

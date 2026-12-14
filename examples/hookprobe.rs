@@ -189,6 +189,19 @@ mod probe {
         }
     }
 
+    /// What Pokey's capture thread does: keyboard (usage 6) only.
+    fn stop_raw_keyboard() -> bool {
+        let keyboard = RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: 6,
+            dwFlags: RIDEV_REMOVE,
+            hwndTarget: std::ptr::null_mut(),
+        };
+        unsafe {
+            RegisterRawInputDevices(&keyboard, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) != 0
+        }
+    }
+
     fn plain_window() -> HWND {
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
@@ -248,6 +261,8 @@ mod probe {
         probe("plain window + raw input", true);
         raw_input(window, RIDEV_DEVNOTIFY | RIDEV_INPUTSINK);
         probe("plain window + raw input, inputsink", true);
+        thread::spawn(stop_raw_keyboard).join().ok();
+        probe("plain window, raw keyboard dropped by another thread", true);
         raw_input(window, RIDEV_REMOVE);
         unsafe { DestroyWindow(window) };
         probe("window closed again", true);
@@ -264,6 +279,8 @@ mod probe {
                 }
             }
             probe("winit window of ours", false);
+            println!("hookprobe | dropping raw keyboard: {}", stop_raw_keyboard());
+            probe("winit window, raw keyboard dropped", false);
             std::process::exit(0);
         });
         winit_window();

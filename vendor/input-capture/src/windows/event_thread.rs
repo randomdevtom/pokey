@@ -17,6 +17,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
+use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
 use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -159,7 +160,26 @@ thread_local! {
 /// stop. So the hooks are put in again every few seconds and on every
 /// crossing. The new ones go in before the old ones come out, so no event
 /// slips past in between.
+/// Pokey: while a window of this process is in front, Windows skips our
+/// low-level keyboard hook if the process takes raw keyboard input, which
+/// winit (Pokey's window) asks for and never uses. Dropping that keeps the
+/// visitor's keys in the hook. Returns whether there was one to drop.
+fn stop_raw_keyboard() -> bool {
+    let keyboard = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 6,
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+    };
+    unsafe {
+        RegisterRawInputDevices(&[keyboard], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+    }
+}
+
 fn install_hooks() {
+    if stop_raw_keyboard() {
+        log::debug!("dropped this process's raw keyboard input");
+    }
     let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0) };
     let keyboard = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(kybrd_proc), None, 0) };
     match (mouse, keyboard) {
