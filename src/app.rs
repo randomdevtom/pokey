@@ -212,6 +212,8 @@ impl Visiting {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FriendState {
+    /// Their computer's id.
+    pub id: [u8; 32],
     pub name: String,
     pub color: Color,
     /// The edge of my desktop that leads to the friend.
@@ -1217,8 +1219,9 @@ async fn sync_neighbors(
     }
 }
 
-/// How far past my neighbors the row is shown.
-const MAX_BEYOND: usize = 6;
+/// How far past my neighbors the row is shown (as far as the protocol
+/// carries it).
+const MAX_BEYOND: usize = 16;
 
 /// Who sits past me, seen from `to`: my neighbor on the other side and
 /// whoever sits past them, nearest first, stopping where the row loops
@@ -1238,6 +1241,7 @@ fn row_beyond(neighbors: &[Neighbor], to: &Neighbor, me: [u8; 32]) -> Vec<Person
         id: *other.id.as_bytes(),
         name: other.state.name.clone(),
         color: other.state.color,
+        open: other.state.door_open,
     }];
     people.extend(
         other
@@ -1810,6 +1814,7 @@ fn save_friend_profile(
 
 fn friend_state(friend: &Friend) -> FriendState {
     FriendState {
+        id: *friend.id.as_bytes(),
         name: friend.name.clone(),
         color: friend.color,
         edge: friend.edge,

@@ -47,7 +47,7 @@ Lending a window works from Hyprland; on Windows you can receive lent windows bu
 
 Cursor sharing works on Hyprland and Windows. On other Linux desktops Pokey still pairs and connects, but nothing crosses.
 
-Run `pokey` (or open it from your launcher) and the Pokey window opens on your street: your front door in the middle, a doorway on each side for a neighbor. One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open your door whenever you want visits: it lights up, and the path to a neighbor whose door is open lights up too. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
+Run `pokey` (or open it from your launcher) and the Pokey window opens on your street: your front door in the middle, a doorway on each side for a neighbor, and a door for everyone further down the row (drag the street sideways when it doesn't fit). One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open your door whenever you want visits: it lights up, and the path to a neighbor whose door is open lights up too. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
 
 No friend around? `pokey --fake-friend` runs against a simulated one: it visits your screen every 15 seconds while your door is open, you can visit its made-up screen, and it lends you a made-up window 10 seconds after your door opens (again 45 seconds after you close it).
 

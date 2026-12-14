@@ -131,6 +131,8 @@ pub struct Person {
     pub id: [u8; 32],
     pub name: String,
     pub color: Color,
+    /// Their door is open.
+    pub open: bool,
 }
 
 /// Input forwarded from the visitor. Keys and buttons are Linux evdev codes
@@ -305,6 +307,7 @@ mod tests {
             id: [n as u8; 32],
             name: format!("Person {n}\u{7}"),
             color: Color::DEFAULT,
+            open: false,
         };
         write_message(
             &mut a,
@@ -438,6 +441,7 @@ mod tests {
                     id: [7; 32],
                     name: "Lee".into(),
                     color: Color::DEFAULT,
+                    open: true,
                 }],
             },
             Message::Bubble {

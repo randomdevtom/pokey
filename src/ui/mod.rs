@@ -853,6 +853,10 @@ impl Ui {
                 .friend_on(edge)
                 .is_some_and(|f| f.connected && f.door_open && f.mismatch.is_none())
         };
+        let (far_left, far_right) = far_doors(
+            self.state.friend_on(Edge::Left),
+            self.state.friend_on(Edge::Right),
+        );
         let street = canvas(street::Street {
             left: seat(Edge::Left),
             me: street::Door {
@@ -865,6 +869,8 @@ impl Ui {
                 status_color: muted(),
             },
             right: seat(Edge::Right),
+            far_left,
+            far_right,
             visitor: self.state.visitor_here,
             selected,
             cross_left: can_cross(Edge::Left),
@@ -950,37 +956,6 @@ impl Ui {
                 })
                 .size(13)
                 .color(muted()),
-            );
-        }
-        // Past my neighbors: who else is in the row.
-        for edge in [Edge::Left, Edge::Right] {
-            let Some(friend) = self.state.friend_on(edge) else {
-                continue;
-            };
-            if friend.beyond.is_empty() {
-                continue;
-            }
-            let mut past = row![
-                text(format!("Past {}:", friend.name))
-                    .size(12)
-                    .color(muted())
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-            for person in &friend.beyond {
-                past = past.push(
-                    row![
-                        dot(to_iced(person.color), 8.0),
-                        text(person.name.clone()).size(12)
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                );
-            }
-            body = body.push(
-                scrollable(past).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(4).scroller_width(4),
-                )),
             );
         }
         // Someone paired above or below (from before the row): still shown.
@@ -1754,6 +1729,38 @@ fn neighbor_door(friend: &FriendState) -> street::Door {
     }
 }
 
+/// Doors for who sits past each neighbor, nearest first. Each person shows
+/// once: in a row that loops round into a circle, both neighbors would
+/// otherwise list everyone, the other neighbor included.
+fn far_doors(
+    left: Option<&FriendState>,
+    right: Option<&FriendState>,
+) -> (Vec<street::Door>, Vec<street::Door>) {
+    let mut shown: std::collections::HashSet<[u8; 32]> =
+        left.iter().chain(right.iter()).map(|f| f.id).collect();
+    let mut past = |friend: Option<&FriendState>| -> Vec<street::Door> {
+        let mut doors = Vec::new();
+        for person in friend.map_or(&[][..], |f| f.beyond.as_slice()) {
+            if !shown.insert(person.id) {
+                break;
+            }
+            doors.push(street::Door {
+                name: person.name.clone(),
+                color: to_iced(person.color),
+                open: person.open,
+                online: true,
+                boarded: false,
+                status: format!("{} doors away", doors.len() + 2),
+                status_color: muted(),
+            });
+        }
+        doors
+    };
+    let far_right = past(right);
+    let far_left = past(left);
+    (far_left, far_right)
+}
+
 /// What a neighbor is up to, in a word or two, and its color.
 fn friend_status(friend: &FriendState) -> (&'static str, iced::Color) {
     if friend.mismatch.is_some() {
@@ -2059,5 +2066,69 @@ fn notify(summary: &str, body: &str) -> bool {
     {
         let _ = (summary, body);
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Person;
+
+    fn person(id: u8) -> Person {
+        Person {
+            id: [id; 32],
+            name: format!("P{id}"),
+            color: Color::DEFAULT,
+            open: id.is_multiple_of(2),
+        }
+    }
+
+    fn friend(id: u8, edge: Edge, beyond: &[u8]) -> FriendState {
+        FriendState {
+            id: [id; 32],
+            name: format!("P{id}"),
+            color: Color::DEFAULT,
+            edge,
+            connected: true,
+            door_open: true,
+            mismatch: None,
+            blocked: false,
+            beyond: beyond.iter().map(|&id| person(id)).collect(),
+        }
+    }
+
+    fn names(doors: &[street::Door]) -> Vec<&str> {
+        doors.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    #[test]
+    fn everyone_past_my_neighbors_gets_a_door_in_order() {
+        let left = friend(2, Edge::Left, &[4, 6]);
+        let right = friend(3, Edge::Right, &[5, 7, 9]);
+        let (far_left, far_right) = far_doors(Some(&left), Some(&right));
+        assert_eq!(names(&far_left), ["P4", "P6"]);
+        assert_eq!(names(&far_right), ["P5", "P7", "P9"]);
+        assert_eq!(far_right[0].status, "2 doors away");
+        assert_eq!(far_right[2].status, "4 doors away");
+        assert!(far_left[0].open, "their door state comes along");
+        assert!(!far_right[0].open);
+    }
+
+    #[test]
+    fn a_row_that_loops_into_a_circle_shows_everyone_once() {
+        // Me, then 3 on my right, 5 past them, and 4 on my left: a circle.
+        let right = friend(3, Edge::Right, &[5, 4]);
+        let left = friend(4, Edge::Left, &[5, 3]);
+        let (far_left, far_right) = far_doors(Some(&left), Some(&right));
+        assert_eq!(names(&far_right), ["P5"], "stops at my left neighbor");
+        assert!(far_left.is_empty(), "everyone already shows");
+    }
+
+    #[test]
+    fn nobody_past_an_empty_seat() {
+        let right = friend(3, Edge::Right, &[5]);
+        let (far_left, far_right) = far_doors(None, Some(&right));
+        assert!(far_left.is_empty());
+        assert_eq!(names(&far_right), ["P5"]);
     }
 }

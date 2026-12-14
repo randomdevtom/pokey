@@ -7,6 +7,13 @@
 //! Things move when they change: a door swings open with a bounce or slams
 //! shut and shakes, a neighbor who comes online pops up, and while someone
 //! visits me their cursor bobs in my doorway.
+//!
+//! Everyone in the row has a door, in order: my neighbors next to me, and
+//! whoever sits past them further along. When they don't all fit, the
+//! street pans: drag it, scroll it, or click the arrows at its ends. It
+//! starts with me in the middle.
+
+use std::collections::HashMap;
 
 use iced::{
     Point, Rectangle, Renderer, Size, Theme, Vector, alignment, border, mouse,
@@ -24,8 +31,13 @@ use crate::config::Edge;
 pub const HEIGHT: f32 = 196.0;
 /// Where the doors stand.
 const GROUND: f32 = 124.0;
-/// Narrower than this, labels get shorter.
-const NARROW: f32 = 340.0;
+/// Seats narrower than this get shorter labels.
+const NARROW_SEAT: f32 = 120.0;
+/// A seat is never narrower than this (or a third of the street): past
+/// that, the street pans.
+const MIN_SEAT: f32 = 112.0;
+/// How far in from each end the panning arrows reach.
+const ARROW: f32 = 30.0;
 
 /// One place on the street.
 pub enum Seat {
@@ -52,6 +64,10 @@ pub struct Street {
     pub left: Seat,
     pub me: Door,
     pub right: Seat,
+    /// Who sits past my left neighbor, nearest first.
+    pub far_left: Vec<Door>,
+    /// Who sits past my right neighbor, nearest first.
+    pub far_right: Vec<Door>,
     /// The neighbor whose details show.
     pub selected: Option<Edge>,
     /// Whether my cursor can cross to each side now.
@@ -61,15 +77,104 @@ pub struct Street {
     pub visitor: bool,
 }
 
-/// What the street remembers between frames, to animate changes.
+/// What stands at one place along the street.
+enum Place<'a> {
+    Me(&'a Door),
+    /// A neighbor's seat, on that side of me.
+    Seat(Edge, &'a Seat),
+    /// Someone further along, past a neighbor.
+    Far(&'a Door),
+}
+
+/// What the street remembers between frames, to animate changes and pan.
 #[derive(Default)]
 pub struct Motion {
-    /// Left, me, right.
-    seats: [Track; 3],
+    /// Each place's door, by how many places it is from me (left negative).
+    tracks: HashMap<i32, Track>,
     /// When the first frame was drawn: the visitor's bob counts from it.
     epoch: Option<Instant>,
     /// Whether someone was visiting at the last frame.
     visitor: bool,
+    /// How far the street is panned, once panned by hand. Until then it
+    /// keeps me in the middle.
+    pan: Option<f32>,
+    /// The left button is down: where (in the street and on screen) and
+    /// the pan then. Moving it far enough makes it a drag.
+    press: Option<Press>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Press {
+    point: Point,
+    screen_x: f32,
+    pan: f32,
+    dragged: bool,
+}
+
+/// Where the places stand along a street `width` wide.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Layout {
+    width: f32,
+    places: usize,
+    /// Each place's width.
+    seat: f32,
+}
+
+impl Layout {
+    fn new(width: f32, places: usize) -> Layout {
+        let places = places.max(1);
+        Layout {
+            width,
+            places,
+            seat: (width / places as f32).max(MIN_SEAT.min(width / 3.0)),
+        }
+    }
+
+    fn max_pan(&self) -> f32 {
+        (self.seat * self.places as f32 - self.width).max(0.0)
+    }
+
+    fn clamp(&self, pan: f32) -> f32 {
+        pan.clamp(0.0, self.max_pan())
+    }
+
+    /// The pan that puts place `i` in the middle, as far as the ends allow.
+    fn centering(&self, i: usize) -> f32 {
+        self.clamp(self.seat * (i as f32 + 0.5) - self.width / 2.0)
+    }
+
+    fn center(&self, i: usize, pan: f32) -> f32 {
+        self.seat * (i as f32 + 0.5) - pan
+    }
+
+    /// Which place, if any, a point on the street is on.
+    fn place_at(&self, point: Point, pan: f32) -> Option<usize> {
+        if point.y < 0.0 || point.y > GROUND + 60.0 {
+            return None;
+        }
+        let i = ((point.x + pan) / self.seat).floor();
+        (0.0..self.places as f32).contains(&i).then_some(i as usize)
+    }
+
+    /// Whether the street goes on past the left and the right end.
+    fn more(&self, pan: f32) -> (bool, bool) {
+        (pan > 0.5, pan < self.max_pan() - 0.5)
+    }
+
+    /// The arrow at an end, if the point is on one: -1 left, 1 right.
+    fn arrow_at(&self, point: Point, pan: f32) -> Option<f32> {
+        if point.y < GROUND - 100.0 || point.y > GROUND + 20.0 {
+            return None;
+        }
+        let (left, right) = self.more(pan);
+        if left && point.x < ARROW {
+            Some(-1.0)
+        } else if right && point.x > self.width - ARROW {
+            Some(1.0)
+        } else {
+            None
+        }
+    }
 }
 
 /// One door's last known state, and when it last changed.
@@ -300,19 +405,6 @@ fn pointer(at: Point, scale: f32) -> Path {
     })
 }
 
-/// Which seat, if any, a point is on (left, me, right as 0, 1, 2).
-fn slot_at(bounds: Size, point: Point) -> Option<usize> {
-    if point.y < 0.0 || point.y > GROUND + 60.0 {
-        return None;
-    }
-    let slot = (point.x / (bounds.width / 3.0)).floor();
-    (0.0..3.0).contains(&slot).then_some(slot as usize)
-}
-
-fn center(bounds: Size, slot: usize) -> f32 {
-    bounds.width / 6.0 * (2 * slot + 1) as f32
-}
-
 fn door_size(me: bool) -> Size {
     if me {
         Size::new(72.0, 108.0)
@@ -386,26 +478,75 @@ impl Street {
             .unwrap_or(ORANGE)
     }
 
-    fn door(&self, slot: usize) -> Option<&Door> {
-        match slot {
-            1 => Some(&self.me),
-            _ => match self.seat(slot)? {
-                Seat::Door(door) => Some(door),
-                Seat::Empty { .. } => None,
-            },
+    fn places(&self) -> usize {
+        self.far_left.len() + 3 + self.far_right.len()
+    }
+
+    /// Where I stand, counting places from the left end.
+    fn me_at(&self) -> usize {
+        self.far_left.len() + 1
+    }
+
+    /// How many places from me `i` is: negative to my left.
+    fn offset(&self, i: usize) -> i32 {
+        i as i32 - self.me_at() as i32
+    }
+
+    fn place(&self, i: usize) -> Option<Place<'_>> {
+        let me = self.me_at();
+        Some(match i.cmp(&me) {
+            std::cmp::Ordering::Equal => Place::Me(&self.me),
+            std::cmp::Ordering::Less if i + 1 == me => Place::Seat(Edge::Left, &self.left),
+            std::cmp::Ordering::Less => Place::Far(self.far_left.get(me - 2 - i)?),
+            std::cmp::Ordering::Greater if i == me + 1 => Place::Seat(Edge::Right, &self.right),
+            std::cmp::Ordering::Greater => Place::Far(self.far_right.get(i - me - 2)?),
+        })
+    }
+
+    fn door(&self, i: usize) -> Option<&Door> {
+        match self.place(i)? {
+            Place::Me(door) | Place::Far(door) | Place::Seat(_, Seat::Door(door)) => Some(door),
+            Place::Seat(_, Seat::Empty { .. }) => None,
         }
     }
 
-    fn seat(&self, slot: usize) -> Option<&Seat> {
-        match slot {
-            0 => Some(&self.left),
-            2 => Some(&self.right),
-            _ => None,
-        }
+    /// How far the street is panned now.
+    fn pan(&self, state: &Motion, layout: &Layout) -> f32 {
+        state
+            .pan
+            .map_or_else(|| layout.centering(self.me_at()), |pan| layout.clamp(pan))
     }
 
-    fn edge(slot: usize) -> Edge {
-        if slot == 0 { Edge::Left } else { Edge::Right }
+    fn track(state: &Motion, offset: i32) -> Track {
+        state.tracks.get(&offset).copied().unwrap_or_default()
+    }
+
+    /// A click (a press and release that didn't drag) at `point`.
+    fn click(
+        &self,
+        state: &mut Motion,
+        layout: &Layout,
+        pan: f32,
+        point: Point,
+    ) -> Option<Action<Message>> {
+        if let Some(dir) = layout.arrow_at(point, pan) {
+            state.pan = Some(layout.clamp(pan + dir * (layout.width - layout.seat)));
+            return Some(Action::request_redraw().and_capture());
+        }
+        let i = layout.place_at(point, pan)?;
+        if self.door(i).is_some() {
+            state
+                .tracks
+                .entry(self.offset(i))
+                .or_default()
+                .poke(Instant::now());
+        }
+        let message = match self.place(i)? {
+            Place::Seat(edge, Seat::Empty { .. }) => Message::AddFriend(edge),
+            Place::Seat(edge, Seat::Door(_)) => Message::SelectSeat(edge),
+            Place::Me(_) | Place::Far(_) => return Some(Action::request_redraw().and_capture()),
+        };
+        Some(Action::publish(message).and_capture())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -417,8 +558,8 @@ impl Street {
         me: bool,
         hovered: bool,
         pose: Pose,
+        short: bool,
     ) {
-        let narrow = frame.width() < NARROW;
         let size = door_size(me);
         let top_left = Point::new(cx - size.width / 2.0, GROUND - size.height);
         let shape = doorway(top_left, size);
@@ -556,7 +697,7 @@ impl Street {
             frame,
             cx,
             door,
-            if narrow {
+            if short {
                 9
             } else if me {
                 14
@@ -589,7 +730,15 @@ impl Street {
         });
     }
 
-    fn draw_empty(&self, frame: &mut Frame, cx: f32, edge: Edge, adding: bool, hovered: bool) {
+    fn draw_empty(
+        &self,
+        frame: &mut Frame,
+        cx: f32,
+        edge: Edge,
+        adding: bool,
+        hovered: bool,
+        short: bool,
+    ) {
         let size = door_size(false);
         let top_left = Point::new(cx - size.width / 2.0, GROUND - size.height);
         let shape = doorway(top_left, size);
@@ -619,12 +768,7 @@ impl Street {
             ..Text::default()
         });
         frame.fill_text(Text {
-            content: if frame.width() < NARROW {
-                "Add"
-            } else {
-                "Add someone"
-            }
-            .into(),
+            content: if short { "Add" } else { "Add someone" }.into(),
             position: Point::new(cx, GROUND + 32.0),
             color: if adding || hovered {
                 text_color()
@@ -653,7 +797,8 @@ impl Street {
     }
 
     /// The pavement, and the path to each neighbor (lit when I can cross).
-    fn draw_ground(&self, frame: &mut Frame, width: f32, tick: u32) {
+    fn draw_ground(&self, frame: &mut Frame, layout: &Layout, pan: f32, tick: u32) {
+        let width = layout.width;
         let ground = Path::new(|p| {
             let steps = (width / 24.0).ceil() as u32;
             for i in 0..=steps {
@@ -672,17 +817,18 @@ impl Street {
         );
         let me_half = door_size(true).width / 2.0 + 10.0;
         let them_half = door_size(false).width / 2.0 + 10.0;
-        let mid = center(Size::new(width, 0.0), 1);
+        let me = self.me_at();
+        let mid = layout.center(me, pan);
         for (cross, from, to) in [
             (
                 self.cross_left,
-                center(Size::new(width, 0.0), 0) + them_half,
+                layout.center(me - 1, pan) + them_half,
                 mid - me_half,
             ),
             (
                 self.cross_right,
                 mid + me_half,
-                center(Size::new(width, 0.0), 2) - them_half,
+                layout.center(me + 1, pan) - them_half,
             ),
         ] {
             if !cross {
@@ -701,6 +847,79 @@ impl Street {
             );
         }
     }
+
+    /// At an end the street goes on past: a paper tab with an arrow and how
+    /// many more doors lie that way.
+    fn draw_ends(&self, frame: &mut Frame, layout: &Layout, pan: f32, hovered: Option<f32>) {
+        let (left, right) = layout.more(pan);
+        let paper = super::card();
+        for (more, dir) in [(left, -1.0_f32), (right, 1.0)] {
+            if !more {
+                continue;
+            }
+            let hidden = (0..layout.places)
+                .filter(|&i| {
+                    let cx = layout.center(i, pan);
+                    if dir < 0.0 {
+                        cx < layout.seat * 0.25
+                    } else {
+                        cx > layout.width - layout.seat * 0.25
+                    }
+                })
+                .count();
+            // A paper tab drawn over the end of the street.
+            let w = ARROW - 6.0;
+            let x0 = if dir < 0.0 {
+                3.0
+            } else {
+                layout.width - 3.0 - w
+            };
+            let tab = Path::rounded_rectangle(
+                Point::new(x0, GROUND - 98.0),
+                Size::new(w, 104.0),
+                8.0.into(),
+            );
+            let color = if hovered == Some(dir) {
+                ORANGE
+            } else {
+                text_color()
+            };
+            frame.fill(&tab, paper);
+            frame.stroke(
+                &tab,
+                Stroke::default()
+                    .with_color(if hovered == Some(dir) {
+                        ORANGE
+                    } else {
+                        card_border()
+                    })
+                    .with_width(2.0),
+            );
+            let x = x0 + w / 2.0;
+            frame.fill_text(Text {
+                content: if dir < 0.0 { "‹" } else { "›" }.into(),
+                position: Point::new(x, GROUND - 58.0),
+                color,
+                size: 34.0.into(),
+                font: BOLD,
+                align_x: alignment::Horizontal::Center.into(),
+                align_y: alignment::Vertical::Center,
+                ..Text::default()
+            });
+            if hidden > 0 {
+                frame.fill_text(Text {
+                    content: hidden.to_string(),
+                    position: Point::new(x, GROUND - 24.0),
+                    color,
+                    size: 13.0.into(),
+                    font: BOLD,
+                    align_x: alignment::Horizontal::Center.into(),
+                    align_y: alignment::Vertical::Center,
+                    ..Text::default()
+                });
+            }
+        }
+    }
 }
 
 impl canvas::Program<Message> for Street {
@@ -713,41 +932,71 @@ impl canvas::Program<Message> for Street {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
-        if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            state.epoch.get_or_insert(*now);
-            let mut moving = self.visitor;
-            for (slot, track) in state.seats.iter_mut().enumerate() {
-                moving |= track.follow(self.door(slot), *now);
+        let layout = Layout::new(bounds.width, self.places());
+        let pan = self.pan(state, &layout);
+        match event {
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                state.epoch.get_or_insert(*now);
+                let mut moving = self.visitor;
+                let (first, last) = (self.offset(0), self.offset(self.places() - 1));
+                state
+                    .tracks
+                    .retain(|offset, _| (first..=last).contains(offset));
+                for i in 0..self.places() {
+                    let track = state.tracks.entry(self.offset(i)).or_default();
+                    moving |= track.follow(self.door(i), *now);
+                }
+                if self.visitor && !state.visitor {
+                    state.tracks.entry(0).or_default().knock(*now);
+                }
+                state.visitor = self.visitor;
+                Some(if moving {
+                    Action::request_redraw()
+                } else {
+                    Action::request_redraw_at(*now + BOIL)
+                })
             }
-            if self.visitor && !state.visitor {
-                state.seats[1].knock(*now);
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) if layout.max_pan() > 0.0 => {
+                cursor.position_in(bounds)?;
+                let (x, y) = match *delta {
+                    mouse::ScrollDelta::Lines { x, y } => (x * 40.0, y * 40.0),
+                    mouse::ScrollDelta::Pixels { x, y } => (x, y),
+                };
+                let by = if x.abs() > y.abs() { -x } else { -y };
+                state.pan = Some(layout.clamp(pan + by));
+                Some(Action::request_redraw().and_capture())
             }
-            state.visitor = self.visitor;
-            return Some(if moving {
-                Action::request_redraw()
-            } else {
-                Action::request_redraw_at(*now + BOIL)
-            });
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let point = cursor.position_in(bounds)?;
+                state.press = Some(Press {
+                    point,
+                    screen_x: cursor.position()?.x,
+                    pan,
+                    dragged: false,
+                });
+                Some(Action::capture())
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some(press) = state.press.as_mut() {
+                    let dx = position.x - press.screen_x;
+                    if press.dragged || (dx.abs() > 4.0 && layout.max_pan() > 0.0) {
+                        press.dragged = true;
+                        state.pan = Some(layout.clamp(press.pan - dx));
+                        return Some(Action::request_redraw().and_capture());
+                    }
+                }
+                // Hover changes the drawing.
+                Some(Action::request_redraw())
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let press = state.press.take()?;
+                if press.dragged {
+                    return Some(Action::request_redraw().and_capture());
+                }
+                self.click(state, &layout, pan, press.point)
+            }
+            _ => None,
         }
-        let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event else {
-            // Hover changes the drawing.
-            return matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. }))
-                .then(Action::request_redraw);
-        };
-        let point = cursor.position_in(bounds)?;
-        let slot = slot_at(bounds.size(), point)?;
-        if self.door(slot).is_some() {
-            state.seats[slot].poke(Instant::now());
-        }
-        if slot == 1 {
-            return Some(Action::request_redraw().and_capture());
-        }
-        let edge = Self::edge(slot);
-        let message = match self.seat(slot)? {
-            Seat::Empty { .. } => Message::AddFriend(edge),
-            Seat::Door(_) => Message::SelectSeat(edge),
-        };
-        Some(Action::publish(message).and_capture())
     }
 
     fn draw(
@@ -759,28 +1008,39 @@ impl canvas::Program<Message> for Street {
         cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+        let layout = Layout::new(bounds.width, self.places());
+        let pan = self.pan(state, &layout);
+        let short = layout.seat < NARROW_SEAT;
         let now = Instant::now();
         let tick = state.epoch.map_or(0, |epoch| {
             (now.saturating_duration_since(epoch).as_millis() / BOIL.as_millis()) as u32
         });
-        let pose_of = |slot: usize, door: &Door| Pose {
-            boil: boil_at(slot as u32 + 1, tick),
-            ..pose(&state.seats[slot], door.open, now)
+        let pose_of = |i: usize, door: &Door| Pose {
+            boil: boil_at(i as u32 + 1, tick),
+            ..pose(&Self::track(state, self.offset(i)), door.open, now)
         };
-        let hovered = cursor
-            .position_in(bounds)
-            .and_then(|p| slot_at(bounds.size(), p));
-        self.draw_ground(&mut frame, bounds.width, tick);
-        for slot in [0, 2] {
-            let cx = center(bounds.size(), slot);
-            let hover = hovered == Some(slot);
-            match self.seat(slot) {
-                Some(Seat::Empty { adding }) => {
-                    self.draw_empty(&mut frame, cx, Self::edge(slot), *adding, hover);
+        let dragging = state.press.is_some_and(|p| p.dragged);
+        let at = cursor.position_in(bounds).filter(|_| !dragging);
+        let arrow = at.and_then(|p| layout.arrow_at(p, pan));
+        let hovered = at
+            .filter(|_| arrow.is_none())
+            .and_then(|p| layout.place_at(p, pan));
+        let in_view = |cx: f32| cx > -layout.seat && cx < layout.width + layout.seat;
+        self.draw_ground(&mut frame, &layout, pan, tick);
+        let me = self.me_at();
+        for i in (0..self.places()).filter(|&i| i != me) {
+            let cx = layout.center(i, pan);
+            if !in_view(cx) {
+                continue;
+            }
+            let hover = hovered == Some(i);
+            match self.place(i) {
+                Some(Place::Seat(edge, Seat::Empty { adding })) => {
+                    self.draw_empty(&mut frame, cx, edge, *adding, hover, short);
                 }
-                Some(Seat::Door(door)) => {
-                    self.draw_door(&mut frame, cx, door, false, hover, pose_of(slot, door));
-                    if self.selected == Some(Self::edge(slot)) {
+                Some(Place::Seat(edge, Seat::Door(door))) => {
+                    self.draw_door(&mut frame, cx, door, false, hover, pose_of(i, door), short);
+                    if self.selected == Some(edge) {
                         let mark = Path::rounded_rectangle(
                             Point::new(cx - 14.0, GROUND + 64.0),
                             Size::new(28.0, 3.0),
@@ -789,23 +1049,39 @@ impl canvas::Program<Message> for Street {
                         frame.fill(&mark, door.color);
                     }
                 }
-                None => {}
+                Some(Place::Far(door)) => {
+                    self.draw_door(&mut frame, cx, door, false, hover, pose_of(i, door), short);
+                }
+                Some(Place::Me(_)) | None => {}
             }
         }
-        let mid = center(bounds.size(), 1);
-        self.draw_door(&mut frame, mid, &self.me, true, false, pose_of(1, &self.me));
+        let mid = layout.center(me, pan);
+        self.draw_door(
+            &mut frame,
+            mid,
+            &self.me,
+            true,
+            false,
+            pose_of(me, &self.me),
+            short,
+        );
         // Words from poked doors, and knocking fingers.
-        for (slot, track) in state.seats.iter().enumerate() {
-            let Some(door) = self.door(slot) else {
+        for i in 0..self.places() {
+            let Some(door) = self.door(i) else {
                 continue;
             };
-            let cx = center(bounds.size(), slot);
-            let top = GROUND - door_size(slot == 1).height;
+            let cx = layout.center(i, pan);
+            if !in_view(cx) {
+                continue;
+            }
+            let offset = self.offset(i);
+            let track = Self::track(state, offset);
+            let top = GROUND - door_size(offset == 0).height;
             if let Some(e) = after(track.poked, now).filter(|e| *e < 0.8) {
                 frame.fill_text(Text {
-                    content: ouch(track.pokes, slot == 1).into(),
+                    content: ouch(track.pokes, offset == 0).into(),
                     position: Point::new(cx, top - 10.0 - e * 18.0),
-                    color: alpha(if slot == 1 { ORANGE } else { door.color }, 1.0 - e / 0.8),
+                    color: alpha(if offset == 0 { ORANGE } else { door.color }, 1.0 - e / 0.8),
                     size: 16.0.into(),
                     font: BOLD,
                     align_x: alignment::Horizontal::Center.into(),
@@ -814,15 +1090,15 @@ impl canvas::Program<Message> for Street {
                 });
             }
             if let Some(e) = after(track.finger, now).filter(|e| *e < KNOCK) {
-                // From the outer edge on a neighbor's side, from the right on mine.
-                let dir = if slot == 0 { 1.0 } else { -1.0 };
-                let edge_x = if slot == 0 { 0.0 } else { bounds.width };
-                let door_x = cx - dir * door_size(slot == 1).width / 2.0;
+                // From the end of the street on their side; on mine, from the right.
+                let dir = if offset < 0 { 1.0 } else { -1.0 };
+                let edge_x = if offset < 0 { 0.0 } else { layout.width };
+                let door_x = cx - dir * door_size(offset == 0).width / 2.0;
                 let tip = Point::new(
                     edge_x + (door_x - edge_x) * reach(e),
-                    GROUND - door_size(slot == 1).height * 0.45,
+                    GROUND - door_size(offset == 0).height * 0.45,
                 );
-                let sleeve = if slot == 1 {
+                let sleeve = if offset == 0 {
                     self.visitor_color()
                 } else {
                     door.color
@@ -847,21 +1123,28 @@ impl canvas::Program<Message> for Street {
                 Stroke::default().with_color(card_border()).with_width(2.0),
             );
         }
+        self.draw_ends(&mut frame, &layout, pan, arrow);
         vec![frame.into_geometry()]
     }
 
     fn mouse_interaction(
         &self,
-        _state: &Motion,
+        state: &Motion,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        match cursor
-            .position_in(bounds)
-            .and_then(|p| slot_at(bounds.size(), p))
-        {
-            Some(0..=2) => mouse::Interaction::Pointer,
-            _ => mouse::Interaction::default(),
+        if state.press.is_some_and(|p| p.dragged) {
+            return mouse::Interaction::Grabbing;
+        }
+        let layout = Layout::new(bounds.width, self.places());
+        let pan = self.pan(state, &layout);
+        let Some(point) = cursor.position_in(bounds) else {
+            return mouse::Interaction::default();
+        };
+        if layout.arrow_at(point, pan).is_some() || layout.place_at(point, pan).is_some() {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
         }
     }
 }
@@ -872,15 +1155,85 @@ mod tests {
 
     #[test]
     fn clicks_land_on_the_seat_under_them() {
-        let size = Size::new(420.0, HEIGHT);
-        assert_eq!(slot_at(size, Point::new(30.0, 80.0)), Some(0));
-        assert_eq!(slot_at(size, Point::new(210.0, 80.0)), Some(1));
-        assert_eq!(slot_at(size, Point::new(400.0, 150.0)), Some(2));
+        let layout = Layout::new(420.0, 3);
+        assert_eq!(layout.max_pan(), 0.0, "three always fit");
+        assert_eq!(layout.place_at(Point::new(30.0, 80.0), 0.0), Some(0));
+        assert_eq!(layout.place_at(Point::new(210.0, 80.0), 0.0), Some(1));
+        assert_eq!(layout.place_at(Point::new(400.0, 150.0), 0.0), Some(2));
         assert_eq!(
-            slot_at(size, Point::new(400.0, 190.0)),
+            layout.place_at(Point::new(400.0, 190.0), 0.0),
             None,
             "below the labels"
         );
+    }
+
+    #[test]
+    fn three_fit_even_in_the_narrowest_window() {
+        let layout = Layout::new(300.0, 3);
+        assert_eq!(layout.seat, 100.0);
+        assert_eq!(layout.max_pan(), 0.0);
+    }
+
+    #[test]
+    fn a_long_row_pans_and_starts_with_me_in_the_middle() {
+        // Ten friends: two past the left neighbor, six past the right.
+        let layout = Layout::new(420.0, 11);
+        assert_eq!(layout.seat, MIN_SEAT);
+        assert!(layout.max_pan() > 0.0);
+        let me = 3;
+        let pan = layout.centering(me);
+        assert!(
+            (layout.center(me, pan) - 210.0).abs() < 0.01,
+            "me in the middle"
+        );
+        assert_eq!(layout.place_at(Point::new(210.0, 80.0), pan), Some(me));
+        assert_eq!(layout.more(pan), (true, true));
+        // At the ends the pan stops.
+        assert_eq!(layout.centering(0), 0.0);
+        assert_eq!(layout.centering(10), layout.max_pan());
+        assert_eq!(layout.more(0.0), (false, true));
+        assert_eq!(layout.arrow_at(Point::new(5.0, 80.0), 0.0), None);
+        assert_eq!(layout.arrow_at(Point::new(415.0, 80.0), 0.0), Some(1.0));
+    }
+
+    fn street(far_left: usize, far_right: usize) -> Street {
+        let named = |name: &str| Door {
+            name: name.into(),
+            ..door(false, true)
+        };
+        Street {
+            left: Seat::Door(named("left")),
+            me: named("me"),
+            right: Seat::Empty { adding: false },
+            far_left: (0..far_left).map(|i| named(&format!("L{i}"))).collect(),
+            far_right: (0..far_right).map(|i| named(&format!("R{i}"))).collect(),
+            selected: None,
+            cross_left: false,
+            cross_right: false,
+            visitor: false,
+        }
+    }
+
+    #[test]
+    fn the_row_runs_in_order_with_me_between_my_neighbors() {
+        let street = street(2, 3);
+        let names: Vec<String> = (0..street.places())
+            .map(|i| match street.place(i) {
+                Some(Place::Me(d) | Place::Far(d) | Place::Seat(_, Seat::Door(d))) => {
+                    d.name.clone()
+                }
+                Some(Place::Seat(_, Seat::Empty { .. })) => "empty".into(),
+                None => "none".into(),
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["L1", "L0", "left", "me", "empty", "R0", "R1", "R2"],
+            "nearest first on both sides"
+        );
+        assert_eq!(street.offset(street.me_at()), 0);
+        assert_eq!(street.offset(0), -3);
+        assert!(street.place(street.places()).is_none());
     }
 
     fn door(open: bool, online: bool) -> Door {
