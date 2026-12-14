@@ -1,0 +1,29 @@
+name: Self-test
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            mode: headless
+          - os: windows-latest
+            mode: window
+          - os: macos-latest
+            mode: window
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build
+      - name: A fake friend visits
+        shell: bash
+        run: scripts/selftest.sh target/debug/pokey ${{ matrix.mode }}
