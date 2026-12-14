@@ -574,11 +574,8 @@ pub fn cursor_sprite(color: Color) -> Vec<u8> {
 /// of the frame) drawn at full size on top.
 pub fn screen_sprite(frame: &Image, cursor: (f32, f32), arrow: Color, w: i32, h: i32) -> Vec<u8> {
     let (w, h) = (w.max(1), h.max(1));
-    let mut pixels = vec![0u8; (w * h * 4) as usize];
     // Opaque black everywhere first: the bars around a frame of another shape.
-    for px in pixels.chunks_exact_mut(4) {
-        px[3] = 255;
-    }
+    let mut pixels = [0u8, 0, 0, 255].repeat((w * h) as usize);
     let (fw0, fh0) = (frame.width.max(1) as f64, frame.height.max(1) as f64);
     if frame.width == 0
         || frame.height == 0
