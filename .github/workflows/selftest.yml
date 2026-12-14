@@ -42,10 +42,18 @@ jobs:
           set -eux
           export POKEY_FILE="$PWD/target/debug/pokey"
           export POKEY_APP_DIR="$RUNNER_TEMP/apps" POKEY_INSTALL_DIR="$RUNNER_TEMP/bin"
-          # Nobody is here to type the password macOS asks for when trusting
-          # the certificate: let this runner's user change trust settings.
-          security authorizationdb read com.apple.trust-settings.user || true
-          sudo security authorizationdb write com.apple.trust-settings.user allow
+          # The first install makes the certificate, then macOS asks for a
+          # password to trust it, in a window nobody here can answer: it
+          # gives up and signs ad hoc.
+          export POKEY_TRUST_WAIT=10
+          sh install.sh
+          # Do what typing the password does, with admin rights instead.
+          keychain="$HOME/Library/Keychains/pokey-signing.keychain-db"
+          security find-certificate -c "Pokey Local Signing" -p "$keychain" > "$RUNNER_TEMP/pokey-cert.pem"
+          sudo security authorizationdb write com.apple.trust-settings.admin allow
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/pokey-cert.pem"
+          security find-identity -v -p codesigning "$keychain"
+          # Now trusted: the next installs sign with it and never ask.
           sh install.sh
           sh install.sh
           app="$POKEY_APP_DIR/Pokey.app"

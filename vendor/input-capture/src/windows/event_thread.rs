@@ -20,7 +20,8 @@ use windows::Win32::System::Threading::{
 use windows::core::{PCWSTR, w};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
+    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
     HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
     PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
@@ -146,6 +147,8 @@ thread_local! {
     static HOOKS: Cell<Option<(HHOOK, HHOOK)>> = const { Cell::new(None) };
     /// Pokey: a key was captured since the cursor last crossed
     static KEY_CAPTURED: Cell<bool> = const { Cell::new(false) };
+    /// Pokey: keyboard hook calls logged since the cursor last crossed
+    static KEY_CALLS_LOGGED: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Pokey: puts the low-level hooks in, replacing any already there.
@@ -314,7 +317,13 @@ fn start_routine(
             /* messages sent via PostThreadMessage */
             match msg.wParam.0 {
                 x if x == RequestType::Exit as usize => break,
-                x if x == RequestType::Rehook as usize => install_hooks(),
+                x if x == RequestType::Rehook as usize => {
+                    install_hooks();
+                    log::debug!(
+                        "input hooks put in again for the visit: {}",
+                        if HOOKS.get().is_some() { "ok" } else { "none" }
+                    );
+                }
                 x if x == RequestType::Release as usize => {
                     ACTIVE_CLIENT.take();
                 }
@@ -390,6 +399,20 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
 
     /* Pokey: fresh hooks for the visit, once this event is answered */
     KEY_CAPTURED.set(false);
+    KEY_CALLS_LOGGED.set(0);
+    let foreground = unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        pid
+    };
+    log::debug!(
+        "crossing; the window in front is {}",
+        if foreground == std::process::id() {
+            "Pokey's own"
+        } else {
+            "another app's"
+        }
+    );
     unsafe {
         let _ = PostThreadMessageW(
             GetCurrentThreadId(),
@@ -430,6 +453,15 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 }
 
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    /* Pokey: say whether the hook is called at all (never which key) */
+    let logged = KEY_CALLS_LOGGED.get();
+    if logged < 3 {
+        KEY_CALLS_LOGGED.set(logged + 1);
+        log::debug!(
+            "keyboard hook called (capturing: {})",
+            ACTIVE_CLIENT.get().is_some()
+        );
+    }
     /* get active client if any */
     let Some(client) = ACTIVE_CLIENT.get() else {
         return CallNextHookEx(None, ncode, wparam, lparam);

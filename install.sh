@@ -124,7 +124,8 @@ CNF
 
 # codesign only signs with a certificate macOS trusts for code signing.
 # Trusting Pokey's (yours only, for code signing) takes your password once:
-# macOS asks in a window. Gives up after two minutes rather than hang.
+# macOS asks in a window. Gives up after two minutes (POKEY_TRUST_WAIT
+# seconds) rather than hang.
 trust_identity() {
     trusted() {
         security find-identity -v -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null |
@@ -135,7 +136,7 @@ trust_identity() {
     echo "macOS may ask for your password now: it's to trust the certificate that signs Pokey on this Mac."
     security add-trusted-cert -r trustRoot -p codeSign -k "$SIGN_KEYCHAIN" "$tmp/sign-cert.pem" >"$tmp/trust.log" 2>&1 &
     truster=$!
-    (sleep 120 && kill "$truster" 2>/dev/null) &
+    (sleep "${POKEY_TRUST_WAIT:-120}" && kill "$truster" 2>/dev/null) &
     watchdog=$!
     status=0
     wait "$truster" || status=$?
