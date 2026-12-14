@@ -76,13 +76,27 @@ if command -v pgrep >/dev/null 2>&1 && pgrep -x -u "$(id -u)" pokey >/dev/null 2
 fi
 
 SIGN_NAME="Pokey Local Signing"
-KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+# Pokey's own keychain, holding only that certificate. Its password sits in
+# a file only you can read, so signing (now and at every update) never
+# stops to ask.
+SIGN_KEYCHAIN="$HOME/Library/Keychains/pokey-signing.keychain-db"
+SIGN_PASS="$HOME/Library/Application Support/pokey/signing-keychain-password"
 
-# Makes a code-signing certificate for Pokey in the login keychain, once.
-# It never leaves this Mac and only signs Pokey.
+# Makes a code-signing certificate for Pokey, once. It never leaves this
+# Mac and only signs Pokey.
 make_identity() {
-    security find-certificate -c "$SIGN_NAME" "$KEYCHAIN" >/dev/null 2>&1 && return 0
+    if [ -f "$SIGN_KEYCHAIN" ] && [ -s "$SIGN_PASS" ] &&
+        security find-certificate -c "$SIGN_NAME" "$SIGN_KEYCHAIN" >/dev/null 2>&1; then
+        return 0
+    fi
     [ -x /usr/bin/openssl ] || return 1
+    rm -f "$SIGN_KEYCHAIN"
+    mkdir -p "$(dirname "$SIGN_PASS")"
+    (umask 077 && /usr/bin/openssl rand -hex 24 >"$SIGN_PASS") || return 1
+    pass="$(cat "$SIGN_PASS")"
+    security create-keychain -p "$pass" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || return 1
+    security set-keychain-settings "$SIGN_KEYCHAIN" >/dev/null 2>&1 || true
+    security unlock-keychain -p "$pass" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || return 1
     d="$tmp/sign"
     mkdir -p "$d"
     cat >"$d/cert.cnf" <<CNF
@@ -99,25 +113,27 @@ extendedKeyUsage = critical,codeSigning
 CNF
     /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -config "$d/cert.cnf" \
         -keyout "$d/key.pem" -out "$d/cert.pem" >/dev/null 2>&1 || return 1
-    pass="pokey-$$-$(date +%s)"
     /usr/bin/openssl pkcs12 -export -inkey "$d/key.pem" -in "$d/cert.pem" -name "$SIGN_NAME" \
         -passout "pass:$pass" -out "$d/id.p12" >/dev/null 2>&1 || return 1
-    security import "$d/id.p12" -k "$KEYCHAIN" -P "$pass" -T /usr/bin/codesign >/dev/null 2>&1 || return 1
+    security import "$d/id.p12" -k "$SIGN_KEYCHAIN" -P "$pass" -T /usr/bin/codesign >/dev/null 2>&1 || return 1
     rm -f "$d/key.pem" "$d/id.p12"
-    echo "Made a \"$SIGN_NAME\" certificate in your login keychain (if macOS asks, allow codesign to use it: Always Allow)."
+    # Let codesign use the key without asking.
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || return 1
+    echo "Made a \"$SIGN_NAME\" certificate for Pokey on this Mac."
 }
 
-# Signs the app with the identity named $1, giving up after a minute (a
-# keychain prompt nobody answers must not hang the install).
+# Signs the app with that certificate, giving up after a minute rather than
+# hanging the install.
 sign_app() {
-    codesign --force --sign "$1" "$2" >/dev/null 2>&1 &
+    security unlock-keychain -p "$(cat "$SIGN_PASS")" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || return 1
+    codesign --force --keychain "$SIGN_KEYCHAIN" --sign "$SIGN_NAME" "$1" >/dev/null 2>&1 &
     signer=$!
     (sleep 60 && kill "$signer" 2>/dev/null) &
     watchdog=$!
     status=0
     wait "$signer" || status=$?
     kill "$watchdog" 2>/dev/null || true
-    [ "$status" -eq 0 ] && codesign --verify "$2" >/dev/null 2>&1
+    [ "$status" -eq 0 ] && codesign --verify "$1" >/dev/null 2>&1
 }
 
 if [ "$os" = macos ]; then
@@ -160,7 +176,7 @@ PLIST
     # macOS knows every later version as the same Pokey and keeps what you
     # allowed it. Without one, sign "ad hoc" (permissions may need allowing
     # again after updates).
-    if make_identity && sign_app "$SIGN_NAME" "$APP"; then
+    if make_identity && sign_app "$APP"; then
         echo "Signed Pokey with this Mac's \"$SIGN_NAME\" certificate."
     else
         codesign --force --sign - "$APP" >/dev/null 2>&1 || true

@@ -48,6 +48,6 @@ jobs:
           codesign --verify "$app"
           codesign -dvv "$app" 2>&1 | tee "$RUNNER_TEMP/sign.txt"
           grep -q "Authority=Pokey Local Signing" "$RUNNER_TEMP/sign.txt"
-          count=$(security find-certificate -a -c "Pokey Local Signing" | grep -c '"labl"')
+          count=$(security find-certificate -a -c "Pokey Local Signing" "$HOME/Library/Keychains/pokey-signing.keychain-db" | grep -c '"labl"')
           test "$count" = 1
           pkill -x pokey || true

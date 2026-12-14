@@ -215,10 +215,28 @@ fn resign_app(exe: &Path) {
     else {
         return;
     };
+    // The installer's own keychain for Pokey's certificate, and its password.
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let keychain = home.join("Library/Keychains/pokey-signing.keychain-db");
+    let password = std::fs::read_to_string(
+        home.join("Library/Application Support/pokey/signing-keychain-password"),
+    )
+    .map(|p| p.trim().to_owned());
+    if let Ok(password) = &password {
+        let _ = Command::new("security")
+            .args(["unlock-keychain", "-p", password])
+            .arg(&keychain)
+            .output();
+    }
     // A keychain prompt nobody answers must not hold the update up.
     let sign = |identity: &str| {
-        let Ok(mut child) = Command::new("codesign")
-            .args(["--force", "--sign", identity])
+        let mut codesign = Command::new("codesign");
+        codesign.arg("--force");
+        if identity != "-" {
+            codesign.arg("--keychain").arg(&keychain);
+        }
+        let Ok(mut child) = codesign
+            .args(["--sign", identity])
             .arg(app)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -241,7 +259,7 @@ fn resign_app(exe: &Path) {
             }
         }
     };
-    if sign("Pokey Local Signing") {
+    if password.is_ok() && sign("Pokey Local Signing") {
         return;
     }
     tracing::warn!("no Pokey certificate to sign with: macOS may ask for permissions again");
