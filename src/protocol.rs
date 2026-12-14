@@ -13,7 +13,7 @@ use crate::config::{Color, Edge, Profile};
 pub const ALPN: &[u8] = b"pokey/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 1 << 20;
@@ -40,6 +40,9 @@ pub enum Message {
     /// Visitor → owner: my cursor crossed onto your screen, at fraction
     /// `along` (0..1) of your edge that leads to me.
     Enter { along: f64 },
+    /// Visitor → owner: send me your whole screen, big enough to fill mine
+    /// (`full`), or small for the bubble.
+    View { full: bool },
     /// Visitor → owner: input to apply on your computer.
     Input(Input),
     /// Visitor → owner: I went home (eject key).
@@ -323,6 +326,7 @@ mod tests {
             },
             Message::Edge { edge: Edge::Top },
             Message::Enter { along: 0.25 },
+            Message::View { full: true },
             Message::Input(Input::Motion { dx: 1.5, dy: -2.0 }),
             Message::Input(Input::Key {
                 key: 16,

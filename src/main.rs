@@ -514,7 +514,7 @@ fn run_window(runtime: &Runtime, start: Start, hidden: bool) -> Result<()> {
 
     let _ = commands.send(Command::Quit);
     let stopped = runtime
-        .block_on(tokio::time::timeout(Duration::from_secs(5), task))
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), task).await })
         .context("Pokey took too long to stop")?;
     stopped??;
     shown.context("the window failed")?;

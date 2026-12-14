@@ -60,7 +60,7 @@ impl Streamer {
     /// `screen` is created on the streaming thread, when the first visitor
     /// arrives.
     pub fn spawn(
-        screen: impl FnOnce() -> Result<Box<dyn Screen>> + Send + 'static,
+        screen: impl Fn() -> Result<Box<dyn Screen>> + Send + 'static,
         out: Outbox,
     ) -> Streamer {
         let (target, target_rx) = watch::channel(None);
@@ -90,14 +90,20 @@ impl Streamer {
     }
 }
 
+/// After this many failed grabs in a row, the grabber is made again.
+const GRAB_FAILURES: u32 = 10;
+/// Wait this long before making a grabber again after that failed.
+const GRABBER_RETRY: Duration = Duration::from_secs(3);
+
 fn stream(
-    screen: impl FnOnce() -> Result<Box<dyn Screen>>,
+    make_screen: impl Fn() -> Result<Box<dyn Screen>>,
     target: watch::Receiver<Option<Target>>,
     in_flight: Arc<AtomicUsize>,
     out: Outbox,
 ) {
-    let mut screen = Some(screen);
     let mut grabber: Option<Box<dyn Screen>> = None;
+    let mut not_before = Instant::now();
+    let mut failures = 0u32;
     let mut last_frame: Option<(u64, Rect)> = None;
     let period = Duration::from_millis(1000 / FPS);
     let mut last_sent = Instant::now();
@@ -114,32 +120,63 @@ fn stream(
         match current {
             None => last_frame = None,
             Some(target) if in_flight.load(Ordering::Relaxed) < IN_FLIGHT => {
-                if grabber.is_none() {
-                    let Some(make) = screen.take() else { return };
-                    match make() {
+                if grabber.is_none() && Instant::now() >= not_before {
+                    match make_screen() {
                         Ok(made) => grabber = Some(made),
                         Err(e) => {
                             warn!("cannot capture the screen for the bubble: {e:#}");
-                            return;
+                            crate::problems::set(crate::problems::Area::Screen, screen_problem(&e));
+                            not_before = Instant::now() + GRABBER_RETRY;
                         }
                     }
                 }
-                let screen = grabber.as_mut().expect("created above");
+                let Some(screen) = grabber.as_mut() else {
+                    std::thread::sleep(period);
+                    continue;
+                };
                 match frame(screen.as_mut(), target, &mut last_frame) {
                     Ok(Some(message)) => {
+                        failures = 0;
+                        crate::problems::clear(crate::problems::Area::Screen);
                         in_flight.fetch_add(1, Ordering::Relaxed);
                         last_sent = Instant::now();
                         if out.blocking_send((target.to, message)).is_err() {
                             return;
                         }
                     }
-                    Ok(None) => {}
-                    Err(e) => debug!("bubble frame skipped: {e:#}"),
+                    Ok(None) => {
+                        failures = 0;
+                        crate::problems::clear(crate::problems::Area::Screen);
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        debug!("bubble frame skipped: {e:#}");
+                        if failures >= GRAB_FAILURES {
+                            warn!("screen capture keeps failing, starting it again: {e:#}");
+                            crate::problems::set(crate::problems::Area::Screen, screen_problem(&e));
+                            grabber = None;
+                            failures = 0;
+                            not_before = Instant::now() + GRABBER_RETRY;
+                        }
+                    }
                 }
             }
             Some(_) => {} // waiting for acknowledgements
         }
         std::thread::sleep(period.saturating_sub(started.elapsed()));
+    }
+}
+
+/// Why a visitor can't see this screen, for the window.
+fn screen_problem(e: &anyhow::Error) -> String {
+    if cfg!(target_os = "macos") {
+        format!(
+            "macOS won't let Pokey capture your screen. In System Settings, Privacy & \
+             Security, Screen Recording, turn Pokey off and on again. Pokey keeps \
+             trying. ({e})"
+        )
+    } else {
+        format!("Pokey can't capture your screen. It keeps trying. ({e})")
     }
 }
 

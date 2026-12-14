@@ -1049,6 +1049,15 @@ impl Ui {
             );
             notices.push(notice(ask));
         }
+        for (area, why) in &self.state.problems {
+            notices.push(notice(
+                column![
+                    text(area.title()).size(16).font(BOLD).color(red_ink()),
+                    text(why.as_str()).size(13),
+                ]
+                .spacing(6),
+            ));
+        }
         let connected = |edge: Edge| self.state.friend_on(edge).filter(|f| f.connected);
 
         if let Some(path) = &self.dropped {

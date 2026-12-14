@@ -173,7 +173,8 @@ pub async fn run(
     let mut capture: Option<InputCapture> = None;
     let mut armed: Vec<Edge> = Vec::new();
     let mut armed_at = std::time::Instant::now();
-    let mut failed = false;
+    // Capture broke or couldn't start: try again then.
+    let mut retry_at: Option<tokio::time::Instant> = None;
     // Where my cursor is visiting now.
     let mut visiting: Option<Edge> = None;
     // After a flick, that edge stays closed until then.
@@ -206,12 +207,16 @@ pub async fn run(
                 .filter(|e| !armed.contains(e))
                 .copied()
                 .collect();
-            if !new.is_empty() && capture.is_none() && !failed {
+            if !new.is_empty() && capture.is_none() && retry_at.is_none() {
                 match create_capture().await {
-                    Ok(c) => capture = Some(c),
+                    Ok(c) => {
+                        capture = Some(c);
+                        crate::problems::clear(crate::problems::Area::Crossing);
+                    }
                     Err(e) => {
                         warn!("cannot capture the cursor, so you can't visit: {e:#}");
-                        failed = true;
+                        crate::problems::set(crate::problems::Area::Crossing, capture_problem(&e));
+                        retry_at = Some(tokio::time::Instant::now() + CAPTURE_RETRY);
                     }
                 }
             }
@@ -223,7 +228,14 @@ pub async fn run(
                             armed.push(edge);
                             armed_at = std::time::Instant::now();
                         }
-                        Err(e) => warn!("could not watch the {edge} edge: {e}"),
+                        Err(e) => {
+                            warn!("could not watch the {edge} edge: {e}");
+                            crate::problems::set(
+                                crate::problems::Area::Crossing,
+                                format!("Pokey can't watch your {edge} screen edge: {e}"),
+                            );
+                            retry_at = Some(tokio::time::Instant::now() + CAPTURE_RETRY);
+                        }
                     }
                 }
             }
@@ -248,10 +260,28 @@ pub async fn run(
             }
         };
 
+        let retry = async {
+            match retry_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+
         tokio::select! {
             changed = permit.changed() => {
                 if changed.is_err() {
                     break;
+                }
+            }
+            () = retry => {
+                retry_at = None;
+                if capture.is_some() {
+                    // An edge failed to arm: start over from scratch.
+                    release(&mut capture, &guest).await;
+                    if let Some(mut c) = capture.take() {
+                        let _ = c.terminate().await;
+                    }
+                    armed.clear();
                 }
             }
             () = cooled_down => {
@@ -288,7 +318,7 @@ pub async fn run(
                     warn!("cursor capture stopped");
                     capture = None;
                     armed.clear();
-                    failed = true;
+                    retry_at = Some(tokio::time::Instant::now() + CAPTURE_RETRY);
                     visiting = None;
                     guest.set_visiting(false);
                 }
@@ -296,7 +326,7 @@ pub async fn run(
                     warn!("cursor capture failed: {e}");
                     capture = None;
                     armed.clear();
-                    failed = true;
+                    retry_at = Some(tokio::time::Instant::now() + CAPTURE_RETRY);
                     visiting = None;
                     guest.set_visiting(false);
                 }
@@ -362,6 +392,22 @@ pub async fn run(
     }
     if let Some(mut c) = capture {
         let _ = c.terminate().await;
+    }
+}
+
+/// How long to wait before trying cursor capture again after it failed.
+const CAPTURE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why crossing doesn't work, for the window.
+fn capture_problem(e: &anyhow::Error) -> String {
+    if cfg!(target_os = "macos") {
+        format!(
+            "macOS won't let Pokey follow your cursor. In System Settings, Privacy & \
+             Security, turn Pokey off and on again under Accessibility and Input \
+             Monitoring. Pokey keeps trying. ({e})"
+        )
+    } else {
+        format!("Pokey can't follow your cursor to the screen edge. It keeps trying. ({e})")
     }
 }
 

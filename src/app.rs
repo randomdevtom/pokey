@@ -67,6 +67,8 @@ pub struct AppState {
     pub passing: usize,
     /// Files offered to me, on their way, and just done.
     pub files: FilesState,
+    /// What doesn't work right now, in plain words.
+    pub problems: crate::problems::Problems,
 }
 
 impl AppState {
@@ -473,9 +475,16 @@ pub async fn run(
     let (visitor_here_tx, mut visitor_here) = watch::channel(false);
     let (visiting_tx, mut visiting_now) = watch::channel(false);
     let (flicked_tx, mut flicked) = watch::channel(false);
+    let mut problems = crate::problems::subscribe();
     let overlay = if visiting.overlay {
         Overlay::spawn()
-            .inspect_err(|e| warn!("cannot draw your friend's cursor: {e:#}"))
+            .inspect_err(|e| {
+                warn!("cannot draw your friend's cursor: {e:#}");
+                crate::problems::set(
+                    crate::problems::Area::Overlay,
+                    format!("Pokey can't draw on your screen, so you won't see visitors or their screen: {e:#}"),
+                );
+            })
             .ok()
     } else {
         None
@@ -573,9 +582,13 @@ pub async fn run(
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build();
+                    // The macOS capture spawns local tasks: it needs a
+                    // LocalSet around it, or it panics on start.
                     match runtime {
-                        Ok(runtime) => runtime
-                            .block_on(guest::run(guest, permit_rx, guest_rx).instrument(span)),
+                        Ok(runtime) => tokio::task::LocalSet::new().block_on(
+                            &runtime,
+                            guest::run(guest, permit_rx, guest_rx).instrument(span),
+                        ),
                         Err(e) => warn!("cannot start cursor capture: {e}"),
                     }
                     let _ = guest_done_tx.send(());
@@ -661,6 +674,7 @@ pub async fn run(
             borrowed: borrowed.count(),
             passing: borrowed.passed.len() + usize::from(relaying.borrow().is_some()),
             files: files_state.borrow().clone(),
+            problems: problems.borrow_and_update().clone(),
         });
         // Each neighbor hears who sits past me on the other side.
         let my_id = *links.endpoint.id().as_bytes();
@@ -892,6 +906,7 @@ pub async fn run(
             Ok(()) = visiting_now.changed() => {}
             Ok(()) = relaying.changed() => {}
             Ok(()) = flicked.changed() => {}
+            Ok(()) = problems.changed() => {}
             Ok(()) = lending_now.changed() => {}
             Ok(()) = files_state.changed() => {}
             () = borrowed.tick() => {}

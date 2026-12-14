@@ -6,7 +6,7 @@
 set -u
 BIN="$1"; MODE="${2:-window}"
 LOG="$(mktemp -d)/selftest.log"
-export RUST_LOG=pokey=debug,info
+export RUST_LOG=pokey=debug,info NO_COLOR=1 RUST_BACKTRACE=1
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) export POKEY_SOCKET='\\.\pipe\pokey-selftest' ;;
   *) export POKEY_SOCKET="$(mktemp -d)/pokey.sock" ;;
@@ -25,6 +25,8 @@ alive=yes
 kill -0 "$P" 2>/dev/null || alive=no
 kill "$P" 2>/dev/null; wait "$P" 2>/dev/null
 
+# Plain text: no color codes in the way of the checks.
+perl -pi -e 's/\e\[[0-9;]*m//g' "$LOG"
 echo "----- log -----"; cat "$LOG"; echo "---------------"
 visit=$(grep -a "fake friend saw your screen in their bubble" "$LOG" | tail -1)
 frames=$(echo "$visit" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')

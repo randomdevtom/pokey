@@ -100,6 +100,8 @@ struct Visit {
     gun: bool,
     /// Whether the gun (not the arrow) is on screen.
     showing_gun: bool,
+    /// The visitor wants my whole screen at full size, not the bubble.
+    full: bool,
 }
 
 pub struct Host {
@@ -129,6 +131,7 @@ struct Relay {
     to: Edge,
     who: Visitor,
     gun: bool,
+    full: bool,
     /// Where along `to` they crossed (where to put them if they are turned
     /// back), updated by `Returning`.
     along: f64,
@@ -297,10 +300,17 @@ impl Host {
         }
         match message {
             Message::Input(input) => {
-                if self.visit.is_some()
-                    && let Err(e) = self.on_input(input).await
-                {
-                    warn!("could not apply the visitor's input: {e:#}");
+                if self.visit.is_some() {
+                    match self.on_input(input).await {
+                        Ok(()) => crate::problems::clear(crate::problems::Area::Clicks),
+                        Err(e) => {
+                            warn!("could not apply the visitor's input: {e:#}");
+                            crate::problems::set(
+                                crate::problems::Area::Clicks,
+                                format!("Pokey couldn't click or type for your visitor: {e:#}"),
+                            );
+                        }
+                    }
                 }
             }
             Message::Leave => {
@@ -324,6 +334,13 @@ impl Host {
                     debug!(on, "visitor's gun");
                     visit.gun = on;
                     self.draw_pointer(false);
+                }
+            }
+            Message::View { full } => {
+                if let Some(visit) = self.visit.as_mut() {
+                    debug!(full, "visitor's view");
+                    visit.full = full;
+                    self.follow();
                 }
             }
             other => debug!("host ignores {other:?}"),
@@ -367,11 +384,12 @@ impl Host {
         };
         let who = settings.visitor(from);
         info!("{} is visiting", who.name);
-        self.begin_visit(from, from, along, who, false, bounds);
+        self.begin_visit(from, from, along, who, false, false, bounds);
     }
 
     /// Puts a visitor on my screen: replies go to `from`, and they appear
     /// at `along` on the `entered` edge.
+    #[allow(clippy::too_many_arguments)]
     fn begin_visit(
         &mut self,
         from: Edge,
@@ -379,6 +397,7 @@ impl Host {
         along: f64,
         who: Visitor,
         gun: bool,
+        full: bool,
         bounds: Rect,
     ) {
         let pos = bounds.point_on(entered, along);
@@ -397,6 +416,7 @@ impl Host {
             last_warp: now,
             gun,
             showing_gun: false,
+            full,
         });
         self.draw_pointer(true);
         self.visitor_here.send_replace(true);
@@ -421,6 +441,11 @@ impl Host {
                 }
                 Message::Gun { on } => {
                     relay.gun = on;
+                    let to = relay.to;
+                    let _ = self.out.send((to, message)).await;
+                }
+                Message::View { full } => {
+                    relay.full = full;
                     let to = relay.to;
                     let _ = self.out.send((to, message)).await;
                 }
@@ -468,7 +493,7 @@ impl Host {
         let Some(visit) = self.visit.as_ref() else {
             return;
         };
-        let (from, who, gun) = (visit.from, visit.who.clone(), visit.gun);
+        let (from, who, gun, full) = (visit.from, visit.who.clone(), visit.gun, visit.full);
         info!(%to, "{} walks on to the next screen", who.name);
         self.finish_visit(true).await;
         let _ = self.out.send((to, Message::Enter { along })).await;
@@ -485,11 +510,15 @@ impl Host {
         if gun {
             let _ = self.out.send((to, Message::Gun { on: true })).await;
         }
+        if full {
+            let _ = self.out.send((to, Message::View { full: true })).await;
+        }
         self.relay = Some(Relay {
             from,
             to,
             who,
             gun,
+            full,
             along,
         });
         self.relaying.send_replace(Some(to));
@@ -530,6 +559,7 @@ impl Host {
             relay.along,
             relay.who,
             relay.gun,
+            relay.full,
             bounds,
         );
     }
