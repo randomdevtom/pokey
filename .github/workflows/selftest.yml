@@ -23,7 +23,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build
+        run: cargo build --bins --examples
       - name: A fake friend visits
         shell: bash
         run: scripts/selftest.sh target/debug/pokey ${{ matrix.mode }}

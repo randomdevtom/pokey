@@ -174,12 +174,14 @@ impl Guest {
             let pixels = super::overlay::screen_sprite(&frame, cursor, colors.me, w, h);
             overlay.hide_bubble();
             overlay.show_screen(monitor.x, monitor.y, w, h, pixels);
+            debug!(w, h, "showed your neighbor's whole screen");
         } else {
             let (x, y) = bubble_position(bounds, edge, along);
             let pixels =
                 super::overlay::bubble_sprite(&frame, cursor, colors.neighbor(edge), colors.me);
             overlay.hide_screen();
             overlay.show_bubble(x, y, pixels);
+            debug!("showed your neighbor's screen in the bubble");
         }
     }
 }
@@ -351,6 +353,7 @@ pub async fn run(
                 }
                 Some((from, GuestEvent::Shot)) => {
                     if visiting == Some(from) {
+                        debug!("your shot landed");
                         crate::sound::bang();
                     }
                 }
