@@ -123,17 +123,27 @@ CNF
 }
 
 # Signs the app with that certificate, giving up after a minute rather than
-# hanging the install.
+# hanging the install. By name first; a certificate macOS doesn't trust may
+# only be found by its SHA-1 hash.
 sign_app() {
     security unlock-keychain -p "$(cat "$SIGN_PASS")" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || return 1
-    codesign --force --keychain "$SIGN_KEYCHAIN" --sign "$SIGN_NAME" "$1" >/dev/null 2>&1 &
-    signer=$!
-    (sleep 60 && kill "$signer" 2>/dev/null) &
-    watchdog=$!
-    status=0
-    wait "$signer" || status=$?
-    kill "$watchdog" 2>/dev/null || true
-    [ "$status" -eq 0 ] && codesign --verify "$1" >/dev/null 2>&1
+    hash="$(security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null |
+        awk -v name="\"$SIGN_NAME\"" 'index($0, name) { print $2; exit }')"
+    for identity in "$SIGN_NAME" $hash; do
+        codesign --force --keychain "$SIGN_KEYCHAIN" --sign "$identity" "$1" >"$tmp/codesign.log" 2>&1 &
+        signer=$!
+        (sleep 60 && kill "$signer" 2>/dev/null) &
+        watchdog=$!
+        status=0
+        wait "$signer" || status=$?
+        kill "$watchdog" 2>/dev/null || true
+        wait "$watchdog" 2>/dev/null || true
+        if [ "$status" -eq 0 ] && codesign --verify "$1" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    echo "Could not sign with \"$SIGN_NAME\": $(tail -n 1 "$tmp/codesign.log" 2>/dev/null)" >&2
+    return 1
 }
 
 if [ "$os" = macos ]; then

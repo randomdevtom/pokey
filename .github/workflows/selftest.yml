@@ -45,6 +45,7 @@ jobs:
           sh install.sh
           sh install.sh
           app="$POKEY_APP_DIR/Pokey.app"
+          security find-identity -p codesigning "$HOME/Library/Keychains/pokey-signing.keychain-db" || true
           codesign --verify "$app"
           codesign -dvv "$app" 2>&1 | tee "$RUNNER_TEMP/sign.txt"
           grep -q "Authority=Pokey Local Signing" "$RUNNER_TEMP/sign.txt"
