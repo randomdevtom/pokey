@@ -43,7 +43,7 @@ After that, Pokey **updates itself**: it checks for a new release when it starts
 
 Pokey is in early development. Today you can pair, open your doors, move your cursor onto your friend's screen (with a bubble showing what's there), click and type there, flick a visitor out with `Ctrl+Alt+Q`, pull a gun with `Ctrl+Alt+G`, and lend a window with `Ctrl+Alt+S`.
 
-Lending a window works from Hyprland; on Windows you can receive lent windows but not lend yet. Windows can only be lent while both doors are open.
+Lending a window works from Hyprland and Windows (there the window waits off-screen while it's away). Windows can only be lent while both doors are open.
 
 Cursor sharing works on Hyprland, Sway, Windows and macOS. On Sway, Pokey can't tell where your pointer is, so a crossing starts from the middle of the edge and the gun at home isn't there. On other Linux desktops (GNOME, KDE, X11) Pokey still pairs and connects, but nothing crosses yet.
 
@@ -78,7 +78,7 @@ The connection is peer-to-peer and end-to-end encrypted.
 - While you visit, a preview **bubble** on your own screen shows your friend's whole screen, shrunk, with your cursor on it.
 - Keep going past their far edge and you walk on to *their* neighbor (if that door is open too). The bubble follows you.
 - Or click **Go to their screen** (on their card, or in the Friends tab), or run `pokey go left`: Pokey takes your pointer across for you.
-- Press `Ctrl+Alt+Q` to snap your cursor back to your own computer.
+- Press `Ctrl+Alt+Q`, or `Esc` three times quickly, to snap your cursor back to your own computer. If your friend's computer stops answering, your cursor comes home by itself after a few seconds.
 - Turn on **Whole screen** and their screen fills yours instead of the bubble: H.264 video at its own size (up to 1920×1080, up to 60 fps if the owner's computer keeps up).
 
 ### Act on the other computer
@@ -154,7 +154,8 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [x] File sharing, passed down the row
 - [x] Start at login, desktop notifications for file offers
 - [x] macOS build, installer and app (needs testing on a real Mac)
-- [ ] Lending windows from Windows and macOS
+- [x] Lending windows from Windows
+- [ ] Lending windows from macOS
 - [x] Tray icon on Windows, menu bar icon on macOS
 - [x] Drag a window off the screen to lend it (Hyprland)
 - [x] Friends list and parties
