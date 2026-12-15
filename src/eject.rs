@@ -255,7 +255,11 @@ mod platform {
         // A Pokey on its own socket (tests, a second Pokey) leaves the keys
         // to the main one: binding them would point them at itself, and
         // unbinding on quit would leave the main one without them.
-        let bound = std::env::var_os("POKEY_SOCKET").is_none() && bind_hyprland_key();
+        let main = std::env::var_os("POKEY_SOCKET").is_none();
+        if main {
+            crate::visit::range::clean_up();
+        }
+        let bound = main && bind_hyprland_key();
         #[cfg(target_os = "macos")]
         if std::env::var_os("POKEY_SOCKET").is_none() {
             macos::register(keys);

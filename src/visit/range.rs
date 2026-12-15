@@ -28,6 +28,13 @@ impl Range {
 
 type Trigger = Box<dyn Fn(bool) + Send + Sync>;
 
+/// Gives the left button back if a Pokey that crashed with its gun out
+/// left it bound (Hyprland). Run at start.
+pub fn clean_up() {
+    #[cfg(target_os = "linux")]
+    platform::clean_up();
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use anyhow::{Context, Result};
@@ -60,6 +67,21 @@ mod platform {
                 }
             }
             Ok(Inner)
+        }
+    }
+
+    pub fn clean_up() {
+        let Ok(hyprland) = Hyprland::connect() else {
+            return;
+        };
+        let left = hyprland.json("j/binds").is_ok_and(|binds| {
+            binds
+                .as_array()
+                .is_some_and(|b| b.iter().any(|b| b["description"] == DESCRIPTION))
+        });
+        if left {
+            tracing::info!("giving the left button back (Pokey stopped with its gun out)");
+            unbind(&hyprland);
         }
     }
 
