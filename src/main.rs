@@ -42,6 +42,10 @@ struct Cli {
     #[arg(long)]
     headless: bool,
 
+    /// Stay attached to the terminal instead of running in the background.
+    #[arg(long)]
+    foreground: bool,
+
     /// Wait for a Pokey that is quitting (used when restarting after an update).
     #[arg(long, hide = true)]
     replace: bool,
@@ -137,11 +141,38 @@ struct ProfileArgs {
     color: Option<Color>,
 }
 
+/// Started from a terminal: runs Pokey again in the background, out of the
+/// terminal's reach (closing it or Ctrl+C leaves Pokey running), and
+/// returns true. False when there's no terminal to leave.
+#[cfg(unix)]
+fn detach() -> Result<bool> {
+    use std::{io::IsTerminal, os::unix::process::CommandExt, process::Stdio};
+    if !std::io::stdin().is_terminal() && !std::io::stdout().is_terminal() {
+        return Ok(false);
+    }
+    let exe = std::env::current_exe()?;
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    args.push("--foreground".into());
+    std::process::Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    println!("Pokey is running in the background (look for it in your tray).");
+    Ok(true)
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     attach_parent_console();
 
     let cli = Cli::parse();
+    #[cfg(unix)]
+    if cli.command.is_none() && !cli.headless && !cli.foreground && detach()? {
+        return Ok(());
+    }
     init_logging(cli.command.is_none(), cli.fake_friend);
     log_panics();
     let runtime = Runtime::new()?;

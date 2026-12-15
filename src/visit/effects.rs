@@ -41,8 +41,6 @@ struct GunLook {
 
 /// A request to shake the screen around a hit.
 struct JoltJob {
-    x: f64,
-    y: f64,
     monitor: Rect,
     strong: bool,
 }
@@ -147,12 +145,7 @@ impl Effects {
         if let Some(monitor) = jolt
             && (strong || round.is_multiple_of(3))
         {
-            let job = JoltJob {
-                x,
-                y,
-                monitor,
-                strong,
-            };
+            let job = JoltJob { monitor, strong };
             let sender = self.jolt.get_or_insert_with(|| start_jolt(overlay.clone()));
             if let Err(std_mpsc::SendError(job)) = sender.send(job) {
                 // The thread is gone: start a new one.
@@ -292,7 +285,8 @@ fn start_jolt(overlay: Overlay) -> std_mpsc::Sender<JoltJob> {
                         }
                     }
                 }
-                let rect = jolt_rect(job.x, job.y, job.monitor);
+                // The whole monitor shakes.
+                let rect = job.monitor;
                 let image = match grabber.as_mut().expect("just made").grab(rect) {
                     Ok(image) => image,
                     Err(e) => {
@@ -302,12 +296,13 @@ fn start_jolt(overlay: Overlay) -> std_mpsc::Sender<JoltJob> {
                     }
                 };
                 let shakes: &[(i32, i32)] = if job.strong {
-                    &[(-9, 6), (8, -7), (-6, 4), (4, -3), (-2, 1)]
+                    &[(-14, 9), (12, -10), (-9, 6), (6, -4), (-3, 2)]
                 } else {
-                    &[(-3, 2), (3, -2)]
+                    &[(-6, 4), (5, -3), (-2, 1)]
                 };
+                let (w, h) = (image.width as i32, image.height as i32);
                 for &(dx, dy) in shakes {
-                    overlay.show_jolt(rect.x, rect.y, fx::jolt(&image, dx, dy));
+                    overlay.show_jolt(rect.x, rect.y, w, h, fx::jolt(&image, dx, dy));
                     std::thread::sleep(FRAME);
                 }
                 overlay.hide_jolt();
@@ -317,52 +312,4 @@ fn start_jolt(overlay: Overlay) -> std_mpsc::Sender<JoltJob> {
         debug!("no jolt thread: {e}");
     }
     tx
-}
-
-/// The part of the screen the jolt shakes: around the hit, inside its
-/// monitor.
-fn jolt_rect(x: f64, y: f64, monitor: Rect) -> Rect {
-    let w = f64::from(fx::JOLT_W).min(monitor.w).floor();
-    let h = f64::from(fx::JOLT_H).min(monitor.h).floor();
-    Rect {
-        x: (x - w / 2.0).clamp(monitor.x, monitor.right() - w).round(),
-        y: (y - h / 2.0).clamp(monitor.y, monitor.bottom() - h).round(),
-        w,
-        h,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_jolt_stays_on_its_monitor() {
-        let monitor = Rect {
-            x: 100.0,
-            y: 0.0,
-            w: 1920.0,
-            h: 1080.0,
-        };
-        let corner = jolt_rect(105.0, 3.0, monitor);
-        assert_eq!((corner.x, corner.y), (100.0, 0.0));
-        assert_eq!(
-            (corner.w, corner.h),
-            (f64::from(fx::JOLT_W), f64::from(fx::JOLT_H))
-        );
-        let far = jolt_rect(2019.0, 1079.0, monitor);
-        assert_eq!(far.x + far.w, 2020.0);
-        assert_eq!(far.y + far.h, 1080.0);
-        let tiny = jolt_rect(
-            10.0,
-            10.0,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 300.0,
-                h: 200.0,
-            },
-        );
-        assert_eq!((tiny.w, tiny.h), (300.0, 200.0));
-    }
 }

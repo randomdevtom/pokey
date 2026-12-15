@@ -464,7 +464,7 @@ mod tests {
         let mut screen = FakeScreen;
         let mut last = None;
         let Some(Message::Bubble { jpeg, cursor, .. }) =
-            frame(&mut screen, target(960.0, 540.0), &mut last).unwrap()
+            frame(&mut screen, target(960.0, 540.0), &mut last, &mut None).unwrap()
         else {
             panic!("expected a frame");
         };
@@ -474,13 +474,13 @@ mod tests {
         // 16:9 shrunk into 480x300 keeps its shape.
         assert_eq!((image.width, image.height), (480, 270));
         assert!(
-            frame(&mut screen, target(960.0, 540.0), &mut last)
+            frame(&mut screen, target(960.0, 540.0), &mut last, &mut None)
                 .unwrap()
                 .is_none(),
             "same picture, same place: no frame"
         );
         assert!(
-            frame(&mut screen, target(100.0, 540.0), &mut last)
+            frame(&mut screen, target(100.0, 540.0), &mut last, &mut None)
                 .unwrap()
                 .is_some(),
             "the visitor moved: a frame, so the arrow follows"

@@ -425,12 +425,6 @@ impl Host {
     /// The gun key at home: pistol, AK, put away. Only in battle (with a
     /// neighbor who has it on too), and only where there's a range.
     async fn cycle_gun(&mut self) {
-        if self.my_gun.is_none() && self.settings.borrow().battle.is_empty() {
-            info!(
-                "the gun at home is for battle mode: turn it on, with a neighbor who has it on too"
-            );
-            return;
-        }
         let next = Weapon::next(self.my_gun);
         if next.is_some() && self.range.is_none() {
             let triggers = self.triggers.0.clone();
@@ -697,10 +691,7 @@ impl Host {
                         let s = self.settings.borrow_and_update();
                         (s.door_open, s.blocked.clone(), !s.battle.is_empty())
                     };
-                    if !battle && self.my_gun.is_some() {
-                        info!("battle mode is off");
-                        self.set_my_gun(None);
-                    }
+            let _ = battle;
                     let relay_from = self.relay.as_ref().map(|r| r.from);
                     if (!door_open || relay_from.is_some_and(|e| blocked.contains(&e)))
                         && let Some(relay) = self.end_relay(true).await

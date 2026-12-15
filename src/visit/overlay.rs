@@ -44,6 +44,9 @@ enum Command {
     /// Shows `pixels` (premultiplied BGRA, `w`×`h`) with its top-left
     /// corner at `x`,`y`: the neighbor's whole screen over one of mine.
     ShowScreen {
+        /// [`SpriteKind::Screen`], or [`SpriteKind::Jolt`] shaking a
+        /// whole monitor.
+        sprite: SpriteKind,
         x: f64,
         y: f64,
         w: i32,
@@ -282,12 +285,15 @@ impl Overlay {
 
     /// Shows a frame of the jolt (a [`fx::jolt`] picture) with its top-left
     /// corner at `x`,`y`.
-    pub fn show_jolt(&self, x: f64, y: f64, pixels: Vec<u8>) {
-        self.send(Command::Show {
+    /// Shows the jolt: `pixels` (premultiplied BGRA, `w`×`h`) at `x`,`y`.
+    pub fn show_jolt(&self, x: f64, y: f64, w: i32, h: i32, pixels: Vec<u8>) {
+        self.send(Command::ShowScreen {
             sprite: SpriteKind::Jolt,
             x,
             y,
-            pixels: Some(Arc::new(pixels)),
+            w,
+            h,
+            pixels: Arc::new(pixels),
         });
     }
 
@@ -351,6 +357,7 @@ impl Overlay {
     /// with its top-left corner at `x`,`y`.
     pub fn show_screen(&self, x: f64, y: f64, w: i32, h: i32, pixels: Vec<u8>) {
         self.send(Command::ShowScreen {
+            sprite: SpriteKind::Screen,
             x,
             y,
             w,
@@ -1017,8 +1024,15 @@ mod linux {
                     self.sprites[index].at = None;
                     self.render(index);
                 }
-                Command::ShowScreen { x, y, w, h, pixels } => {
-                    let index = self.sprite(SpriteKind::Screen);
+                Command::ShowScreen {
+                    sprite,
+                    x,
+                    y,
+                    w,
+                    h,
+                    pixels,
+                } => {
+                    let index = self.sprite(sprite);
                     let sprite = &mut self.sprites[index];
                     sprite.dims = (w, h);
                     sprite.pixels = Some(pixels);
@@ -1456,10 +1470,15 @@ mod macos {
                     hide(window);
                 }
             }
-            Command::ShowScreen { x, y, w, h, pixels } => {
-                let window = windows
-                    .entry(SpriteKind::Screen)
-                    .or_insert_with(|| make(SpriteKind::Screen, mtm));
+            Command::ShowScreen {
+                sprite,
+                x,
+                y,
+                w,
+                h,
+                pixels,
+            } => {
+                let window = windows.entry(sprite).or_insert_with(|| make(sprite, mtm));
                 if window.size != (w, h) {
                     let size = NSSize::new(f64::from(w), f64::from(h));
                     window.window.setContentSize(size);
@@ -1698,8 +1717,15 @@ mod windows {
                         window.shown = false;
                     }
                 }
-                Command::ShowScreen { x, y, w, h, pixels } => {
-                    let Some(window) = windows.get_mut(&SpriteKind::Screen) else {
+                Command::ShowScreen {
+                    sprite,
+                    x,
+                    y,
+                    w,
+                    h,
+                    pixels,
+                } => {
+                    let Some(window) = windows.get_mut(&sprite) else {
                         return;
                     };
                     window.size = (w, h);

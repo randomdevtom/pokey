@@ -663,23 +663,23 @@ pub fn burst(weapon: Weapon, seed: u64, t: f64) -> Vec<u8> {
     canvas.bgra()
 }
 
-/// The jolt: `image` (the screen around a hit, [`JOLT_W`]×[`JOLT_H`] at
-/// most) moved by `dx`,`dy`, its edges fading into the real screen so it
-/// looks like the screen itself shook.
+/// The jolt: `image` (the whole monitor that was hit) moved by `dx`,`dy`,
+/// its edges fading into the real screen so it looks like the screen
+/// itself shook. Premultiplied BGRA, the image's size.
 pub fn jolt(image: &Image, dx: i32, dy: i32) -> Vec<u8> {
-    let (w, h) = (JOLT_W, JOLT_H);
-    let (iw, ih) = (image.width as i32, image.height as i32);
+    let (w, h) = (image.width as i32, image.height as i32);
     let mut pixels = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
+        let sy = (y - dy).clamp(0, h - 1);
         for x in 0..w {
-            if x >= iw || y >= ih {
-                pixels.extend_from_slice(&[0, 0, 0, 0]);
+            let sx = (x - dx).clamp(0, w - 1);
+            let i = ((sy * w + sx) * 3) as usize;
+            let edge = x.min(y).min(w - 1 - x).min(h - 1 - y);
+            if f64::from(edge) >= JOLT_FEATHER {
+                pixels.extend_from_slice(&[image.rgb[i + 2], image.rgb[i + 1], image.rgb[i], 255]);
                 continue;
             }
-            let (sx, sy) = ((x - dx).clamp(0, iw - 1), (y - dy).clamp(0, ih - 1));
-            let i = ((sy * iw + sx) * 3) as usize;
-            let edge = f64::from(x.min(y).min(iw - 1 - x).min(ih - 1 - y));
-            let t = (edge / JOLT_FEATHER).clamp(0.0, 1.0);
+            let t = (f64::from(edge) / JOLT_FEATHER).clamp(0.0, 1.0);
             let a = t * t * (3.0 - 2.0 * t);
             let byte = |v: u8| (f64::from(v) * a).round() as u8;
             pixels.extend_from_slice(&[
