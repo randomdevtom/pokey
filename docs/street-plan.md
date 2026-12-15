@@ -1,7 +1,27 @@
 # Plan: a street of any length
 
-Agreed with the user on 2026-12-15 (grilled, answers final). Build this
-next session; nothing of it exists yet.
+Agreed with the user on 2026-12-15 (grilled, answers final). Built on
+2026-12-15 (protocol 12): steps 1-8 below are done, as described in
+"What was built". Not yet tried on two real PCs.
+
+## What was built
+
+- Config: `Friend.edge` is now the side of my street (left or right
+  only), `Friend.place` how many doors out. `Config::place` moves a
+  friend, `tidy_street` moves old top/bottom seats onto the street.
+- Messages go to a `Peer` (from the friend's endpoint id), not an edge.
+- Walking: the host sends `Message::Onward { along }` when the visitor
+  leaves its side opposite the one they came in by; the visitor's guest
+  goes on to the next friend in *its* street (`visit::guest::Way`) and
+  sends `Enter { along, side }` with the side facing it. The host relay
+  is gone.
+- `Command::Visit(id)`: the guest arms that friend's side for one
+  crossing (`GuestEvent::Jump`) and `visit::go_in` pushes the pointer.
+- Street UI: doors in my order, `+` at both ends (menu: off-street
+  friends, Pair someone new), click a door to go in, right-click for
+  the card (Take off the street), drag a door to move it.
+- Parties: half the circle on each side for the street; walking uses the
+  whole circle either way, so it goes round.
 
 ## The design
 

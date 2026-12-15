@@ -170,16 +170,6 @@ impl Way {
             .chain(&self.right)
             .any(|(p, open)| *p == peer && *open)
     }
-
-    /// Where they are: which side, and how many doors away (0: next door).
-    fn find(&self, peer: Peer) -> Option<(Edge, usize)> {
-        [Edge::Left, Edge::Right].into_iter().find_map(|edge| {
-            self.side(edge)
-                .iter()
-                .position(|(p, _)| *p == peer)
-                .map(|i| (edge, i))
-        })
-    }
 }
 
 /// Who I'm visiting, and which side of my desktop leads that way.
@@ -741,7 +731,7 @@ pub async fn run(
                         Some((peer, side, _)) if side == edge => To {
                             peer,
                             side,
-                            index: street.find(peer).filter(|(s, _)| *s == side).map(|(_, i)| i),
+                            index: street.side(side).iter().position(|(p, _)| *p == peer),
                         },
                         _ => match street.side(edge).first() {
                             Some((peer, true)) if Some(*peer) != cooled => To {

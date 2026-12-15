@@ -259,13 +259,15 @@ struct Ui {
     adding: Option<Edge>,
     /// Pairing a friend from the Friends tab, onto the list only.
     adding_friend: bool,
-    /// The neighbor whose details show.
-    selected: Option<Edge>,
+    /// The friend whose details show.
+    selected: Option<[u8; 32]>,
+    /// The "+" at that end of the street has its menu open.
+    street_menu: Option<Edge>,
     /// The neighbor's details are open over the window.
     sheet: bool,
     tab: Tab,
-    /// Asking "forget them?" about the neighbor behind that edge.
-    confirm_forget: Option<Edge>,
+    /// Asking "forget them?" about that friend.
+    confirm_forget: Option<[u8; 32]>,
     /// Proxy windows of my friend's lent windows.
     proxies: HashMap<window::Id, proxy::Proxy>,
     /// Lent window id to its proxy window.
@@ -307,9 +309,28 @@ enum Message {
     NameChanged(String),
     SaveName,
     ColorPicked(Color),
-    SelectSeat(Edge),
-    /// Takes my pointer straight onto that neighbor's screen.
-    GoIn(Edge),
+    /// Shows that friend's details.
+    SelectFriend([u8; 32]),
+    /// Takes my pointer straight onto that friend's screen.
+    Visit([u8; 32]),
+    /// A friend's door on the street was clicked: in if I can, else their
+    /// details.
+    DoorClicked([u8; 32]),
+    /// A door was dragged along the street to there.
+    MoveDoor {
+        id: [u8; 32],
+        side: Edge,
+        index: usize,
+    },
+    /// The "+" at that end of the street.
+    StreetAdd(Edge),
+    CloseStreetMenu,
+    /// Puts a friend on the street (or takes them off, with `None`).
+    PlaceFriend {
+        id: [u8; 32],
+        side: Option<Edge>,
+        index: usize,
+    },
     PartyCodeChanged(String),
     Party(Command),
     AddFriend(Edge),
@@ -318,15 +339,11 @@ enum Message {
     AddUnseated,
     Tab(Tab),
     CloseSheet,
-    MoveFriend {
-        from: Edge,
-        to: Edge,
-    },
     GetCode,
     CodeChanged(String),
     Join,
     CancelPairing,
-    Forget(Edge),
+    Forget([u8; 32]),
     ConfirmForget(bool),
     CopyCode(String),
     /// A proxy's bar: hand the window on (or back).
@@ -342,7 +359,7 @@ enum Message {
     PickFile,
     Picked(Option<std::path::PathBuf>),
     SetBlocked {
-        edge: Edge,
+        id: [u8; 32],
         blocked: bool,
     },
     AcceptFile(u32),
@@ -354,8 +371,8 @@ enum Message {
     CancelFile(u32),
     ShowFile(std::path::PathBuf),
     /// "Send Sam a file…": pick one for that neighbor.
-    PickFileFor(Edge),
-    PickedFor(Edge, Option<std::path::PathBuf>),
+    PickFileFor([u8; 32]),
+    PickedFor([u8; 32], Option<std::path::PathBuf>),
     OpenPermission(Permission),
 }
 
@@ -378,6 +395,7 @@ impl Ui {
             sheet: false,
             tab: Tab::Row,
             confirm_forget: None,
+            street_menu: None,
             proxies: HashMap::new(),
             proxy_windows: HashMap::new(),
             dropped: None,
@@ -463,7 +481,8 @@ impl Ui {
                     .friends
                     .iter()
                     .find(|f| !self.state.friends.iter().any(|old| old.id == f.id))
-                    .and_then(|f| f.edge);
+                    .filter(|f| f.edge.is_some())
+                    .map(|f| f.id);
                 let paired = matches!(
                     self.state.pairing,
                     Pairing::ShowingCode(_) | Pairing::Joining | Pairing::Contacting
@@ -478,7 +497,7 @@ impl Ui {
                 }
                 if self
                     .confirm_forget
-                    .is_some_and(|edge| state.friend_on(edge).is_none())
+                    .is_some_and(|id| !state.friends.iter().any(|f| f.id == id))
                 {
                     self.confirm_forget = None;
                 }
@@ -546,10 +565,12 @@ impl Ui {
                     self.dropped = path;
                 }
             }
-            Message::PickFileFor(edge) => {
+            Message::PickFileFor(id) => {
                 let name = self
                     .state
-                    .friend_on(edge)
+                    .friends
+                    .iter()
+                    .find(|f| f.id == id)
                     .map(|f| f.name.clone())
                     .unwrap_or_default();
                 return Task::perform(
@@ -560,20 +581,18 @@ impl Ui {
                             .await
                             .map(|file| file.path().to_path_buf())
                     },
-                    move |path| Message::PickedFor(edge, path),
+                    move |path| Message::PickedFor(id, path),
                 );
             }
-            Message::PickedFor(edge, Some(path)) => {
+            Message::PickedFor(id, Some(path)) => {
                 self.send(Command::SendFile {
                     path,
-                    to: Some(FileTo::Side(edge)),
+                    to: Some(FileTo::Friend(id)),
                 });
             }
             Message::PickedFor(_, None) => {}
             Message::OpenPermission(permission) => permission.open_settings(),
-            Message::SetBlocked { edge, blocked } => {
-                self.send(Command::SetBlocked { edge, blocked })
-            }
+            Message::SetBlocked { id, blocked } => self.send(Command::BlockById { id, blocked }),
             Message::AcceptFile(id) => self.send(Command::AcceptFile(id)),
             Message::DeclineFile(id) => self.send(Command::DeclineFile(id)),
             Message::PassFile { id, to } => self.send(Command::PassFile { id, to }),
@@ -649,11 +668,49 @@ impl Ui {
                 name: self.state.me.name.clone(),
                 color,
             })),
-            Message::SelectSeat(edge) => {
-                self.selected = Some(edge);
+            Message::SelectFriend(id) => {
+                self.selected = Some(id);
                 self.adding = None;
+                self.street_menu = None;
                 self.sheet = true;
                 self.confirm_forget = None;
+            }
+            Message::DoorClicked(id) => {
+                let can_visit = self.state.friends.iter().any(|f| {
+                    f.id == id && f.connected && f.door_open && f.mismatch.is_none() && !f.blocked
+                });
+                self.selected = Some(id);
+                self.street_menu = None;
+                if can_visit && !self.state.visiting {
+                    self.send(Command::Visit(id));
+                } else {
+                    self.adding = None;
+                    self.sheet = true;
+                    self.confirm_forget = None;
+                }
+            }
+            Message::Visit(id) => {
+                self.sheet = false;
+                self.send(Command::Visit(id));
+            }
+            Message::MoveDoor { id, side, index } => self.send(Command::Place {
+                id,
+                side: Some(side),
+                index,
+            }),
+            Message::StreetAdd(edge) => {
+                self.street_menu = if self.street_menu == Some(edge) {
+                    None
+                } else {
+                    Some(edge)
+                };
+                self.adding = None;
+                self.confirm_forget = None;
+            }
+            Message::CloseStreetMenu => self.street_menu = None,
+            Message::PlaceFriend { id, side, index } => {
+                self.street_menu = None;
+                self.send(Command::Place { id, side, index });
             }
             Message::CloseSheet => {
                 self.sheet = false;
@@ -665,6 +722,7 @@ impl Ui {
             }
             Message::AddFriend(edge) => {
                 self.adding = Some(edge);
+                self.street_menu = None;
                 self.confirm_forget = None;
             }
             Message::CloseAdd => {
@@ -674,10 +732,6 @@ impl Ui {
             Message::AddUnseated => {
                 self.adding_friend = true;
                 self.confirm_forget = None;
-            }
-            Message::MoveFriend { from, to } => {
-                self.selected = Some(to);
-                self.send(Command::MoveFriend { from, to });
             }
             Message::GetCode => self.send(Command::StartPairing {
                 edge: if self.adding_friend {
@@ -696,7 +750,6 @@ impl Ui {
                 }
             }
             Message::CancelPairing => self.send(Command::CancelPairing),
-            Message::GoIn(edge) => self.send(Command::GoIn(edge)),
             Message::PartyCodeChanged(code) => self.party_code = code,
             Message::Party(command) => {
                 if matches!(command, Command::JoinPartyCode(_)) {
@@ -704,11 +757,11 @@ impl Ui {
                 }
                 self.send(command);
             }
-            Message::Forget(edge) => self.confirm_forget = Some(edge),
+            Message::Forget(id) => self.confirm_forget = Some(id),
             Message::ReturnLent => self.send(Command::ReturnLent),
             Message::ConfirmForget(yes) => {
-                if let (true, Some(edge)) = (yes, self.confirm_forget) {
-                    self.send(Command::ForgetFriend(edge));
+                if let (true, Some(id)) = (yes, self.confirm_forget) {
+                    self.send(Command::ForgetById(id));
                 }
                 self.confirm_forget = None;
             }
@@ -858,7 +911,8 @@ impl Ui {
                 .style(scroll_style),
         ];
         let friend = if self.sheet && self.tab == Tab::Row {
-            self.selected.and_then(|edge| self.state.friend_on(edge))
+            self.selected
+                .and_then(|id| self.state.friends.iter().find(|f| f.id == id))
         } else {
             None
         };
@@ -940,26 +994,22 @@ impl Ui {
         let selected = if self.adding_seat().is_some() {
             None
         } else {
-            self.selected_friend().and_then(|f| f.edge)
+            self.selected_friend().map(|f| f.id)
         };
-        let seat = |edge| match self.state.friend_on(edge) {
-            None => street::Seat::Empty {
-                adding: self.adding_seat() == Some(edge),
-            },
-            Some(friend) => street::Seat::Door(neighbor_door(friend)),
+        let side = |edge: Edge| {
+            let mut row: Vec<&FriendState> = self
+                .state
+                .friends
+                .iter()
+                .filter(|f| f.edge == Some(edge))
+                .collect();
+            row.sort_by_key(|f| f.place);
+            row.into_iter().map(neighbor_door).collect::<Vec<_>>()
         };
-        let can_cross = |edge| {
-            self.state
-                .friend_on(edge)
-                .is_some_and(|f| f.connected && f.door_open && f.mismatch.is_none())
-        };
-        let (far_left, far_right) = far_doors(
-            self.state.friend_on(Edge::Left),
-            self.state.friend_on(Edge::Right),
-        );
         let street = canvas(street::Street {
-            left: seat(Edge::Left),
+            left: side(Edge::Left),
             me: street::Door {
+                id: [0; 32],
                 name: self.state.me.name.clone(),
                 color: to_iced(self.state.me.color),
                 open: self.state.door_open,
@@ -968,14 +1018,17 @@ impl Ui {
                 status: "you".into(),
                 status_color: muted(),
                 guest: self.state.visitor.as_ref().map(guest_of),
+                cross: false,
             },
-            right: seat(Edge::Right),
-            far_left,
-            far_right,
+            right: side(Edge::Right),
             visitor: self.state.visitor_here,
             selected,
-            cross_left: can_cross(Edge::Left),
-            cross_right: can_cross(Edge::Right),
+            adding: self.street_menu.or(self.adding),
+            fixed: self
+                .state
+                .party
+                .as_ref()
+                .is_some_and(|p| p.members.len() >= 2),
         })
         .width(Length::Fill)
         .height(street::HEIGHT);
@@ -1018,19 +1071,30 @@ impl Ui {
 
         let mut body = column![
             street,
-            column![
-                text(title).size(20).font(BOLD),
-                text(detail).size(14).color(muted())
-            ]
-            .spacing(2),
-            toggle,
-            toggler(self.state.keep_door_open)
-                .style(switch_style)
-                .label("Keep it as I leave it when Pokey restarts")
-                .text_size(13)
-                .on_toggle(Message::KeepDoorOpen),
+            text("Click a door to go in. Right-click it for more; drag it to move it.")
+                .size(12)
+                .color(muted())
         ]
         .spacing(14);
+        if let Some(edge) = self.street_menu {
+            body = body.push(self.street_menu(edge));
+        }
+        body = body
+            .push(
+                column![
+                    text(title).size(20).font(BOLD),
+                    text(detail).size(14).color(muted())
+                ]
+                .spacing(2),
+            )
+            .push(toggle)
+            .push(
+                toggler(self.state.keep_door_open)
+                    .style(switch_style)
+                    .label("Keep it as I leave it when Pokey restarts")
+                    .text_size(13)
+                    .on_toggle(Message::KeepDoorOpen),
+            );
 
         if self.state.keep_door_open && open {
             body = body.push(
@@ -1059,39 +1123,82 @@ impl Ui {
                 .color(muted()),
             );
         }
-        // Someone paired above or below (from before the row): still shown.
-        for friend in self
-            .state
-            .friends
-            .iter()
-            .filter(|f| matches!(f.edge, Some(Edge::Top | Edge::Bottom)))
-        {
-            body = body.push(
-                button(
-                    row![
-                        dot(to_iced(friend.color), 12.0),
-                        text(format!(
-                            "{} (sits {})",
-                            friend.name,
-                            side_name(friend.edge.unwrap_or_default())
-                        ))
-                        .size(14),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .style(secondary_button)
-                .on_press(Message::SelectSeat(friend.edge.unwrap_or_default())),
-            );
-        }
         if self.state.friends.is_empty() {
             body = body.push(
-                text("Nobody lives next door yet. Pair a friend below, or click the other doorway to seat them on that side.")
+                text("Nobody lives on your street yet. Pair a friend below, or click a + to add a door at that end.")
                     .size(13)
                     .color(muted()),
             );
         }
         panel(body)
+    }
+
+    /// The "+" at one end of the street: friends who aren't on it yet, and
+    /// pairing someone new.
+    fn street_menu(&self, edge: Edge) -> Element<'_, Message> {
+        let end = self
+            .state
+            .friends
+            .iter()
+            .filter(|f| f.edge == Some(edge))
+            .count();
+        let mut list = column![
+            row![
+                text(format!("Add a door at the {} end", side_name(edge)))
+                    .size(15)
+                    .font(BOLD),
+                space::horizontal(),
+                button(text("Close").size(12))
+                    .padding([4, 10])
+                    .style(secondary_button)
+                    .on_press(Message::CloseStreetMenu),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+        let off: Vec<&FriendState> = self
+            .state
+            .friends
+            .iter()
+            .filter(|f| f.friend && f.edge.is_none())
+            .collect();
+        if off.is_empty() {
+            list = list.push(
+                text("Everyone you've paired is on your street already.")
+                    .size(13)
+                    .color(muted()),
+            );
+        }
+        for friend in off {
+            let (status, _) = friend_status(friend);
+            list = list.push(
+                button(
+                    row![
+                        dot(to_iced(friend.color), 12.0),
+                        text(friend.name.clone()).size(14),
+                        space::horizontal(),
+                        text(status).size(12).color(muted()),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(secondary_button)
+                .on_press(Message::PlaceFriend {
+                    id: friend.id,
+                    side: Some(edge),
+                    index: end,
+                }),
+            );
+        }
+        list = list.push(
+            button(text("Pair someone new…").size(14))
+                .padding([8, 12])
+                .style(primary_button)
+                .on_press(Message::AddFriend(edge)),
+        );
+        panel(list)
     }
 
     /// What needs an answer now: permissions, a dropped file, file offers,
@@ -1345,17 +1452,21 @@ impl Ui {
             .then_some(Edge::Right))
     }
 
-    /// The neighbor whose details show: the one picked, else the first.
+    /// The friend whose details show: the one picked, else the first.
     fn selected_friend(&self) -> Option<&FriendState> {
         self.selected
-            .and_then(|edge| self.state.friend_on(edge))
+            .and_then(|id| self.state.friends.iter().find(|f| f.id == id))
             .or_else(|| self.state.friends.iter().find(|f| f.edge.is_some()))
     }
 
     fn neighbor_section<'a>(&'a self, friend: &'a FriendState) -> Element<'a, Message> {
-        let seat = friend.edge.unwrap_or_default();
+        let id = friend.id;
         let (status, color) = friend_status(friend);
-        let side = side_name(seat);
+        let where_ = match friend.edge {
+            Some(edge) if friend.place == 0 => format!("next door on your {}", side_name(edge)),
+            Some(edge) => format!("{} doors out on your {}", friend.place + 1, side_name(edge)),
+            None => "off your street".to_string(),
+        };
         let detail = if let Some(theirs) = friend.mismatch {
             if theirs < crate::protocol::PROTOCOL_VERSION {
                 format!(
@@ -1370,7 +1481,7 @@ impl Ui {
             }
         } else if friend.connected && friend.door_open {
             format!(
-                "Their door is open. Push your cursor past the {side} edge of your screen to visit."
+                "Their door is open ({where_}). Click their door, or the button below, to go in."
             )
         } else if friend.connected {
             "Their door is closed, so you can't visit right now.".to_string()
@@ -1410,15 +1521,12 @@ impl Ui {
         }
 
         let mut actions = row![].spacing(8);
-        if friend.connected
-            && !friend.blocked
-            && let Some(edge) = friend.edge
-        {
+        if friend.connected && friend.door_open && !friend.blocked {
             actions = actions.push(
                 button(text(format!("Go to {}'s screen", friend.name)).size(13))
                     .padding([7, 12])
                     .style(primary_button)
-                    .on_press(Message::GoIn(edge)),
+                    .on_press(Message::Visit(id)),
             );
         }
         if friend.connected {
@@ -1426,37 +1534,46 @@ impl Ui {
                 button(text(format!("Send {} a file…", friend.name)).size(13))
                     .padding([7, 12])
                     .style(secondary_button)
-                    .on_press(Message::PickFileFor(seat)),
+                    .on_press(Message::PickFileFor(id)),
             );
         }
-        let other = match seat {
-            Edge::Left => Edge::Right,
-            _ => Edge::Left,
-        };
-        if self.state.friend_on(other).is_none() {
-            actions = actions.push(
-                button(text(format!("Move to your {} side", side_name(other))).size(13))
+        let in_party = self
+            .state
+            .party
+            .as_ref()
+            .is_some_and(|p| p.members.len() >= 2);
+        if !in_party && friend.friend {
+            actions = actions.push(match friend.edge {
+                Some(_) => button(text("Take off the street").size(13))
                     .padding([7, 12])
                     .style(secondary_button)
-                    .on_press(Message::MoveFriend {
-                        from: seat,
-                        to: other,
+                    .on_press(Message::PlaceFriend {
+                        id,
+                        side: None,
+                        index: 0,
                     }),
-            );
+                None => button(text("Put next door").size(13))
+                    .padding([7, 12])
+                    .style(secondary_button)
+                    .on_press(Message::PlaceFriend {
+                        id,
+                        side: Some(Edge::Right),
+                        index: 0,
+                    }),
+            });
         }
         body = body.push(actions);
 
-        let edge = seat;
         body = body.push(setting(
             toggler(friend.blocked)
                 .style(switch_style)
                 .label(format!("Keep {} out", friend.name))
                 .text_size(14)
-                .on_toggle(move |blocked| Message::SetBlocked { edge, blocked }),
+                .on_toggle(move |blocked| Message::SetBlocked { id, blocked }),
             "Your door stays closed to them alone; their door on the street is boarded up.",
         ));
 
-        let forget: Element<'_, Message> = if self.confirm_forget == Some(seat) {
+        let forget: Element<'_, Message> = if self.confirm_forget == Some(id) {
             column![
                 text(format!(
                     "Forget {}? You'll need a new code to pair again.",
@@ -1486,7 +1603,7 @@ impl Ui {
             )
             .padding(0)
             .style(button::text)
-            .on_press(Message::Forget(seat))
+            .on_press(Message::Forget(id))
             .into()
         };
         body.push(forget).into()
@@ -1717,22 +1834,14 @@ impl Ui {
                 let mut seats = row![text("Sits:").size(13).color(muted())]
                     .spacing(6)
                     .align_y(Alignment::Center);
-                let taken = |edge: Edge| {
-                    self.state
-                        .friends
-                        .iter()
-                        .any(|f| f.id != id && f.edge == Some(edge))
-                };
                 let options = [
-                    (None, "nowhere"),
+                    (None, "off the street"),
                     (Some(Edge::Left), "left"),
                     (Some(Edge::Right), "right"),
-                    (Some(Edge::Top), "top"),
-                    (Some(Edge::Bottom), "bottom"),
                 ];
                 for (seat, label) in options {
                     let here = friend.edge == seat;
-                    let free = seat.is_none_or(|e| !taken(e));
+                    let free = true;
                     seats = seats.push(
                         button(text(label).size(12))
                             .padding([4, 8])
@@ -1750,15 +1859,12 @@ impl Ui {
                 card = card.push(seats);
             }
             let mut actions = row![].spacing(8);
-            if friend.connected
-                && !friend.blocked
-                && let Some(edge) = friend.edge
-            {
+            if friend.connected && friend.door_open && !friend.blocked {
                 actions = actions.push(
                     button(text("Go to their screen").size(13))
                         .padding([6, 12])
                         .style(primary_button)
-                        .on_press(Message::GoIn(edge)),
+                        .on_press(Message::Visit(id)),
                 );
             }
             if let Some(ad) = friend
@@ -2133,7 +2239,7 @@ fn tabs<'a>(current: Tab, busy: usize) -> Element<'a, Message> {
     };
     container(
         row![
-            tab(Tab::Row, "Row".into()),
+            tab(Tab::Row, "Street".into()),
             tab(Tab::Friends, "Friends".into()),
             tab(Tab::Files, files),
             tab(Tab::Settings, "Settings".into()),
@@ -2219,6 +2325,8 @@ fn setting<'a>(
 fn neighbor_door(friend: &FriendState) -> street::Door {
     let (status, color) = friend_status(friend);
     street::Door {
+        id: friend.id,
+        cross: friend.connected && friend.door_open && friend.mismatch.is_none() && !friend.blocked,
         name: friend.name.clone(),
         color: to_iced(friend.color),
         open: friend.connected && friend.door_open,
@@ -2237,39 +2345,6 @@ fn neighbor_door(friend: &FriendState) -> street::Door {
 /// Someone on a screen, as the street shows them.
 fn guest_of(guest: &crate::protocol::Guest) -> (String, iced::Color) {
     (guest.name.clone(), to_iced(guest.color))
-}
-
-/// Doors for who sits past each neighbor, nearest first. Each person shows
-/// once: in a row that loops round into a circle, both neighbors would
-/// otherwise list everyone, the other neighbor included.
-fn far_doors(
-    left: Option<&FriendState>,
-    right: Option<&FriendState>,
-) -> (Vec<street::Door>, Vec<street::Door>) {
-    let mut shown: std::collections::HashSet<[u8; 32]> =
-        left.iter().chain(right.iter()).map(|f| f.id).collect();
-    let mut past = |friend: Option<&FriendState>| -> Vec<street::Door> {
-        let mut doors = Vec::new();
-        for person in friend.map_or(&[][..], |f| f.beyond.as_slice()) {
-            if !shown.insert(person.id) {
-                break;
-            }
-            doors.push(street::Door {
-                name: person.name.clone(),
-                color: to_iced(person.color),
-                open: person.open,
-                online: true,
-                boarded: false,
-                status: format!("{} doors away", doors.len() + 2),
-                status_color: muted(),
-                guest: person.guest.as_ref().map(guest_of),
-            });
-        }
-        doors
-    };
-    let far_right = past(right);
-    let far_left = past(left);
-    (far_left, far_right)
 }
 
 /// What a neighbor is up to, in a word or two, and its color.
@@ -2586,76 +2661,5 @@ fn notify(summary: &str, body: &str) -> bool {
     {
         let _ = (summary, body);
         false
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::Person;
-
-    fn person(id: u8) -> Person {
-        Person {
-            id: [id; 32],
-            name: format!("P{id}"),
-            color: Color::DEFAULT,
-            open: id.is_multiple_of(2),
-            guest: None,
-        }
-    }
-
-    fn friend(id: u8, edge: Edge, beyond: &[u8]) -> FriendState {
-        FriendState {
-            id: [id; 32],
-            name: format!("P{id}"),
-            color: Color::DEFAULT,
-            edge: Some(edge),
-            friend: true,
-            party_ad: None,
-            guest: None,
-            connected: true,
-            door_open: true,
-            mismatch: None,
-            blocked: false,
-            beyond: beyond.iter().map(|&id| person(id)).collect(),
-            battle: false,
-            place: 0,
-            peer: crate::protocol::Peer(u64::from(id)),
-        }
-    }
-
-    fn names(doors: &[street::Door]) -> Vec<&str> {
-        doors.iter().map(|d| d.name.as_str()).collect()
-    }
-
-    #[test]
-    fn everyone_past_my_neighbors_gets_a_door_in_order() {
-        let left = friend(2, Edge::Left, &[4, 6]);
-        let right = friend(3, Edge::Right, &[5, 7, 9]);
-        let (far_left, far_right) = far_doors(Some(&left), Some(&right));
-        assert_eq!(names(&far_left), ["P4", "P6"]);
-        assert_eq!(names(&far_right), ["P5", "P7", "P9"]);
-        assert_eq!(far_right[0].status, "2 doors away");
-        assert_eq!(far_right[2].status, "4 doors away");
-        assert!(far_left[0].open, "their door state comes along");
-        assert!(!far_right[0].open);
-    }
-
-    #[test]
-    fn a_row_that_loops_into_a_circle_shows_everyone_once() {
-        // Me, then 3 on my right, 5 past them, and 4 on my left: a circle.
-        let right = friend(3, Edge::Right, &[5, 4]);
-        let left = friend(4, Edge::Left, &[5, 3]);
-        let (far_left, far_right) = far_doors(Some(&left), Some(&right));
-        assert_eq!(names(&far_right), ["P5"], "stops at my left neighbor");
-        assert!(far_left.is_empty(), "everyone already shows");
-    }
-
-    #[test]
-    fn nobody_past_an_empty_seat() {
-        let right = friend(3, Edge::Right, &[5]);
-        let (far_left, far_right) = far_doors(None, Some(&right));
-        assert!(far_left.is_empty());
-        assert_eq!(names(&far_right), ["P5"]);
     }
 }

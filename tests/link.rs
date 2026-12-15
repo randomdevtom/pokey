@@ -549,17 +549,19 @@ async fn a_cursor_walks_down_my_street_and_back() {
     wait_for(&mut c.state, "A on C's screen", |s| s.visitor_here).await;
     wait_for(&mut b.state, "A gone from B's screen", |s| !s.visitor_here).await;
 
-    // C's bubble comes straight to A.
-    let bubble = tokio::time::timeout(TIMEOUT, async {
+    // C's bubble comes straight to A (B's last ones may still be on their
+    // way).
+    tokio::time::timeout(TIMEOUT, async {
         loop {
-            if let Some((peer, GuestEvent::Bubble { .. })) = from_friends.recv().await {
-                return peer;
+            if let Some((peer, GuestEvent::Bubble { .. })) = from_friends.recv().await
+                && peer == to_c
+            {
+                return;
             }
         }
     })
     .await
     .expect("a bubble from C");
-    assert_eq!(bubble, to_c);
 
     // Back out C's left side: home (A's Pokey decides where next).
     to_friends.send(walk(to_c, -5000.0)).await.unwrap();

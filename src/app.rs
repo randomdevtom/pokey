@@ -823,7 +823,12 @@ pub async fn run(
 
     loop {
         neighbors.sort_by_key(|n| (n.state.edge.map(|e| e == Edge::Right), n.state.place));
-        let street = way_for(&neighbors);
+        let circle: Option<Vec<Peer>> = config
+            .party
+            .as_ref()
+            .filter(|p| p.members.len() >= 3)
+            .map(|p| p.circle(my_id).iter().map(Peer::of).collect());
+        let street = way_for(&neighbors, circle.as_deref());
         // The friends next door, connected with their door open: a window
         // dragged against that edge goes to them.
         let open_edges: Vec<(Edge, Peer)> =
@@ -1193,15 +1198,10 @@ pub async fn run(
                     let id = n.id;
                     if in_party(&config) {
                         info!("in a party, the host decides who sits where");
-                    } else if seat.is_some() && config.friends.iter().any(|f| f.id != id && f.edge == seat) {
-                        info!(?seat, "someone already sits there: move them off first");
                     } else {
                         info!(friend = %n.state.name, ?seat, "seat");
-                        let _ = n.out.try_send(match seat {
-                            Some(edge) => Message::Edge { edge },
-                            None => Message::Unseated,
-                        });
-                        save(&store, &mut config, |c| set_friend_edge(c, id, seat));
+                        // Next door on that side; the others move one out.
+                        save(&store, &mut config, |c| c.place(id, seat, 0));
                         sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
                     }
                 }
@@ -1555,13 +1555,6 @@ pub async fn run(
                             });
                             broadcast_party(&config, &neighbors, my_id);
                             sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
-                        }
-                        Message::Unseated if !in_party(&config) => {
-                            if config.friends.iter().any(|f| f.id == id && f.edge.is_some()) {
-                                info!("a friend stopped sitting next to you");
-                                save(&store, &mut config, |c| set_friend_edge(c, id, None));
-                                sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
-                            }
                         }
                         other => debug!(?other, "party news from someone it isn't for"),
                     }
@@ -2533,8 +2526,24 @@ fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -
 }
 
 /// My street for the visiting side: who is on each side in order, and
-/// whether I may go in to each now.
-fn way_for(neighbors: &[Neighbor]) -> crate::visit::guest::Way {
+/// whether I may go in to each now. In a party, walking goes all the way
+/// round the circle either way.
+fn way_for(neighbors: &[Neighbor], circle: Option<&[Peer]>) -> crate::visit::guest::Way {
+    if let Some(circle) = circle {
+        let open = |peer: &Peer| {
+            (
+                *peer,
+                neighbors
+                    .iter()
+                    .find(|n| n.peer == *peer)
+                    .is_some_and(can_visit),
+            )
+        };
+        return crate::visit::guest::Way {
+            right: circle.iter().map(open).collect(),
+            left: circle.iter().rev().map(open).collect(),
+        };
+    }
     let side = |edge: Edge| {
         let mut row: Vec<&Neighbor> = neighbors
             .iter()
@@ -2608,12 +2617,6 @@ fn save(store: &Store, config: &mut Config, change: impl Fn(&mut Config)) {
     change(config);
     if let Err(e) = store.update(&change) {
         warn!("could not save settings: {e:#}");
-    }
-}
-
-fn set_friend_edge(config: &mut Config, id: EndpointId, edge: Option<Edge>) {
-    if let Some(friend) = config.friends.iter_mut().find(|f| f.id == id) {
-        friend.edge = edge;
     }
 }
 

@@ -6,7 +6,7 @@
 
 Pokey links your computer with your friends' over the internet so each machine acts as an extra screen for the others, even across different operating systems. Move your mouse off the edge of your screen and it lands on theirs. Send a window across and it opens on their side. It's a fun way to collaborate (and to annoy each other).
 
-You sit in a **row**: a friend on your left, a friend on your right, and they can have neighbors of their own. Your cursor can walk down the whole row, and windows get passed along it hand to hand.
+You live on a **street**: as many friends as you like, on your left and your right, in the order you choose. Your cursor walks down your street one screen at a time, or jumps straight to any door you click. Everyone arranges their own street.
 
 > **Status:** early development, but it works: pairing, visits, the bubble, flicks, the gun and lending windows (from Hyprland) are all in. See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
@@ -47,7 +47,7 @@ Lending a window works from Hyprland and Windows (there the window waits off-scr
 
 Cursor sharing works on Hyprland, Sway, Windows and macOS. On Sway, Pokey can't tell where your pointer is, so a crossing starts from the middle of the edge and the gun at home isn't there. On other Linux desktops (GNOME, KDE, X11) Pokey still pairs and connects, but nothing crosses yet.
 
-Run `pokey` (or open it from your launcher) and the Pokey window opens on your street: your front door in the middle, a doorway on each side for a neighbor, and a door for everyone further down the row (drag the street sideways when it doesn't fit). One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open your door whenever you want visits: it lights up, and the path to a neighbor whose door is open lights up too. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
+Run `pokey` (or open it from your launcher) and the Pokey window opens on your street: your front door in the middle, your friends' doors on either side, and a **+** at each end to add a door (drag the street sideways when it doesn't fit). One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open your door whenever you want visits: it lights up, and the path to a neighbor whose door is open lights up too. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
 
 No friend around? `pokey --fake-friend` runs against a simulated one: it visits your screen every 15 seconds while your door is open, you can visit its made-up screen, and it lends you a made-up window 10 seconds after your door opens (again 45 seconds after you close it).
 
@@ -65,7 +65,7 @@ Set `RUST_LOG=pokey=debug` for more logs.
 ## How it works
 
 1. Both of you open Pokey.
-2. On your street, click the empty doorway on the side they sit. One of you clicks **Get a code** and reads out a short code (like `7-guitar-ocean`); the other types it in. You only do this once per friend.
+2. On your street, click the **+** at the end where they should go, then **Pair someone new**. One of you clicks **Get a code** and reads out a short code (like `7-guitar-ocean`); the other types it in. You only do this once per friend.
 3. When you want visits, open the **door** in the Pokey window or from the tray icon. Each computer then works as an extra screen for the other, positioned to the side like a normal dual-monitor setup.
 
 The connection is peer-to-peer and end-to-end encrypted.
@@ -76,8 +76,8 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 - Move your mouse past the edge of your screen and it becomes a **visitor** on your friend's computer.
 - While you visit, a preview **bubble** on your own screen shows your friend's whole screen, shrunk, with your cursor on it.
-- Keep going past their far edge and you walk on to *their* neighbor (if that door is open too). The bubble follows you.
-- Or click **Go to their screen** (on their card, or in the Friends tab), or run `pokey go left`: Pokey takes your pointer across for you.
+- Keep going past their far edge and you walk on to the next friend on **your** street (if that door is open too), whatever their own street looks like. You come in on the side that faces you. The bubble follows you.
+- Or **click any door** on your street, however far along: Pokey takes your pointer straight onto that screen. `pokey go left` goes to the friend next door.
 - Press `Ctrl+Alt+Q`, or `Esc` three times quickly, to snap your cursor back to your own computer. If your friend's computer stops answering, your cursor comes home by itself after a few seconds.
 - Turn on **Whole screen** and their screen fills yours instead of the bubble: H.264 video at its own size (up to 1920×1080, up to 60 fps if the owner's computer keeps up).
 
@@ -108,9 +108,10 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 ### Friends and parties
 
-- The **Friends** tab lists everyone you've paired with. Seat each one on a side of your screen (left, right, top, bottom) or nowhere, keep them out, or forget them.
+- Your street holds any number of friends. **Drag a door** along it to move it; **right-click** a door for their card, with **Take off the street**. The **+** at each end adds a friend who isn't on it yet, or pairs someone new.
+- The **Friends** tab lists everyone you've paired with: put each one on your left, your right or off the street, keep them out, or forget them.
 - **Start a party** and share its code (or `pokey party start`, then `pokey status`). Anyone with the code joins (`pokey party join <code>`), friends of friends too; friends see a **Join their party** button.
-- Everyone in a party sits in a circle: your right side leads to the next person on the list, the last wraps round to the first. The host can reorder or remove people; the host's battle switch counts for everyone. Up to 8.
+- A party is a shared street in a circle, in the host's order: half the circle sits on your right, half on your left, and walking keeps going round. The host can reorder or remove people; the host's battle switch counts for everyone. Up to 8.
 
 ### Flick out intruders
 
@@ -151,6 +152,7 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [x] Lending windows from Hyprland, with highlight border (`Ctrl+Alt+S`)
 - [x] Gun cursor, bullet holes and Allow effects (`Ctrl+Alt+G`)
 - [x] Row mode: a neighbor on each side, cursors walk down the row, windows passed hand to hand
+- [x] A street of any length, in your own order: walk it or click any door
 - [x] File sharing, passed down the row
 - [x] Start at login, desktop notifications for file offers
 - [x] macOS build, installer and app (needs testing on a real Mac)
