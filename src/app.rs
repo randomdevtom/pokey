@@ -554,7 +554,7 @@ pub async fn run(
     let (knock_tx, mut knocks) = mpsc::channel::<crate::party::Knock>(8);
     let (joined_tx, mut joined) = mpsc::unbounded_channel::<Result<crate::config::Party>>();
     let mut party_note: Option<String> = None;
-    let mut party_join_task: Option<AbortOnDrop<()>> = None;
+    let mut _party_join: Option<AbortOnDrop<()>> = None;
 
     // Visiting: the host shows a visitor on my screen, the guest takes my
     // cursor to a neighbor's. Both talk to neighbors through `out`.
@@ -1023,7 +1023,7 @@ pub async fn run(
                 Some(Command::GoIn(edge)) => {
                     if visiting_now.borrow().is_some() {
                         info!("you're visiting already");
-                    } else if !neighbors.iter().any(|n| n.state.edge == edge && n.state.connected) {
+                    } else if !neighbors.iter().any(|n| n.state.edge == Some(edge) && n.state.connected) {
                         info!(%edge, "nobody to visit there right now");
                     } else if go_in_native {
                         let desktop = go_in_desktop.clone();
@@ -1122,11 +1122,14 @@ pub async fn run(
                         save(&store, &mut config, |c| c.party = Some(party.clone()));
                     }
                 }
+                Some(Command::JoinParty { .. } | Command::JoinPartyCode(_)) if in_party(&config) => {
+                    party_note = Some("Leave your party first.".into());
+                }
                 Some(Command::JoinParty { host, token }) => {
                     match EndpointId::from_bytes(&host) {
                         Ok(host) => {
                             party_note = Some("Joining…".into());
-                            party_join_task = Some(spawn_party_join(&endpoint, &links, host, token, &config.me, &joined_tx));
+                            _party_join = Some(spawn_party_join(&endpoint, &links, host, token, &config.me, &joined_tx));
                         }
                         Err(e) => warn!("bad party host: {e}"),
                     }
@@ -1137,7 +1140,7 @@ pub async fn run(
                     }
                     Ok((host, token)) => {
                         party_note = Some("Joining…".into());
-                        party_join_task = Some(spawn_party_join(&endpoint, &links, host, token, &config.me, &joined_tx));
+                        _party_join = Some(spawn_party_join(&endpoint, &links, host, token, &config.me, &joined_tx));
                     }
                     Err(e) => party_note = Some(format!("{e:#}")),
                 },
@@ -1241,6 +1244,92 @@ pub async fn run(
             Ok(()) = lending_now.changed() => {}
             Ok(()) = files_state.changed() => {}
             () = borrowed.tick() => {}
+            Some(conn) = party_joins.recv() => {
+                // Read who's knocking off the main loop: they may be slow.
+                let knock_tx = knock_tx.clone();
+                tokio::spawn(
+                    async move {
+                        match crate::party::Knock::read(conn).await {
+                            Ok(knock) => {
+                                let _ = knock_tx.send(knock).await;
+                            }
+                            Err(e) => debug!("a party knock went wrong: {e:#}"),
+                        }
+                    }
+                    .in_current_span(),
+                );
+            }
+            Some(knock) = knocks.recv() => {
+                let answer = match config.party.as_ref() {
+                    Some(party) if party.host == my_id && party.token == knock.token => {
+                        if config.friends.iter().any(|f| f.id == knock.id && f.blocked) {
+                            Err("The host keeps you out.".to_string())
+                        } else if party.members.len() >= crate::config::MAX_PARTY
+                            && !party.members.iter().any(|m| m.id == knock.id)
+                        {
+                            Err("The party is full.".to_string())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Some(party) if party.host == my_id => Err("That party code is old: ask for the new one.".to_string()),
+                    _ => Err("That party is over.".to_string()),
+                };
+                match answer {
+                    Ok(()) => {
+                        info!(name = %knock.name, "someone joined your party");
+                        let (id, name, color) = (knock.id, knock.name.clone(), knock.color);
+                        save(&store, &mut config, |c| {
+                            if let Some(p) = c.party.as_mut() {
+                                match p.members.iter_mut().find(|m| m.id == id) {
+                                    Some(m) => {
+                                        m.name = name.clone();
+                                        m.color = color;
+                                    }
+                                    None => p.members.push(crate::config::Member { id, name: name.clone(), color }),
+                                }
+                            }
+                        });
+                        party_note = None;
+                        let party = config.party.clone().expect("hosting");
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                        broadcast_party(&config, &neighbors, my_id);
+                        tokio::spawn(
+                            async move {
+                                if let Err(e) = knock.answer(Ok(&party)).await {
+                                    debug!("couldn't answer the joiner: {e:#}");
+                                }
+                            }
+                            .in_current_span(),
+                        );
+                    }
+                    Err(reason) => {
+                        info!(%reason, "turned someone away from the party");
+                        tokio::spawn(
+                            async move {
+                                let _ = knock.answer(Err(reason)).await;
+                            }
+                            .in_current_span(),
+                        );
+                    }
+                }
+            }
+            Some(result) = joined.recv() => {
+                _party_join = None;
+                match result {
+                    Ok(party) if party.members.iter().any(|m| m.id == my_id) => {
+                        info!(members = party.members.len(), "you're in the party");
+                        party_note = None;
+                        save(&store, &mut config, |c| c.party = Some(party.clone()));
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                    }
+                    Ok(_) => party_note = Some("The host didn't put you in the party.".into()),
+                    Err(e) => {
+                        info!("couldn't join the party: {e:#}");
+                        party_note = Some(format!("Couldn't join: {e:#}"));
+                    }
+                }
+            }
             Some((id, generation, event)) = link_events.recv() => {
                 if !neighbors.iter().any(|n| n.id == id && n.generation == generation) {
                     continue;

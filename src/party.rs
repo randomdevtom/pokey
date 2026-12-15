@@ -6,10 +6,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use iroh::{
-    Endpoint, EndpointAddr, EndpointId,
-    endpoint::Connection,
-};
+use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::Connection};
 
 use crate::{
     config::{Member, Party, Profile},

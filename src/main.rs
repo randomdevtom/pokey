@@ -113,11 +113,32 @@ enum Cmd {
     /// Fetch the logs of your connected neighbors' Pokeys, to see what went
     /// wrong on their side.
     Logs,
+    /// Start, join or leave a party (everyone sits in a circle).
+    Party {
+        #[command(subcommand)]
+        action: PartyAction,
+    },
+    /// Take your pointer straight onto the screen of the neighbor on that
+    /// side.
+    Go {
+        #[arg(value_enum)]
+        side: Edge,
+    },
     /// Open or close the running Pokey's door.
     Door {
         #[arg(value_enum)]
         state: DoorState,
     },
+}
+
+#[derive(Subcommand)]
+enum PartyAction {
+    /// Start a party with you as its host (`pokey status` shows its code).
+    Start,
+    /// Join a party with its code.
+    Join { code: String },
+    /// Leave your party (or end it, if it's yours).
+    Leave,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -197,6 +218,12 @@ fn main() -> Result<()> {
         }
         Some(Cmd::Lend { edge }) => pokey::eject::send_lend(edge),
         Some(Cmd::Gun) => pokey::eject::send("gun"),
+        Some(Cmd::Party { action }) => pokey::eject::send(&match action {
+            PartyAction::Start => "party start".to_string(),
+            PartyAction::Join { code } => format!("party join {code}"),
+            PartyAction::Leave => "party leave".to_string(),
+        }),
+        Some(Cmd::Go { side }) => pokey::eject::send(&format!("go {side}")),
         Some(Cmd::Trigger { state }) => pokey::eject::send(match state {
             TriggerState::Down => "trigger down",
             TriggerState::Up => "trigger up",

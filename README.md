@@ -77,7 +77,9 @@ The connection is peer-to-peer and end-to-end encrypted.
 - Move your mouse past the edge of your screen and it becomes a **visitor** on your friend's computer.
 - While you visit, a preview **bubble** on your own screen shows your friend's whole screen, shrunk, with your cursor on it.
 - Keep going past their far edge and you walk on to *their* neighbor (if that door is open too). The bubble follows you.
+- Or click **Go to their screen** (on their card, or in the Friends tab), or run `pokey go left`: Pokey takes your pointer across for you.
 - Press `Ctrl+Alt+Q` to snap your cursor back to your own computer.
+- Turn on **Whole screen** and their screen fills yours instead of the bubble: H.264 video at its own size (up to 1920×1080, 30 fps).
 
 ### Act on the other computer
 
@@ -86,7 +88,7 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 ### Pull a gun
 
-- While you visit, press `Ctrl+Alt+G` and your cursor becomes a pistol. Clicks shoot instead of clicking: the gun kicks, a muzzle flash and shockwave, sparks, debris, smoke and a spent casing fly, the screen around the hit shakes, a cracked-glass hole stays in your friend's screen, and both computers go bang. Holes fade after 10 seconds.
+- While you visit, press `Ctrl+Alt+G` and your cursor becomes a pistol. Clicks shoot instead of clicking: the gun kicks, a muzzle flash and shockwave, sparks, debris, smoke and a spent casing fly, the whole screen shakes, a cracked-glass hole stays in your friend's screen, and both computers go bang. Holes fade after 10 seconds.
 - Press `Ctrl+Alt+G` again for an AK-47: it fires ten rounds a second while you hold the button, climbing and spreading as it goes (30 to a magazine: let go and pull again).
 - Press `Ctrl+Alt+G` a third time to put the gun away.
 - The owner can turn **Allow effects** off in the Pokey window; then shots do nothing on their screen.
@@ -96,9 +98,18 @@ The connection is peer-to-peer and end-to-end encrypted.
 - Turn on **Battle mode** in Settings. It counts with a neighbor who has it on too.
 - Pointers have 100 health. A pistol round takes 20, an AK round 10; a shot hits a pointer within 30 px.
 - Visiting, you shoot at the owner's real pointer: your view marks it with a red ring, and both health bars show at the top.
-- At home, press `Ctrl+Alt+G` to pull your own gun (pistol, AK, away): your left button fires it instead of clicking. Hyprland and Windows for now. The gun goes away by itself after two minutes without a shot.
 - At zero, a visitor's pointer goes home and can't come back for 5 seconds; the owner's drops to the bottom of the screen and can't shoot for 5 seconds. A skull marks the spot.
 - No flicking in battle: `Ctrl+Alt+Q` only brings you home.
+
+### Your own gun
+
+- At home, press `Ctrl+Alt+G` to pull your own gun (pistol, AK, away): your left button fires it instead of clicking, on your own screen, battle mode or not. Hyprland and Windows for now. It goes away by itself after two minutes without a shot.
+
+### Friends and parties
+
+- The **Friends** tab lists everyone you've paired with. Seat each one on a side of your screen (left, right, top, bottom) or nowhere, keep them out, or forget them.
+- **Start a party** and share its code (or `pokey party start`, then `pokey status`). Anyone with the code joins (`pokey party join <code>`), friends of friends too; friends see a **Join their party** button.
+- Everyone in a party sits in a circle: your right side leads to the next person on the list, the last wraps round to the first. The host can reorder or remove people; the host's battle switch counts for everyone. Up to 8.
 
 ### Flick out intruders
 
@@ -144,6 +155,8 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [ ] Lending windows from Windows and macOS
 - [ ] Tray icon on Windows, menu bar icon on macOS
 - [ ] Drag a window off the screen to lend it
+- [x] Friends list and parties
+- [x] Battle mode
 - [x] Windows `.exe` build
 - [x] Easy one-step install script
 - [x] Logo

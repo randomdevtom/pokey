@@ -120,9 +120,18 @@ fn handle_line(
         "trigger down" => Command::Trigger(true),
         "trigger up" => Command::Trigger(false),
         "logs" => Command::FetchLogs,
+        "party start" => Command::StartParty,
+        "party leave" => Command::LeaveParty,
+        "go left" => Command::GoIn(Edge::Left),
+        "go right" => Command::GoIn(Edge::Right),
+        "go top" => Command::GoIn(Edge::Top),
+        "go bottom" => Command::GoIn(Edge::Bottom),
         "show" => {
             let _ = open_window.send(());
             return;
+        }
+        other if other.starts_with("party join ") => {
+            Command::JoinPartyCode(other["party join ".len()..].trim().to_string())
         }
         other => match parse_send(other) {
             Some(command) => command,

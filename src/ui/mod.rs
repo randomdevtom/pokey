@@ -253,6 +253,8 @@ struct Ui {
     name: String,
     /// The "enter their code" field.
     code: String,
+    /// The "party code" field.
+    party_code: String,
     /// The empty seat being filled: shows the pairing card for that side.
     adding: Option<Edge>,
     /// The neighbor whose details show.
@@ -273,6 +275,7 @@ struct Ui {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 enum Message {
     State(AppState),
     ReturnLent,
@@ -296,6 +299,8 @@ enum Message {
     SelectSeat(Edge),
     /// Takes my pointer straight onto that neighbor's screen.
     GoIn(Edge),
+    PartyCodeChanged(String),
+    Party(Command),
     AddFriend(Edge),
     CloseAdd,
     Tab(Tab),
@@ -351,6 +356,7 @@ impl Ui {
             window: None,
             has_tray: handles.has_tray,
             code: String::new(),
+            party_code: String::new(),
             adding: None,
             selected: None,
             sheet: false,
@@ -407,13 +413,7 @@ impl Ui {
                 let new_friend = state
                     .friends
                     .iter()
-                    .find(|f| {
-                        !self
-                            .state
-                            .friends
-                            .iter()
-                            .any(|old| old.id == f.id)
-                    })
+                    .find(|f| !self.state.friends.iter().any(|old| old.id == f.id))
                     .and_then(|f| f.edge);
                 let paired = matches!(
                     self.state.pairing,
@@ -624,6 +624,13 @@ impl Ui {
             }
             Message::CancelPairing => self.send(Command::CancelPairing),
             Message::GoIn(edge) => self.send(Command::GoIn(edge)),
+            Message::PartyCodeChanged(code) => self.party_code = code,
+            Message::Party(command) => {
+                if matches!(command, Command::JoinPartyCode(_)) {
+                    self.party_code.clear();
+                }
+                self.send(command);
+            }
             Message::Forget(edge) => self.confirm_forget = Some(edge),
             Message::ReturnLent => self.send(Command::ReturnLent),
             Message::ConfirmForget(yes) => {
@@ -746,6 +753,9 @@ impl Ui {
                 if let Some(edge) = self.adding_seat().or(pairing_busy.then_some(Edge::Right)) {
                     content = content.push(self.pairing_panel(edge));
                 }
+            }
+            Tab::Friends => {
+                content = content.push(self.party_section()).push(self.friends_list());
             }
             Tab::Files => {
                 content = content.push(self.files_tab());
@@ -974,7 +984,12 @@ impl Ui {
                 button(
                     row![
                         dot(to_iced(friend.color), 12.0),
-                        text(format!("{} (sits {})", friend.name, side_name(friend.edge.unwrap_or_default()))).size(14),
+                        text(format!(
+                            "{} (sits {})",
+                            friend.name,
+                            side_name(friend.edge.unwrap_or_default())
+                        ))
+                        .size(14),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -1229,13 +1244,12 @@ impl Ui {
     /// The empty seat being paired into. With nobody next door yet, the
     /// pairing form shows straight away, for the right side.
     fn adding_seat(&self) -> Option<Edge> {
-        self.adding
-            .or(self
-                .state
-                .friends
-                .iter()
-                .all(|f| f.edge.is_none())
-                .then_some(Edge::Right))
+        self.adding.or(self
+            .state
+            .friends
+            .iter()
+            .all(|f| f.edge.is_none())
+            .then_some(Edge::Right))
     }
 
     /// The neighbor whose details show: the one picked, else the first.
@@ -1303,12 +1317,15 @@ impl Ui {
         }
 
         let mut actions = row![].spacing(8);
-        if friend.connected && !friend.blocked {
+        if friend.connected
+            && !friend.blocked
+            && let Some(edge) = friend.edge
+        {
             actions = actions.push(
                 button(text(format!("Go to {}'s screen", friend.name)).size(13))
                     .padding([7, 12])
                     .style(primary_button)
-                    .on_press(Message::GoIn(friend.edge)),
+                    .on_press(Message::GoIn(edge)),
             );
         }
         if friend.connected {
@@ -1380,6 +1397,258 @@ impl Ui {
             .into()
         };
         body.push(forget).into()
+    }
+
+    /// The Friends tab's top: my party, or starting and joining one.
+    fn party_section(&self) -> Element<'_, Message> {
+        let mut body = column![heading("Party")].spacing(12);
+        if let Some(note) = &self.state.party_note {
+            body = body.push(text(note.clone()).size(13).color(muted()));
+        }
+        let party = self
+            .state
+            .party
+            .as_ref()
+            .filter(|p| p.members.len() >= 2 || p.hosting);
+        let Some(party) = party else {
+            body = body.push(
+                text("Everyone in a party sits in a circle: your pointer goes round from screen to screen. Friends of friends can come too.")
+                    .size(13)
+                    .color(muted()),
+            );
+            body = body.push(
+                button(text("Start a party").size(14))
+                    .padding([8, 14])
+                    .style(primary_button)
+                    .on_press(Message::Party(Command::StartParty)),
+            );
+            let code = self.party_code.trim().to_string();
+            body = body.push(
+                row![
+                    text_input("Party code", &self.party_code)
+                        .on_input(Message::PartyCodeChanged)
+                        .on_submit(Message::Party(Command::JoinPartyCode(code.clone())))
+                        .padding(8)
+                        .size(14),
+                    button(text("Join").size(14))
+                        .padding([8, 14])
+                        .style(secondary_button)
+                        .on_press_maybe(
+                            (!code.is_empty())
+                                .then_some(Message::Party(Command::JoinPartyCode(code))),
+                        ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            return section(body);
+        };
+
+        body = body.push(
+            text(if party.hosting {
+                "Your party. Share the code; anyone with it can join.".to_string()
+            } else {
+                format!("{}'s party.", party.host_name)
+            })
+            .size(13)
+            .color(muted()),
+        );
+        body = body.push(
+            row![
+                text(party.code.clone()).size(13).font(BOLD),
+                space::horizontal(),
+                button(text("Copy code").size(13))
+                    .padding([6, 12])
+                    .style(secondary_button)
+                    .on_press(Message::CopyCode(party.code.clone())),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+        let count = party.members.len();
+        for (i, member) in party.members.iter().enumerate() {
+            let status = if member.me {
+                "you"
+            } else if member.connected {
+                "here"
+            } else {
+                "away"
+            };
+            let mut line = row![
+                dot(to_iced(member.color), 12.0),
+                text(member.name.clone()).size(14),
+                text(status).size(12).color(muted()),
+                space::horizontal(),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if party.hosting && count > 1 {
+                let id = member.id;
+                line = line
+                    .push(
+                        button(text("↑").size(13))
+                            .padding([4, 8])
+                            .style(secondary_button)
+                            .on_press_maybe((i > 0).then_some(Message::Party(
+                                Command::PartyMove { id, later: false },
+                            ))),
+                    )
+                    .push(
+                        button(text("↓").size(13))
+                            .padding([4, 8])
+                            .style(secondary_button)
+                            .on_press_maybe(
+                                (i + 1 < count).then_some(Message::Party(Command::PartyMove {
+                                    id,
+                                    later: true,
+                                })),
+                            ),
+                    );
+                if !member.me {
+                    line = line.push(
+                        button(text("Remove").size(12))
+                            .padding([4, 8])
+                            .style(danger_button)
+                            .on_press(Message::Party(Command::PartyRemove(id))),
+                    );
+                }
+            }
+            body = body.push(line);
+        }
+        if count > 1 {
+            body = body.push(
+                text("Your right side leads to the next one down the list; the last one wraps round to the first.")
+                    .size(12)
+                    .color(muted()),
+            );
+        }
+        body = body.push(
+            button(
+                text(if party.hosting {
+                    "End the party"
+                } else {
+                    "Leave the party"
+                })
+                .size(13),
+            )
+            .padding([7, 12])
+            .style(danger_button)
+            .on_press(Message::Party(Command::LeaveParty)),
+        );
+        section(body)
+    }
+
+    /// Everyone I've paired with: where they sit, and their parties.
+    fn friends_list(&self) -> Element<'_, Message> {
+        let mut body = column![heading("Friends")].spacing(12);
+        let friends: Vec<&FriendState> = self.state.friends.iter().filter(|f| f.friend).collect();
+        if friends.is_empty() {
+            body = body.push(
+                text("No friends yet. Click an empty seat on the Row tab to pair with someone.")
+                    .size(13)
+                    .color(muted()),
+            );
+        }
+        let in_party = self
+            .state
+            .party
+            .as_ref()
+            .is_some_and(|p| p.members.len() >= 2);
+        for friend in friends {
+            let (status, _) = friend_status(friend);
+            let id = friend.id;
+            let mut card = column![
+                row![
+                    dot(to_iced(friend.color), 12.0),
+                    text(friend.name.clone()).size(15).font(BOLD),
+                    text(status).size(12).color(muted()),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8);
+            if !in_party {
+                let mut seats = row![text("Sits:").size(13).color(muted())]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+                let taken = |edge: Edge| {
+                    self.state
+                        .friends
+                        .iter()
+                        .any(|f| f.id != id && f.edge == Some(edge))
+                };
+                let options = [
+                    (None, "nowhere"),
+                    (Some(Edge::Left), "left"),
+                    (Some(Edge::Right), "right"),
+                    (Some(Edge::Top), "top"),
+                    (Some(Edge::Bottom), "bottom"),
+                ];
+                for (seat, label) in options {
+                    let here = friend.edge == seat;
+                    let free = seat.is_none_or(|e| !taken(e));
+                    seats = seats.push(
+                        button(text(label).size(12))
+                            .padding([4, 8])
+                            .style(if here {
+                                primary_button
+                            } else {
+                                secondary_button
+                            })
+                            .on_press_maybe(
+                                (!here && free)
+                                    .then_some(Message::Party(Command::SetSeat { id, seat })),
+                            ),
+                    );
+                }
+                card = card.push(seats);
+            }
+            let mut actions = row![].spacing(8);
+            if friend.connected
+                && !friend.blocked
+                && let Some(edge) = friend.edge
+            {
+                actions = actions.push(
+                    button(text("Go to their screen").size(13))
+                        .padding([6, 12])
+                        .style(primary_button)
+                        .on_press(Message::GoIn(edge)),
+                );
+            }
+            if let Some(ad) = friend
+                .party_ad
+                .as_ref()
+                .filter(|_| !in_party && friend.connected)
+            {
+                actions = actions.push(
+                    button(text(format!("Join their party ({})", ad.members)).size(13))
+                        .padding([6, 12])
+                        .style(secondary_button)
+                        .on_press(Message::Party(Command::JoinParty {
+                            host: id,
+                            token: ad.token,
+                        })),
+                );
+            }
+            actions = actions.push(
+                button(text(if friend.blocked { "Let in" } else { "Keep out" }).size(13))
+                    .padding([6, 12])
+                    .style(secondary_button)
+                    .on_press(Message::Party(Command::BlockById {
+                        id,
+                        blocked: !friend.blocked,
+                    })),
+            );
+            actions = actions.push(
+                button(text("Forget").size(13))
+                    .padding([6, 12])
+                    .style(danger_button)
+                    .on_press(Message::Party(Command::ForgetById(id))),
+            );
+            card = card.push(actions);
+            body = body.push(card);
+        }
+        section(body)
     }
 
     /// Pairing someone who will sit behind `edge`.
@@ -1608,6 +1877,7 @@ fn logo() -> Option<window::Icon> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Row,
+    Friends,
     Files,
     Settings,
 }
@@ -1667,6 +1937,7 @@ fn tabs<'a>(current: Tab, busy: usize) -> Element<'a, Message> {
     container(
         row![
             tab(Tab::Row, "Row".into()),
+            tab(Tab::Friends, "Friends".into()),
             tab(Tab::Files, files),
             tab(Tab::Settings, "Settings".into()),
         ]
@@ -2120,7 +2391,9 @@ mod tests {
             id: [id; 32],
             name: format!("P{id}"),
             color: Color::DEFAULT,
-            edge,
+            edge: Some(edge),
+            friend: true,
+            party_ad: None,
             connected: true,
             door_open: true,
             mismatch: None,

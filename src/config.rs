@@ -198,6 +198,9 @@ pub struct Member {
     pub color: Color,
 }
 
+/// The most people in one party (the circle gets too long to follow).
+pub const MAX_PARTY: usize = 8;
+
 /// The party I'm in: kept across restarts, so an update doesn't break it up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Party {
@@ -579,5 +582,58 @@ mod tests {
         let first = store.secret_key().unwrap();
         let second = store.secret_key().unwrap();
         assert_eq!(first.public(), second.public());
+    }
+
+    fn member(n: u8) -> Member {
+        Member {
+            id: iroh::SecretKey::from_bytes(&[n; 32]).public(),
+            name: format!("m{n}"),
+            color: Color::DEFAULT,
+        }
+    }
+
+    #[test]
+    fn a_party_code_round_trips() {
+        let host = member(1).id;
+        let code = party_code(host, 0xdead_beef_1234_5678);
+        assert_eq!(
+            parse_party_code(&code).unwrap(),
+            (host, 0xdead_beef_1234_5678)
+        );
+        assert_eq!(
+            parse_party_code(&format!("  {}  ", code.to_lowercase())).unwrap(),
+            (host, 0xdead_beef_1234_5678)
+        );
+        assert!(parse_party_code("nonsense").is_err());
+    }
+
+    #[test]
+    fn the_party_circle_agrees_on_both_sides() {
+        for n in 2..=5u8 {
+            let party = Party {
+                host: member(1).id,
+                token: 1,
+                battle: false,
+                members: (1..=n).map(member).collect(),
+            };
+            for a in &party.members {
+                for (b, edge) in party.seats(a.id) {
+                    let back = party.seats(b);
+                    assert!(
+                        back.contains(&(a.id, edge.mirror())),
+                        "{n} members: {} sees {} on its {edge}, not mirrored",
+                        a.name,
+                        b
+                    );
+                }
+            }
+        }
+        let alone = Party {
+            host: member(1).id,
+            token: 1,
+            battle: false,
+            members: vec![member(1)],
+        };
+        assert!(alone.seats(member(1).id).is_empty());
     }
 }

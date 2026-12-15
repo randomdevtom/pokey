@@ -185,7 +185,7 @@ fn paired_store(dir: &std::path::Path, me: &str, friend: &Endpoint, config: Conf
                 id: friend.id(),
                 name: "someone".into(),
                 color: Color::DEFAULT,
-                edge: Edge::Right,
+                edge: Some(Edge::Right),
                 blocked: false,
             }],
             ..config
@@ -269,16 +269,20 @@ async fn apps_see_each_others_door_and_remember_it_when_asked() {
         })
         .unwrap();
     wait_for(&mut b_state, "B to get the mirrored edge", |s| {
-        s.friends.first().is_some_and(|f| f.edge == Edge::Right)
+        s.friends
+            .first()
+            .is_some_and(|f| f.edge == Some(Edge::Right))
     })
     .await;
     wait_for(&mut a_state, "A to see B moved", |s| {
-        s.friends.first().is_some_and(|f| f.edge == Edge::Left)
+        s.friends
+            .first()
+            .is_some_and(|f| f.edge == Some(Edge::Left))
     })
     .await;
     assert_eq!(
         a_store.load_config().unwrap().friend().unwrap().edge,
-        Edge::Left
+        Some(Edge::Left)
     );
 
     let pink: Color = "#e93d82".parse().unwrap();
@@ -322,7 +326,7 @@ fn row_store(dir: &std::path::Path, me: &str, neighbors: &[(&Endpoint, Edge)]) -
                     id: endpoint.id(),
                     name: "someone".into(),
                     color: Color::DEFAULT,
-                    edge: *edge,
+                    edge: Some(*edge),
                     blocked: false,
                 })
                 .collect(),
@@ -887,7 +891,7 @@ async fn a_blocked_neighbor_is_kept_out_but_the_other_is_not() {
         config
             .friends
             .iter()
-            .find(|f| f.edge == Edge::Left)
+            .find(|f| f.edge == Some(Edge::Left))
             .unwrap()
             .blocked
     );
@@ -1026,4 +1030,55 @@ async fn everyone_sees_the_whole_row() {
             .is_some_and(|f| names(&f.beyond) == ["C"])
     })
     .await;
+}
+
+#[tokio::test]
+async fn joining_a_party_with_its_code() {
+    let (host, host_addr) = endpoint().await;
+    let (guest, _) = endpoint().await;
+    let party = pokey::config::Party {
+        host: host.id(),
+        token: 42,
+        battle: false,
+        members: vec![pokey::config::Member {
+            id: host.id(),
+            name: "Host".into(),
+            color: Color::DEFAULT,
+        }],
+    };
+    let answering = party.clone();
+    let host_side = tokio::spawn(async move {
+        let mut answered = 0;
+        while answered < 2 {
+            let incoming = host.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let knock = pokey::party::Knock::read(conn).await.unwrap();
+            let mut party = answering.clone();
+            let answer = if knock.token == party.token {
+                party.members.push(pokey::config::Member {
+                    id: knock.id,
+                    name: knock.name.clone(),
+                    color: knock.color,
+                });
+                Ok(party)
+            } else {
+                Err("That party code is old.".to_string())
+            };
+            match answer {
+                Ok(party) => knock.answer(Ok(&party)).await.unwrap(),
+                Err(reason) => knock.answer(Err(reason)).await.unwrap(),
+            }
+            answered += 1;
+        }
+    });
+    let wrong = pokey::party::join(&guest, host_addr.clone(), 7, &profile("Guest")).await;
+    assert!(wrong.unwrap_err().to_string().contains("old"));
+    let joined = pokey::party::join(&guest, host_addr, 42, &profile("Guest"))
+        .await
+        .unwrap();
+    assert_eq!(joined.host, party.host);
+    assert_eq!(joined.members.len(), 2);
+    assert_eq!(joined.members[1].id, guest.id());
+    assert_eq!(joined.members[1].name, "Guest");
+    host_side.await.unwrap();
 }

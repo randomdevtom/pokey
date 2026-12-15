@@ -547,7 +547,10 @@ mod tests {
                 owner: Some((0.1, 0.9)),
             },
             Message::BubbleAck,
-            Message::Status(Status { battle: true }),
+            Message::Status(Status {
+                battle: true,
+                party: None,
+            }),
             Message::Health {
                 owner: 40,
                 visitor: 100,
