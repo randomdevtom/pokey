@@ -56,7 +56,7 @@ pub struct WindowsParking {
     /// Where each parked window waits (its left side).
     slots: HashMap<String, i32>,
     /// Where parked windows are listed ([`crate::lend::PARKED_FILE`]).
-    pub saved: Option<std::path::PathBuf>,
+    saved: Option<std::path::PathBuf>,
     /// Buttons held, as `MK_*` flags for mouse messages.
     held: usize,
 }
@@ -173,6 +173,13 @@ fn point_lparam(p: POINT) -> LPARAM {
 }
 
 impl WindowsParking {
+    pub fn new(saved: Option<std::path::PathBuf>) -> WindowsParking {
+        WindowsParking {
+            saved,
+            ..Default::default()
+        }
+    }
+
     fn save(&self) {
         let Some(path) = &self.saved else { return };
         if self.parked.is_empty() {

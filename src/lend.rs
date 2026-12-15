@@ -719,9 +719,7 @@ pub fn native_parking(saved: Option<std::path::PathBuf>) -> Result<Box<dyn Parki
     }
     #[cfg(windows)]
     {
-        let mut parking = windows::WindowsParking::default();
-        parking.saved = saved;
-        Ok(Box::new(parking))
+        Ok(Box::new(windows::WindowsParking::new(saved)))
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
