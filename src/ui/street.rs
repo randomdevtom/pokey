@@ -58,6 +58,8 @@ pub struct Door {
     /// Under the name: "door open", "offline", "you"...
     pub status: String,
     pub status_color: iced::Color,
+    /// Who's on this screen right now: their name and color.
+    pub guest: Option<(String, iced::Color)>,
 }
 
 pub struct Street {
@@ -937,7 +939,8 @@ impl canvas::Program<Message> for Street {
         match event {
             Event::Window(window::Event::RedrawRequested(now)) => {
                 state.epoch.get_or_insert(*now);
-                let mut moving = self.visitor;
+                let mut moving = self.visitor
+                    || (0..self.places()).any(|i| self.door(i).is_some_and(|d| d.guest.is_some()));
                 let (first, last) = (self.offset(0), self.offset(self.places() - 1));
                 state
                     .tracks
@@ -1106,22 +1109,51 @@ impl canvas::Program<Message> for Street {
                 finger(&mut frame, tip, dir, sleeve);
             }
         }
-        if self.visitor {
-            // The visitor's cursor, bobbing in my doorway.
-            let t = state.epoch.map_or(0.0, |epoch| {
-                now.saturating_duration_since(epoch).as_secs_f32()
-            });
-            let size = door_size(true);
+        // Whoever is on each screen, bobbing in that doorway with their name.
+        let t = state.epoch.map_or(0.0, |epoch| {
+            now.saturating_duration_since(epoch).as_secs_f32()
+        });
+        for i in 0..self.places() {
+            let Some(door) = self.door(i) else {
+                continue;
+            };
+            let offset = self.offset(i);
+            let guest = match (&door.guest, offset == 0 && self.visitor) {
+                (Some((name, color)), _) => Some((name.as_str(), *color)),
+                (None, true) => Some(("", iced::Color::WHITE)),
+                (None, false) => None,
+            };
+            let Some((name, color)) = guest else {
+                continue;
+            };
+            let cx = layout.center(i, pan);
+            if !in_view(cx) {
+                continue;
+            }
+            let size = door_size(offset == 0);
+            let scale = if offset == 0 { 1.6 } else { 1.2 };
             let at = Point::new(
-                mid + 4.0,
-                GROUND - size.height * 0.62 + (t * 5.0).sin() * 5.0,
+                cx + 4.0,
+                GROUND - size.height * 0.62 + (t * 5.0 + i as f32).sin() * 5.0,
             );
-            let arrow = pointer(at, 1.6);
-            frame.fill(&arrow, iced::Color::WHITE);
+            let arrow = pointer(at, scale);
+            frame.fill(&arrow, color);
             frame.stroke(
                 &arrow,
                 Stroke::default().with_color(card_border()).with_width(2.0),
             );
+            if !name.is_empty() {
+                frame.fill_text(Text {
+                    content: name.to_string(),
+                    position: Point::new(at.x + 6.0, at.y + 30.0 * scale),
+                    color: card_border(),
+                    size: 12.0.into(),
+                    font: BOLD,
+                    align_x: alignment::Horizontal::Center.into(),
+                    align_y: alignment::Vertical::Top,
+                    ..Text::default()
+                });
+            }
         }
         self.draw_ends(&mut frame, &layout, pan, arrow);
         vec![frame.into_geometry()]
@@ -1245,6 +1277,7 @@ mod tests {
             boarded: false,
             status: String::new(),
             status_color: muted(),
+            guest: None,
         }
     }
 

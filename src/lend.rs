@@ -61,6 +61,10 @@ pub struct WindowInfo {
 pub trait Parking: Send {
     /// The window the owner is using.
     fn focused(&mut self) -> Result<Option<WindowInfo>>;
+    /// The window on top at `x`,`y` (where a visitor's pointer is).
+    fn window_at(&mut self, _x: f64, _y: f64) -> Result<Option<WindowInfo>> {
+        self.focused()
+    }
     /// Moves the window to the hidden monitor at `size`; returns where it is.
     fn park(&mut self, window: &WindowInfo, size: (u32, u32)) -> Result<Rect>;
     /// The window as it is now, or `None` if it closed.
@@ -80,6 +84,8 @@ pub enum LenderEvent {
     /// The owner pressed Ctrl+Alt+S: lend the focused window to the
     /// neighbor behind one of these edges (the nearest to the window).
     LendFocused(Vec<Edge>),
+    /// A visitor from that edge took the window under their pointer.
+    LendAt { at: (f64, f64), to: Edge },
     /// Bring every lent window home.
     ReturnAll,
     /// Bring home the windows lent to that neighbor (they went away or
@@ -144,6 +150,17 @@ impl Lender {
                             warn!("could not lend the window: {e:#}");
                         }
                     }
+                    Some(LenderEvent::LendAt { at, to }) => {
+                        let found = self.parking.window_at(at.0, at.1);
+                        let result = match found {
+                            Ok(Some(window)) => self.lend(window, to).await,
+                            Ok(None) => Err(anyhow::anyhow!("there's no window there")),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = result {
+                            warn!("the visitor couldn't take the window: {e:#}");
+                        }
+                    }
                     Some(LenderEvent::ReturnAll) => self.return_all(None, true).await,
                     Some(LenderEvent::ReturnFrom(edge)) => self.return_all(Some(edge), true).await,
                     Some(LenderEvent::FromFriend(from, message)) => self.on_message(from, message).await,
@@ -172,6 +189,17 @@ impl Lender {
         let Some(to) = nearest_edge(candidates, window.rect, bounds) else {
             bail!("nobody to lend to");
         };
+        self.lend(window, to).await
+    }
+
+    /// Lends `window` to the neighbor behind `to`.
+    async fn lend(&mut self, window: WindowInfo, to: Edge) -> Result<()> {
+        if window.class.starts_with("pokey") {
+            bail!(
+                "that's one of Pokey's windows ({}), not yours to lend",
+                window.title
+            );
+        }
         if self
             .lent
             .values()
@@ -743,6 +771,43 @@ mod hyprland {
         fn focused(&mut self) -> Result<Option<WindowInfo>> {
             let active = self.hyprland.json("j/activewindow")?;
             Ok(window_info(&active))
+        }
+
+        fn window_at(&mut self, x: f64, y: f64) -> Result<Option<WindowInfo>> {
+            // Only windows on a workspace someone can see: each monitor's
+            // active one (and a special one opened over it).
+            let monitors = self.hyprland.json("j/monitors")?;
+            let shown: Vec<String> = monitors
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|m| {
+                    [
+                        m["activeWorkspace"]["name"].as_str(),
+                        m["specialWorkspace"]["name"].as_str(),
+                    ]
+                })
+                .flatten()
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect();
+            let clients = self.hyprland.json("j/clients")?;
+            Ok(clients
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| {
+                    c["mapped"].as_bool() != Some(false) && c["hidden"].as_bool() != Some(true)
+                })
+                .filter_map(|c| {
+                    let info = window_info(c)?;
+                    let on_top = c["focusHistoryID"].as_i64().unwrap_or(i64::MAX);
+                    (shown.contains(&info.workspace) && info.rect.contains(x, y))
+                        .then_some((on_top, info))
+                })
+                // The most recently used is on top (floating ones above).
+                .min_by_key(|(on_top, info)| (!info.floating, *on_top))
+                .map(|(_, info)| info))
         }
 
         fn park(&mut self, window: &WindowInfo, size: (u32, u32)) -> Result<Rect> {

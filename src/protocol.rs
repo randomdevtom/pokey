@@ -54,6 +54,9 @@ pub enum Message {
     Input(Input),
     /// Visitor → owner: I went home (eject key).
     Leave,
+    /// Visitor → owner: lend me the window under my pointer (Ctrl+Alt+S
+    /// while visiting).
+    Steal,
     /// Owner → visitor: go home.
     SendHome { reason: HomeReason },
     /// Owner → visitor: what the screen looks like around the visitor's
@@ -201,13 +204,22 @@ pub struct PartyAd {
 pub const FULL_HEALTH: u8 = 100;
 
 /// The sender's switches that matter to the receiver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Status {
     /// Battle mode is on. It counts between two neighbors only when both
     /// have it on.
     pub battle: bool,
     /// The party I host, for my friends to join.
     pub party: Option<PartyAd>,
+    /// Who's on my screen right now.
+    pub guest: Option<Guest>,
+}
+
+/// Someone visiting a screen, for the street to show in that doorway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    pub name: String,
+    pub color: Color,
 }
 
 /// Someone in the row, as a neighbor describes them.
@@ -219,6 +231,8 @@ pub struct Person {
     pub color: Color,
     /// Their door is open.
     pub open: bool,
+    /// Who's on their screen.
+    pub guest: Option<Guest>,
 }
 
 /// Input forwarded from the visitor. Keys and buttons are Linux evdev codes
@@ -466,6 +480,7 @@ mod tests {
             name: format!("Person {n}\u{7}"),
             color: Color::DEFAULT,
             open: false,
+            guest: None,
         };
         write_message(
             &mut a,
@@ -600,6 +615,7 @@ mod tests {
                     name: "Lee".into(),
                     color: Color::DEFAULT,
                     open: true,
+                    guest: None,
                 }],
             },
             Message::Bubble {
@@ -612,6 +628,10 @@ mod tests {
             Message::Status(Status {
                 battle: true,
                 party: None,
+                guest: Some(Guest {
+                    name: "Sam".into(),
+                    color: Color::DEFAULT,
+                }),
             }),
             Message::Health {
                 owner: 40,

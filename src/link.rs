@@ -368,7 +368,7 @@ async fn session(
         )
         .await?;
     }
-    write_message(&mut send, &Message::Status(sent.status)).await?;
+    write_message(&mut send, &Message::Status(sent.status.clone())).await?;
     events
         .send(LinkEvent::Connected {
             name,
@@ -405,7 +405,7 @@ async fn session(
                     write_message(&mut send, &Message::Beyond { people: now.beyond.clone() }).await?;
                 }
                 if now.status != sent.status {
-                    write_message(&mut send, &Message::Status(now.status)).await?;
+                    write_message(&mut send, &Message::Status(now.status.clone())).await?;
                 }
                 sent = now;
             }

@@ -35,6 +35,8 @@ const SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 const EJECT: [Linux; 3] = [Linux::KeyLeftCtrl, Linux::KeyLeftAlt, Linux::KeyQ];
 /// The gun key while visiting: Ctrl+Alt+G goes pistol, AK-47, no gun.
 const GUN: [Linux; 3] = [Linux::KeyLeftCtrl, Linux::KeyLeftAlt, Linux::KeyG];
+/// The lend key while visiting: take the window under my pointer.
+const STEAL: [Linux; 3] = [Linux::KeyLeftCtrl, Linux::KeyLeftAlt, Linux::KeyS];
 
 /// Each edge is its own capture.
 fn capture_id(edge: Edge) -> u64 {
@@ -583,6 +585,10 @@ pub async fn run(
                         let _ = guest.out.send((to, Message::Leave)).await;
                         visiting = None;
                         release(&mut capture, guest).await;
+                    } else if pressed(&STEAL) {
+                        info!("taking the window under your pointer");
+                        swallowed = Some(Linux::KeyS as u32);
+                        let _ = guest.out.send((to, Message::Steal)).await;
                     } else if pressed(&GUN) {
                         gun = Weapon::next(gun);
                         match gun {

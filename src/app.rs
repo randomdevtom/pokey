@@ -41,6 +41,8 @@ pub struct AppState {
     pub auto_update: bool,
     /// A visitor's gun leaves holes and goes bang on my screen.
     pub effects: bool,
+    /// Visitors can take my windows.
+    pub steal: bool,
     /// Visiting shows the neighbor's whole screen over mine.
     pub whole_screen: bool,
     /// The Pokey window in dark colors.
@@ -66,6 +68,8 @@ pub struct AppState {
     pub visiting: bool,
     /// A neighbor's cursor is on my screen.
     pub visitor_here: bool,
+    /// Who's on my screen.
+    pub visitor: Option<crate::protocol::Guest>,
     /// A neighbor flicked me out; I can't visit them for a few seconds.
     pub flicked: bool,
     /// How many of my windows are on my neighbors' screens.
@@ -231,6 +235,8 @@ pub struct FriendState {
     pub friend: bool,
     /// The party they host, which I can join.
     pub party_ad: Option<PartyAd>,
+    /// Who's on their screen.
+    pub guest: Option<crate::protocol::Guest>,
     pub connected: bool,
     pub door_open: bool,
     /// Their protocol version, when it isn't mine: one of us must update.
@@ -346,6 +352,8 @@ pub enum Command {
     SetStartAtLogin(bool),
     /// "Allow effects": gun shots on my screen.
     SetEffects(bool),
+    /// Visitors can take my windows.
+    SetSteal(bool),
     /// Battle mode on or off.
     SetBattle(bool),
     /// The guns the gun key goes through.
@@ -570,7 +578,8 @@ pub async fn run(
     let (host_settings, host_settings_rx) =
         watch::channel(host_settings_for(&config, &neighbors, door_open));
     let (permit, permit_rx) = watch::channel::<Vec<Edge>>(Vec::new());
-    let (visitor_here_tx, mut visitor_here) = watch::channel(false);
+    let (visitor_here_tx, mut visitor_here) =
+        watch::channel::<Option<crate::visit::host::Visitor>>(None);
     let (visiting_tx, mut visiting_now) = watch::channel::<Option<Edge>>(None);
     let (flicked_tx, mut flicked) = watch::channel(false);
     let (whole_screen_tx, whole_screen_rx) = watch::channel(!config.whole_screen_off);
@@ -597,6 +606,7 @@ pub async fn run(
         ScreenKind::Off => None,
     };
     let (relaying_tx, mut relaying) = watch::channel::<Option<Edge>>(None);
+    let (steals_tx, mut steals) = mpsc::unbounded_channel::<(Edge, (f64, f64))>();
     // "Go in": my pointer is pushed across the edge for me.
     let go_in_desktop = visiting.desktop.clone();
     let go_in_native = matches!(visiting.emulator, Emulator::Native { .. });
@@ -609,6 +619,7 @@ pub async fn run(
         HostWatches {
             visitor_here: visitor_here_tx,
             relaying: relaying_tx,
+            steals: steals_tx,
         },
         streamer,
     );
@@ -788,6 +799,7 @@ pub async fn run(
             keep_door_open: config.keep_door_open,
             auto_update: !config.auto_update_off,
             effects: !config.effects_off,
+            steal: !config.steal_off,
             whole_screen: !config.whole_screen_off,
             dark: config.dark,
             battle: config.battle,
@@ -800,7 +812,14 @@ pub async fn run(
             friends: neighbors.iter().map(|n| n.state.clone()).collect(),
             pairing: pairing.clone(),
             visiting: visiting_now.borrow().is_some(),
-            visitor_here: *visitor_here.borrow(),
+            visitor_here: visitor_here.borrow().is_some(),
+            visitor: visitor_here
+                .borrow()
+                .as_ref()
+                .map(|v| crate::protocol::Guest {
+                    name: v.name.clone(),
+                    color: v.color,
+                }),
             flicked: *flicked.borrow(),
             lending: *lending_now.borrow(),
             borrowed: borrowed.count(),
@@ -818,13 +837,20 @@ pub async fn run(
                 token: p.token,
                 members: p.members.len().min(255) as u8,
             }),
+            guest: visitor_here
+                .borrow()
+                .as_ref()
+                .map(|v| crate::protocol::Guest {
+                    name: v.name.clone(),
+                    color: v.color,
+                }),
         };
         for n in &neighbors {
             let beyond = row_beyond(&neighbors, n, my_bytes);
             n.local.send_if_modified(|l| {
                 let changed = l.beyond != beyond || l.status != status;
                 l.beyond = beyond;
-                l.status = status;
+                l.status = status.clone();
                 changed
             });
         }
@@ -882,6 +908,9 @@ pub async fn run(
                 },
                 Some(Command::SetEffects(on)) => {
                     save(&store, &mut config, |c| c.effects_off = !on);
+                }
+                Some(Command::SetSteal(on)) => {
+                    save(&store, &mut config, |c| c.steal_off = !on);
                 }
                 Some(Command::SetGuns(guns)) => {
                     let guns: Vec<_> = crate::protocol::Weapon::ALL.into_iter().filter(|w| guns.contains(w)).collect();
@@ -1255,6 +1284,13 @@ pub async fn run(
                 }
             }
             Ok(()) = relaying.changed() => {}
+            Some((to, at)) = steals.recv() => {
+                if lender_task.is_none() {
+                    info!("a visitor wants one of your windows, but lending windows doesn't work here yet");
+                } else {
+                    let _ = lender_tx.send(LenderEvent::LendAt { at, to }).await;
+                }
+            }
             Ok(()) = flicked.changed() => {}
             Ok(()) = problems.changed() => {}
             Ok(()) = lending_now.changed() => {}
@@ -1568,6 +1604,7 @@ pub async fn run(
                     }
                     LinkEvent::FriendStatus(status) => {
                         live.party_ad = status.party;
+                        live.guest = status.guest.clone();
                         if live.battle != status.battle {
                             info!(
                                 "{} turned battle mode {}",
@@ -1844,6 +1881,7 @@ fn row_beyond(neighbors: &[Neighbor], to: &Neighbor, me: [u8; 32]) -> Vec<Person
         name: other.state.name.clone(),
         color: other.state.color,
         open: other.state.door_open,
+        guest: other.state.guest.clone(),
     }];
     people.extend(
         other
@@ -2349,6 +2387,7 @@ fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -
     HostSettings {
         door_open,
         effects: !config.effects_off,
+        steal: !config.steal_off,
         me: config.me.color,
         away_at: None,
         battle: neighbors
@@ -2472,6 +2511,7 @@ fn friend_state(friend: &Friend) -> FriendState {
         color: friend.color,
         edge: friend.edge,
         friend: true,
+        guest: None,
         party_ad: None,
         connected: false,
         door_open: false,

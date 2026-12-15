@@ -66,6 +66,8 @@ pub struct HostSettings {
     pub door_open: bool,
     /// Gun shots leave holes and go bang (the owner's "Allow effects").
     pub effects: bool,
+    /// Visitors can take my windows (Ctrl+Alt+S on my screen).
+    pub steal: bool,
     /// My neighbors, by the edge of my desktop that leads to each (where
     /// they enter).
     pub neighbors: Vec<(Edge, Visitor)>,
@@ -163,7 +165,7 @@ pub struct Host {
     overlay: Option<Overlay>,
     settings: watch::Receiver<HostSettings>,
     out: Outbox,
-    visitor_here: watch::Sender<bool>,
+    visitor_here: watch::Sender<Option<Visitor>>,
     bubble: Option<Streamer>,
     visit: Option<Visit>,
     /// Flicked visitors, by where they come from, and when they may return.
@@ -172,6 +174,7 @@ pub struct Host {
     relay: Option<Relay>,
     /// Where I'm relaying a visitor to, for the app's message routing.
     relaying: watch::Sender<Option<Edge>>,
+    steals: mpsc::UnboundedSender<(Edge, (f64, f64))>,
     effects: Effects,
     /// My own pointer's health, in battle.
     owner_health: u8,
@@ -216,9 +219,12 @@ struct Relay {
 /// What the host tells the rest of the app.
 pub struct HostWatches {
     /// Whether a visitor is on my screen.
-    pub visitor_here: watch::Sender<bool>,
+    pub visitor_here: watch::Sender<Option<Visitor>>,
     /// Where I'm passing a visitor on to.
     pub relaying: watch::Sender<Option<Edge>>,
+    /// A visitor wants the window under their pointer, at that point: lend
+    /// it to them.
+    pub steals: mpsc::UnboundedSender<(Edge, (f64, f64))>,
 }
 
 impl Host {
@@ -234,6 +240,7 @@ impl Host {
         let HostWatches {
             visitor_here,
             relaying,
+            steals,
         } = watches;
         Host {
             desktop,
@@ -248,6 +255,7 @@ impl Host {
             effects: Effects::default(),
             relay: None,
             relaying,
+            steals,
             owner_health: FULL_HEALTH,
             owner_down_until: None,
             my_gun: None,
@@ -794,6 +802,18 @@ impl Host {
                 info!("visitor went home");
                 self.end_visit().await;
             }
+            Message::Steal => {
+                let Some(visit) = &self.visit else { return };
+                if self.settings.borrow().steal {
+                    info!("{} takes the window under their pointer", visit.who.name);
+                    let _ = self.steals.send((visit.from, visit.pos));
+                } else {
+                    info!(
+                        "{} tried to take a window: you don't let visitors",
+                        visit.who.name
+                    );
+                }
+            }
             Message::BubbleAck => {
                 if let Some(bubble) = &self.bubble {
                     bubble.acknowledged();
@@ -933,7 +953,8 @@ impl Host {
             self.draw_hud();
         }
         self.draw_pointer(true);
-        self.visitor_here.send_replace(true);
+        let who = self.visit.as_ref().map(|v| v.who.clone());
+        self.visitor_here.send_replace(who);
         self.follow();
     }
 
@@ -1282,7 +1303,7 @@ impl Host {
             }
         }
         self.follow();
-        self.visitor_here.send_replace(false);
+        self.visitor_here.send_replace(None);
     }
 
     async fn release_stuck_buttons(&mut self) {

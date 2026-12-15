@@ -501,6 +501,11 @@ async fn a_cursor_walks_down_the_row_and_back() {
         .await
         .unwrap();
     wait_for(&mut b.state, "A on B's screen", |s| s.visitor_here).await;
+    // C, next door to B, sees A in B's doorway.
+    wait_for(&mut c.state, "C sees someone on B's screen", |s| {
+        s.friends.iter().any(|f| f.guest.is_some())
+    })
+    .await;
     // …and walks straight through to C's.
     to_friends.send(walk(5000.0)).await.unwrap();
     wait_for(&mut c.state, "A on C's screen", |s| s.visitor_here).await;

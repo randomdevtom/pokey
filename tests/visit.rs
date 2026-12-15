@@ -19,7 +19,8 @@ struct Harness {
     events: mpsc::Sender<HostEvent>,
     out: mpsc::Receiver<(Edge, Message)>,
     settings: watch::Sender<HostSettings>,
-    here: watch::Receiver<bool>,
+    here: watch::Receiver<Option<pokey::visit::host::Visitor>>,
+    steals: mpsc::UnboundedReceiver<(Edge, (f64, f64))>,
     relaying: watch::Receiver<Option<Edge>>,
     desktop: Arc<FakeDesktop>,
 }
@@ -29,6 +30,7 @@ fn host(door_open: bool) -> Harness {
     let (settings, settings_rx) = watch::channel(HostSettings {
         door_open,
         effects: true,
+        steal: true,
         neighbors: vec![(
             Edge::Right,
             Visitor {
@@ -43,9 +45,10 @@ fn host(door_open: bool) -> Harness {
         away_at: None,
     });
     let (out_tx, out) = mpsc::channel(64);
-    let (here_tx, here) = watch::channel(false);
+    let (here_tx, here) = watch::channel(None);
     let (events, events_rx) = mpsc::channel(64);
     let (relaying_tx, relaying) = watch::channel(None);
+    let (steals_tx, steals) = mpsc::unbounded_channel();
     let host = Host::new(
         desktop.clone(),
         Emulator::Fake,
@@ -55,6 +58,7 @@ fn host(door_open: bool) -> Harness {
         HostWatches {
             visitor_here: here_tx,
             relaying: relaying_tx,
+            steals: steals_tx,
         },
         None,
     );
@@ -66,6 +70,7 @@ fn host(door_open: bool) -> Harness {
         here,
         relaying,
         desktop,
+        steals,
     }
 }
 
@@ -101,7 +106,7 @@ impl Harness {
     }
 
     async fn wait_here(&mut self, here: bool) {
-        tokio::time::timeout(TIMEOUT, self.here.wait_for(|h| *h == here))
+        tokio::time::timeout(TIMEOUT, self.here.wait_for(|h| h.is_some() == here))
             .await
             .expect("visitor state did not change")
             .unwrap();
@@ -113,7 +118,7 @@ async fn closed_door_sends_visitor_home() {
     let mut h = host(false);
     h.send(Message::Enter { along: 0.5 }).await;
     assert_eq!(h.sent_home().await, HomeReason::DoorClosed);
-    assert!(!*h.here.borrow());
+    assert!(!h.here.borrow().is_some());
 }
 
 #[tokio::test]
@@ -182,7 +187,7 @@ async fn a_flicked_visitor_cannot_come_straight_back() {
         HomeReason::Flicked,
         "still cooling down"
     );
-    assert!(!*h.here.borrow());
+    assert!(!h.here.borrow().is_some());
 }
 
 #[tokio::test]
@@ -311,7 +316,7 @@ async fn one_visitor_at_a_time() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(*h.here.borrow(), "Alex still visiting");
+    assert!(h.here.borrow().is_some(), "Alex still visiting");
 
     // Sam disconnecting doesn't end Alex's visit either.
     h.events
@@ -319,7 +324,7 @@ async fn one_visitor_at_a_time() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(*h.here.borrow(), "Alex still visiting");
+    assert!(h.here.borrow().is_some(), "Alex still visiting");
 
     h.send(Message::Leave).await;
     h.wait_here(false).await;
@@ -440,7 +445,7 @@ async fn flicked_on_the_next_screen_means_flicked_home() {
         .unwrap();
     assert_eq!(h.sent_home().await, HomeReason::Flicked);
     assert_eq!(*h.relaying.borrow(), None);
-    assert!(!*h.here.borrow());
+    assert!(!h.here.borrow().is_some());
 }
 
 #[tokio::test]
@@ -508,7 +513,7 @@ async fn in_battle_the_visitor_shoots_my_pointer_and_cannot_be_flicked() {
         other => panic!("expected Down, got {other:?}"),
     })
     .await;
-    assert!(*h.here.borrow(), "the visitor stays");
+    assert!(h.here.borrow().is_some(), "the visitor stays");
 
     // Knocked out: more shots don't count.
     h.button(true).await;
@@ -553,5 +558,37 @@ async fn a_neighbor_whose_screen_i_am_on_cannot_visit_me_too() {
     h.settings.send_modify(|s| s.away_at = Some(Edge::Right));
     h.send(Message::Enter { along: 0.5 }).await;
     assert_eq!(h.sent_home().await, HomeReason::Busy);
-    assert!(!*h.here.borrow());
+    assert!(!h.here.borrow().is_some());
+}
+
+#[tokio::test]
+async fn a_visitor_asks_for_the_window_under_their_pointer() {
+    let mut h = host(true);
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    h.send(Message::Steal).await;
+    let (from, _) = tokio::time::timeout(Duration::from_secs(3), h.steals.recv())
+        .await
+        .expect("asked in time")
+        .expect("host running");
+    assert_eq!(from, Edge::Right);
+    // Not when the owner says no.
+    h.settings.send_modify(|s| s.steal = false);
+    h.send(Message::Steal).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), h.steals.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn who_is_on_my_screen_is_known() {
+    let mut h = host(true);
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    assert_eq!(
+        h.here.borrow().as_ref().map(|v| v.name.clone()),
+        Some("Alex".into())
+    );
 }

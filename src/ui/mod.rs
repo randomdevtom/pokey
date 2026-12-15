@@ -291,6 +291,7 @@ enum Message {
     StartAtLogin(bool),
     Effects(bool),
     Battle(bool),
+    Steal(bool),
     Gun(crate::protocol::Weapon, bool),
     WholeScreen(bool),
     Dark(bool),
@@ -571,6 +572,7 @@ impl Ui {
             Message::AutoUpdate(on) => self.send(Command::SetAutoUpdate(on)),
             Message::StartAtLogin(on) => self.send(Command::SetStartAtLogin(on)),
             Message::Effects(on) => self.send(Command::SetEffects(on)),
+            Message::Steal(on) => self.send(Command::SetSteal(on)),
             Message::Battle(on) => self.send(Command::SetBattle(on)),
             Message::Gun(weapon, on) => {
                 let mut guns = self.state.guns.clone();
@@ -892,6 +894,7 @@ impl Ui {
                 boarded: false,
                 status: "you".into(),
                 status_color: muted(),
+                guest: self.state.visitor.as_ref().map(guest_of),
             },
             right: seat(Edge::Right),
             far_left,
@@ -1857,6 +1860,17 @@ impl Ui {
                 format!("A visitor's gun ({}) shoots holes in your screen, with a bang.", KEYS[2]),
             ),
             setting(
+                toggler(self.state.steal)
+                    .style(switch_style)
+                    .label("Visitors can take windows")
+                    .text_size(14)
+                    .on_toggle(Message::Steal),
+                format!(
+                    "A visitor presses {} on one of your windows and it's lent to them. Close it there or press Bring back to have it home.",
+                    KEYS[1]
+                ),
+            ),
+            setting(
                 toggler(self.state.battle)
                     .style(switch_style)
                     .label("Battle mode")
@@ -2073,7 +2087,17 @@ fn neighbor_door(friend: &FriendState) -> street::Door {
         boarded: friend.blocked,
         status: status.to_lowercase(),
         status_color: color,
+        guest: friend
+            .guest
+            .as_ref()
+            .filter(|_| friend.connected)
+            .map(guest_of),
     }
+}
+
+/// Someone on a screen, as the street shows them.
+fn guest_of(guest: &crate::protocol::Guest) -> (String, iced::Color) {
+    (guest.name.clone(), to_iced(guest.color))
 }
 
 /// Doors for who sits past each neighbor, nearest first. Each person shows
@@ -2099,6 +2123,7 @@ fn far_doors(
                 boarded: false,
                 status: format!("{} doors away", doors.len() + 2),
                 status_color: muted(),
+                guest: person.guest.as_ref().map(guest_of),
             });
         }
         doors
@@ -2436,6 +2461,7 @@ mod tests {
             name: format!("P{id}"),
             color: Color::DEFAULT,
             open: id.is_multiple_of(2),
+            guest: None,
         }
     }
 
@@ -2447,6 +2473,7 @@ mod tests {
             edge: Some(edge),
             friend: true,
             party_ad: None,
+            guest: None,
             connected: true,
             door_open: true,
             mismatch: None,

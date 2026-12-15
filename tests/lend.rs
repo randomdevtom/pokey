@@ -216,3 +216,23 @@ async fn a_window_goes_to_the_nearer_side_and_only_that_side_controls_it() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_visitor_takes_the_window_under_their_pointer() {
+    let mut h = lender();
+    h.events
+        .send(LenderEvent::LendAt {
+            at: (300.0, 300.0),
+            to: Edge::Right,
+        })
+        .await
+        .unwrap();
+    let Message::Lend { id, .. } = h.next().await else {
+        panic!("expected the window to be lent");
+    };
+    assert!(id > 0);
+    timeout(Duration::from_secs(3), h.lending.wait_for(|n| *n == 1))
+        .await
+        .unwrap()
+        .unwrap();
+}
