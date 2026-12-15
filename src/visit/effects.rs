@@ -33,7 +33,10 @@ const FRAME: Duration = Duration::from_millis(40);
 struct GunLook {
     weapon: Weapon,
     color: Color,
+    /// Where the gunman stands (the pointer holding the gun).
     pos: (f64, f64),
+    /// Where it aims: the visitor's pointer, under the crosshair.
+    target: (f64, f64),
     /// How far the AK has climbed while firing, in degrees.
     climb: f64,
     shown: bool,
@@ -79,53 +82,59 @@ impl Default for Effects {
 }
 
 impl Effects {
-    /// Shows the visitor's gun with its muzzle at `x`,`y`.
-    pub fn show_gun(&self, overlay: &Overlay, x: f64, y: f64, weapon: Weapon, color: Color) {
-        let aim = self
+    /// Shows the visitor's gunman at `body`, aiming at the crosshair on
+    /// their pointer at `target`.
+    pub fn show_gun(
+        &self,
+        overlay: &Overlay,
+        body: (f64, f64),
+        target: (f64, f64),
+        weapon: Weapon,
+        color: Color,
+    ) {
+        let old = self
             .gun
             .lock()
             .unwrap()
             .map_or(fx::AIM_LEFT, |look| look.aim);
+        let aim = aim_from(body, target, old);
         *self.gun.lock().unwrap() = Some(GunLook {
             weapon,
             color,
-            pos: (x, y),
+            pos: body,
+            target,
             climb: 0.0,
             shown: true,
             aim,
             drawn: aim,
         });
         self.kick.fetch_add(1, Ordering::SeqCst);
-        overlay.show_gun(x, y, Some(fx::gun(weapon, color, aim, 0.0, 0.0, true)));
+        overlay.show_gun(
+            body.0,
+            body.1,
+            Some(fx::gun(weapon, color, aim, 0.0, 0.0, true)),
+        );
+        overlay.show_crosshair(target.0, target.1, Some(fx::crosshair(color)));
     }
 
-    /// The gun follows the pointer and turns toward where it goes.
-    pub fn move_gun(&self, overlay: &Overlay, x: f64, y: f64) {
+    /// The gunman walks to `body` and turns to the crosshair at `target`.
+    pub fn move_gun(&self, overlay: &Overlay, body: (f64, f64), target: (f64, f64)) {
         let mut redraw = None;
         if let Some(look) = self.gun.lock().unwrap().as_mut() {
-            look.aim = fx::turn(look.aim, x - look.pos.0, y - look.pos.1);
-            look.pos = (x, y);
+            look.aim = aim_from(body, target, look.aim);
+            look.pos = body;
+            look.target = target;
             if angle_between(look.aim, look.drawn) > TURN_STEP && look.climb == 0.0 {
                 look.drawn = look.aim;
                 redraw = Some((look.weapon, look.color, look.aim));
             }
         }
         overlay.show_gun(
-            x,
-            y,
+            body.0,
+            body.1,
             redraw.map(|(weapon, color, aim)| fx::gun(weapon, color, aim, 0.0, 0.0, true)),
         );
-    }
-
-    /// Where a shot from the visitor's gun at `x`,`y` lands: at its muzzle.
-    pub fn muzzle_at(&self, x: f64, y: f64) -> (f64, f64) {
-        match *self.gun.lock().unwrap() {
-            Some(look) if look.shown => {
-                let (dx, dy) = fx::muzzle(look.weapon, look.aim);
-                (x + dx, y + dy)
-            }
-            _ => (x, y),
-        }
+        overlay.show_crosshair(target.0, target.1, None);
     }
 
     pub fn hide_gun(&self, overlay: &Overlay) {
@@ -134,6 +143,7 @@ impl Effects {
         }
         self.kick.fetch_add(1, Ordering::SeqCst);
         overlay.hide_gun();
+        overlay.hide_crosshair();
     }
 
     /// Tips the AK up by `degrees` while it keeps firing (0: back level).
@@ -400,6 +410,17 @@ pub fn pellets(weapon: Weapon, x: f64, y: f64) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// Which way a gunman at `body` points to aim at `target` (radians, 0
+/// right); `old` when the two are on top of each other.
+pub fn aim_from(body: (f64, f64), target: (f64, f64), old: f64) -> f64 {
+    let (dx, dy) = (target.0 - body.0, target.1 - body.1);
+    if dx.hypot(dy) < 4.0 {
+        old
+    } else {
+        dy.atan2(dx).rem_euclid(std::f64::consts::TAU)
+    }
+}
+
 /// How far the gun turns before it's drawn again.
 pub const TURN_STEP: f64 = 0.06;
 
@@ -407,4 +428,24 @@ pub const TURN_STEP: f64 = 0.06;
 pub fn angle_between(a: f64, b: f64) -> f64 {
     let d = (a - b).rem_euclid(std::f64::consts::TAU);
     d.min(std::f64::consts::TAU - d)
+}
+
+#[cfg(test)]
+mod aim_tests {
+    use super::aim_from;
+
+    #[test]
+    fn the_gunman_aims_at_the_crosshair() {
+        let right = aim_from((0.0, 0.0), (100.0, 0.0), 1.0);
+        assert!(right.abs() < 1e-9, "{right}");
+        let down = aim_from((0.0, 0.0), (0.0, 50.0), 1.0);
+        assert!((down - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{down}");
+        let up_left = aim_from((10.0, 10.0), (0.0, 0.0), 0.0);
+        assert!(
+            (up_left - 1.25 * std::f64::consts::PI).abs() < 1e-9,
+            "{up_left}"
+        );
+        // On top of each other: keeps the way it pointed.
+        assert_eq!(aim_from((5.0, 5.0), (6.0, 5.0), 2.5), 2.5);
+    }
 }

@@ -47,7 +47,7 @@ Pokey is in early development. Today you can pair, open your doors, move your cu
 
 Lending a window works from Hyprland and Windows (there the window waits off-screen while it's away). Windows can only be lent while both doors are open.
 
-Cursor sharing works on Hyprland, Sway, Windows and macOS. On Sway, Pokey can't tell where your pointer is, so a crossing starts from the middle of the edge and the gun at home isn't there. On other Linux desktops (GNOME, KDE, X11) Pokey still pairs and connects, but nothing crosses yet.
+Cursor sharing works on Hyprland, Sway, Windows and macOS. On Sway, Pokey can't tell where your pointer is, so a crossing starts from the middle of the edge and the gun at home isn't there. On KDE, GNOME and other Wayland desktops, see the note under Install. On X11 Pokey pairs and connects, but nothing crosses yet.
 
 Run `pokey` (or open it from your launcher) and the Pokey window opens on your street: your front door in the middle, your friends' doors on either side, and a **+** at each end to add a door (drag the street sideways when it doesn't fit). One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open your door whenever you want visits: it lights up, and the path to a neighbor whose door is open lights up too. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
 
@@ -90,7 +90,7 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 ### Pull a gun
 
-- While you visit, press `Ctrl+Alt+G` and your pointer pulls a pistol. The gun turns toward wherever you move, and rounds land at its muzzle, a few pixels off each time. Clicks shoot instead of clicking: the gun kicks, a muzzle flash and shockwave, sparks, debris, smoke and a spent casing fly, the whole screen shakes, a cracked-glass hole stays in your friend's screen, and both computers go bang. Holes fade after 10 seconds.
+- While you visit, press `Ctrl+Alt+G` and a little pointer holding a pistol steps out beside yours, and your pointer becomes a crosshair. Move the mouse to aim (the gun always points at the crosshair) and walk the gunman around with `W`, `A`, `S` and `D` (those keys don't type while the gun is out). Rounds land on the crosshair, a few pixels off each time. Clicks shoot instead of clicking: the gun kicks, a muzzle flash and shockwave, sparks, debris, smoke and a spent casing fly, the whole screen shakes, a cracked-glass hole stays in your friend's screen, and both computers go bang. Holes fade after 10 seconds.
 - Press `Ctrl+Alt+G` again for an AK-47: it fires ten rounds a second while you hold the button, climbing and spreading as it goes (30 to a magazine: let go and pull again).
 - Again for a pump shotgun (six pellets, spread wide), again for a sniper rifle (one heavy round, then a second to work the bolt), then once more to put the gun away.
 - The **Gun shop** in Settings picks which guns `Ctrl+Alt+G` goes through.

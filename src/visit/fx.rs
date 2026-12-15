@@ -30,6 +30,8 @@ const BURST_CENTER: (f64, f64) = (160.0, 150.0);
 
 /// The skull marking a knocked-out pointer.
 pub const SKULL: i32 = 96;
+/// The crosshair a visitor aims their gun with, square.
+pub const CROSS: i32 = 44;
 
 /// How much screen the jolt shakes around a hit.
 pub const JOLT_W: i32 = 420;
@@ -520,6 +522,30 @@ pub fn hole(seed: u64, scale: f64, opacity: f64) -> Vec<u8> {
     canvas.bgra()
 }
 
+/// The crosshair on a visitor's pointer while they hold a gun: a ring and
+/// four ticks in their color, outlined dark, [`CROSS`] square, centered.
+pub fn crosshair(color: Color) -> Vec<u8> {
+    let mut c = Canvas::new(CROSS, CROSS);
+    let ink: Rgb = [16.0, 16.0, 22.0];
+    let mine: Rgb = [f64::from(color.r), f64::from(color.g), f64::from(color.b)];
+    let m = f64::from(CROSS) / 2.0;
+    let ticks = [
+        ((m, 3.0), (m, m - 7.0)),
+        ((m, m + 7.0), (m, f64::from(CROSS) - 3.0)),
+        ((3.0, m), (m - 7.0, m)),
+        ((m + 7.0, m), (f64::from(CROSS) - 3.0, m)),
+    ];
+    for (width, rgb) in [(5.5, ink), (2.5, mine)] {
+        c.ring(m, m, 12.0, width, rgb, 1.0);
+        for &(a, b) in &ticks {
+            c.line(a, b, width, rgb, rgb, 1.0);
+        }
+    }
+    c.disc(m, m, 2.6, ink, 1.0);
+    c.disc(m, m, 1.4, mine, 1.0);
+    c.bgra()
+}
+
 /// A cartoon skull over crossed bones, [`SKULL`] square, faded to `opacity`.
 pub fn skull(opacity: f64) -> Vec<u8> {
     let mut c = Canvas::new(SKULL, SKULL);
@@ -976,6 +1002,7 @@ mod tests {
 
     #[test]
     fn sprites_have_their_sizes() {
+        assert_eq!(crosshair(RED).len(), (CROSS * CROSS * 4) as usize);
         for weapon in Weapon::ALL {
             assert_eq!(
                 gun(weapon, RED, AIM_LEFT, 0.0, 0.0, true).len(),

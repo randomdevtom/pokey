@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use super::fx::{BURST_H, BURST_W, GUN_H, GUN_HOTSPOT, GUN_W, HOLE, JOLT_H, JOLT_W, SKULL};
+use super::fx::{BURST_H, BURST_W, CROSS, GUN_H, GUN_HOTSPOT, GUN_W, HOLE, JOLT_H, JOLT_W, SKULL};
 use crate::{
     config::{Color, Edge},
     protocol::FULL_HEALTH,
@@ -68,6 +68,8 @@ enum SpriteKind {
     Jolt,
     /// The visitor's gun, in place of the arrow.
     Gun,
+    /// Where the visitor's gun aims: on their pointer.
+    Crosshair,
     /// Bullet holes, reused in turn.
     Hole(u8),
     /// A shot's flash, sparks, debris, smoke and casing, reused in turn.
@@ -98,14 +100,15 @@ impl SpriteKind {
         all[after + 1] = SpriteKind::Bubble;
         all[after + 2] = SpriteKind::Finger;
         all[after + 3] = SpriteKind::Gun;
+        all[after + 4] = SpriteKind::Crosshair;
         let mut j = 0;
         while j < BURSTS as usize {
-            all[after + 4 + j] = SpriteKind::Burst(j as u8);
+            all[after + 5 + j] = SpriteKind::Burst(j as u8);
             j += 1;
         }
-        all[after + 4 + BURSTS as usize] = SpriteKind::Skull;
-        all[after + 5 + BURSTS as usize] = SpriteKind::MyGun;
-        all[after + 6 + BURSTS as usize] = SpriteKind::Hud;
+        all[after + 5 + BURSTS as usize] = SpriteKind::Skull;
+        all[after + 6 + BURSTS as usize] = SpriteKind::MyGun;
+        all[after + 7 + BURSTS as usize] = SpriteKind::Hud;
         all
     };
 
@@ -118,6 +121,7 @@ impl SpriteKind {
             SpriteKind::Finger => (FINGER, FINGER),
             SpriteKind::Jolt => (JOLT_W, JOLT_H),
             SpriteKind::Gun => (GUN_W, GUN_H),
+            SpriteKind::Crosshair => (CROSS, CROSS),
             SpriteKind::Hole(_) => (HOLE, HOLE),
             SpriteKind::Burst(_) => (BURST_W, BURST_H),
             SpriteKind::Skull => (SKULL, SKULL),
@@ -136,6 +140,7 @@ impl SpriteKind {
             SpriteKind::Finger => (FINGER as f64 / 2.0, FINGER as f64 / 2.0),
             SpriteKind::Jolt => (JOLT_W as f64 / 2.0, JOLT_H as f64 / 2.0),
             SpriteKind::Gun => GUN_HOTSPOT,
+            SpriteKind::Crosshair => (CROSS as f64 / 2.0, CROSS as f64 / 2.0),
             SpriteKind::Hole(_) => (HOLE as f64 / 2.0, HOLE as f64 / 2.0),
             SpriteKind::Burst(_) => (BURST_W as f64 / 2.0, BURST_H as f64 / 2.0),
             SpriteKind::Skull => (SKULL as f64 / 2.0, SKULL as f64 / 2.0),
@@ -246,6 +251,23 @@ impl Overlay {
     pub fn hide_gun(&self) {
         self.send(Command::Hide {
             sprite: SpriteKind::Gun,
+        });
+    }
+
+    /// Shows the visitor's crosshair (a [`fx::crosshair`]) centered on
+    /// `x`,`y`; `None` only moves it.
+    pub fn show_crosshair(&self, x: f64, y: f64, pixels: Option<Vec<u8>>) {
+        self.send(Command::Show {
+            sprite: SpriteKind::Crosshair,
+            x: x - CROSS as f64 / 2.0,
+            y: y - CROSS as f64 / 2.0,
+            pixels: pixels.map(Arc::new),
+        });
+    }
+
+    pub fn hide_crosshair(&self) {
+        self.send(Command::Hide {
+            sprite: SpriteKind::Crosshair,
         });
     }
 
@@ -486,7 +508,7 @@ pub const HOLES: u8 = 24;
 pub const BURSTS: u8 = 4;
 /// Every sprite: screen, jolt, cursor, bubble, finger, gun, the holes, the
 /// bursts, the skull, my own gun and the health bars.
-const SPRITES: usize = 9 + HOLES as usize + BURSTS as usize;
+const SPRITES: usize = 10 + HOLES as usize + BURSTS as usize;
 
 /// The health bars at the top of the owner's screen in battle.
 pub const HUD_W: i32 = 520;
@@ -1150,6 +1172,7 @@ mod linux {
                     SpriteKind::Finger => "pokey-finger",
                     SpriteKind::Jolt => "pokey-jolt",
                     SpriteKind::Gun => "pokey-gun",
+                    SpriteKind::Crosshair => "pokey-crosshair",
                     SpriteKind::Hole(_) => "pokey-hole",
                     SpriteKind::Burst(_) => "pokey-burst",
                     SpriteKind::Skull => "pokey-skull",

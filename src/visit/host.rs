@@ -46,8 +46,20 @@ pub const KNOCKOUT: Duration = Duration::from_secs(5);
 /// My gun goes away by itself after this long without a shot, so the left
 /// button never stays taken by mistake.
 const GUN_IDLE: Duration = Duration::from_secs(120);
-/// How often my gun follows my pointer.
+/// How often my gun follows my pointer, and a visitor's gunman walks.
 const GUN_FOLLOW: Duration = Duration::from_millis(16);
+/// How fast a visitor's gunman walks with W, A, S and D, in pixels a second.
+const WALK_SPEED: f64 = 650.0;
+/// Where a visitor's gunman stands when the gun comes out: this far behind
+/// and below their pointer.
+const GUNMAN_START: (f64, f64) = (-140.0, 70.0);
+/// W, A, S and D (evdev codes): walk up, left, down, right.
+const WALK_KEYS: [(u32, (f64, f64)); 4] = [
+    (17, (0.0, -1.0)),
+    (30, (-1.0, 0.0)),
+    (31, (0.0, 1.0)),
+    (32, (1.0, 0.0)),
+];
 /// A trigger this soon after a visitor's own click is that click (Hyprland
 /// binds see emulated clicks too): ignored.
 const VISITOR_CLICK: Duration = Duration::from_millis(150);
@@ -135,6 +147,12 @@ struct Visit {
     gun: Option<Weapon>,
     /// Which gun (not the arrow) is on screen.
     showing_gun: Option<Weapon>,
+    /// Where the gunman stands while the gun is out: it aims at `pos`.
+    gunman: (f64, f64),
+    /// The walk keys (W, A, S, D) held, kept from the desktop.
+    walking: HashSet<u32>,
+    /// When the gunman last took a step.
+    walked: Instant,
     /// The AK's trigger, while it is held.
     trigger: Option<Trigger>,
     /// The visitor wants my whole screen at full size, not the bubble.
@@ -258,14 +276,21 @@ impl Host {
             let visitor = &visit.who;
             if let Some(weapon) = gun {
                 overlay.hide_cursor();
-                self.effects.show_gun(overlay, x, y, weapon, visitor.color);
+                if visit.showing_gun.is_none() {
+                    // The gun just came out: the gunman steps in beside the
+                    // pointer, which becomes the crosshair.
+                    visit.gunman = visit.bounds.clamp(x + GUNMAN_START.0, y + GUNMAN_START.1);
+                }
+                self.effects
+                    .show_gun(overlay, visit.gunman, (x, y), weapon, visitor.color);
             } else {
+                visit.walking.clear();
                 self.effects.hide_gun(overlay);
                 overlay.show_cursor(x, y, visitor.color, &visitor.name);
             }
             visit.showing_gun = gun;
         } else if gun.is_some() {
-            self.effects.move_gun(overlay, x, y);
+            self.effects.move_gun(overlay, visit.gunman, (x, y));
         } else {
             overlay.move_cursor(x, y);
         }
@@ -286,8 +311,8 @@ impl Host {
             return;
         }
         self.visitor_fired = Instant::now();
+        // The round lands on the crosshair (the visitor's pointer).
         let (from, (x, y)) = (visit.from, visit.pos);
-        let (x, y) = self.effects.muzzle_at(x, y);
         let (x, y) = aim(weapon, round, x, y);
         let (x, y) = visit.bounds.clamp(x, y);
         if visit.battle {
@@ -540,12 +565,56 @@ impl Host {
             }
             landed
                 .iter()
-                .filter(|(lx, ly)| (v.pos.0 - lx).hypot(v.pos.1 - ly) <= HIT_RADIUS)
+                .filter(|(lx, ly)| {
+                    // The visitor is their pointer, or their gunman while
+                    // the gun is out.
+                    let at = if v.showing_gun.is_some() {
+                        v.gunman
+                    } else {
+                        v.pos
+                    };
+                    (at.0 - lx).hypot(at.1 - ly) <= HIT_RADIUS
+                })
                 .count() as u8
         });
         if hits > 0 {
             self.hit_visitor(weapon.damage().saturating_mul(hits)).await;
         }
+    }
+
+    /// A visitor's gunman is walking (W, A, S or D held, gun out).
+    fn walking(&self) -> bool {
+        self.visit
+            .as_ref()
+            .is_some_and(|v| !v.walking.is_empty() && v.showing_gun.is_some())
+    }
+
+    /// The visitor's gunman takes a step for the walk keys held.
+    fn walk(&mut self) {
+        let Some(visit) = self.visit.as_mut() else {
+            return;
+        };
+        if visit.walking.is_empty() || visit.showing_gun.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(visit.walked).as_secs_f64().min(0.05);
+        visit.walked = now;
+        let (mut dx, mut dy) = (0.0, 0.0);
+        for (key, (kx, ky)) in WALK_KEYS {
+            if visit.walking.contains(&key) {
+                dx += kx;
+                dy += ky;
+            }
+        }
+        let length = f64::hypot(dx, dy);
+        if length == 0.0 {
+            return;
+        }
+        let step = WALK_SPEED * dt / length;
+        let (x, y) = visit.gunman;
+        visit.gunman = visit.bounds.clamp(x + dx * step, y + dy * step);
+        self.draw_pointer(false);
     }
 
     /// My gun follows my pointer, and goes away after a while unused.
@@ -692,7 +761,10 @@ impl Host {
                 _ = fire_at(next_round) => self.auto_fire().await,
                 _ = fire_at(my_next_round) => self.my_auto_fire().await,
                 Some(pressed) = self.triggers.1.recv() => self.on_trigger(pressed).await,
-                _ = gun_tick.tick(), if self.my_gun.is_some() => self.gun_follow(),
+                _ = gun_tick.tick(), if self.my_gun.is_some() || self.walking() => {
+                    self.gun_follow();
+                    self.walk();
+                }
                 event = events.recv() => match event {
                     None => break,
                     Some(HostEvent::Message(from, message)) => self.on_message(from, message).await,
@@ -888,6 +960,9 @@ impl Host {
             last_warp: now,
             gun,
             showing_gun: None,
+            gunman: pos,
+            walking: HashSet::new(),
+            walked: now,
             trigger: None,
             full,
             battle: false,
@@ -1013,6 +1088,19 @@ impl Host {
                 }
             }
             Input::Key { key, pressed } => {
+                // With the gun out, W, A, S and D walk the gunman instead of
+                // typing (a key held from before still lets go normally).
+                let walk_key = WALK_KEYS.iter().any(|(k, _)| *k == key);
+                if walk_key && pressed && visit.showing_gun.is_some() {
+                    if visit.walking.is_empty() {
+                        visit.walked = Instant::now();
+                    }
+                    visit.walking.insert(key);
+                    return Ok(());
+                }
+                if walk_key && !pressed && visit.walking.remove(&key) {
+                    return Ok(());
+                }
                 if pressed {
                     visit.keys.insert(key);
                 } else if !visit.keys.remove(&key) {
