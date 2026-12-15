@@ -200,3 +200,33 @@ fn now_ms() -> u32 {
         .map(|d| d.as_millis() as u32)
         .unwrap_or(0)
 }
+
+/// Puts my pointer just inside `edge`, where it is along it now, and pushes
+/// it across: the crossing starts as if I'd slid it there myself.
+pub async fn go_in(desktop: &dyn crate::desktop::Desktop, edge: crate::config::Edge) -> Result<()> {
+    use crate::config::Edge;
+    let bounds = desktop.bounds()?;
+    let along = match desktop.cursor() {
+        Ok((x, y)) => bounds.along(edge, x, y),
+        Err(_) => 0.5,
+    };
+    // A little way in, so the push below is movement into the edge.
+    let (x, y) = bounds.point_on(edge, along);
+    let (inward_x, inward_y) = match edge {
+        Edge::Left => (40.0, 0.0),
+        Edge::Right => (-40.0, 0.0),
+        Edge::Top => (0.0, 40.0),
+        Edge::Bottom => (0.0, -40.0),
+    };
+    desktop.warp(x + inward_x, y + inward_y)?;
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let mut emulator = Emulator::native();
+    for _ in 0..12 {
+        let (dx, dy) = (-inward_x / 4.0, -inward_y / 4.0);
+        emulator
+            .apply(crate::protocol::Input::Motion { dx, dy })
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+    }
+    Ok(())
+}

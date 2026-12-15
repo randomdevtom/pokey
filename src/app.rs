@@ -248,6 +248,9 @@ pub enum Pairing {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     SetDoor(bool),
+    /// Takes my pointer across that edge to the neighbor there, as if I'd
+    /// slid it over.
+    GoIn(Edge),
     SetKeepDoorOpen(bool),
     SetProfile(Profile),
     /// Moves the neighbor behind `from` to the `to` edge (mirrored on their
@@ -518,6 +521,9 @@ pub async fn run(
         ScreenKind::Off => None,
     };
     let (relaying_tx, mut relaying) = watch::channel::<Option<Edge>>(None);
+    // "Go in": my pointer is pushed across the edge for me.
+    let go_in_desktop = visiting.desktop.clone();
+    let go_in_native = matches!(visiting.emulator, Emulator::Native { .. });
     let host = Host::new(
         visiting.desktop.clone(),
         visiting.emulator,
@@ -916,6 +922,22 @@ pub async fn run(
                             let _ = files_tx.send(FilesEvent::Send { path, to }).await;
                         }
                         None => info!("send a file to whom? Say which side (nobody connected there, or more than one neighbor)"),
+                    }
+                }
+                Some(Command::GoIn(edge)) => {
+                    if visiting_now.borrow().is_some() {
+                        info!("you're visiting already");
+                    } else if !neighbors.iter().any(|n| n.state.edge == edge && n.state.connected) {
+                        info!(%edge, "nobody to visit there right now");
+                    } else if go_in_native {
+                        let desktop = go_in_desktop.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = crate::visit::go_in(desktop.as_ref(), edge).await {
+                                warn!("couldn't take your pointer across: {e:#}");
+                            }
+                        });
+                    } else {
+                        info!(%edge, "going in (simulated)");
                     }
                 }
                 Some(Command::SetBlocked { edge, blocked }) => {

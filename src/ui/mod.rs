@@ -294,6 +294,8 @@ enum Message {
     SaveName,
     ColorPicked(Color),
     SelectSeat(Edge),
+    /// Takes my pointer straight onto that neighbor's screen.
+    GoIn(Edge),
     AddFriend(Edge),
     CloseAdd,
     Tab(Tab),
@@ -621,6 +623,7 @@ impl Ui {
                 }
             }
             Message::CancelPairing => self.send(Command::CancelPairing),
+            Message::GoIn(edge) => self.send(Command::GoIn(edge)),
             Message::Forget(edge) => self.confirm_forget = Some(edge),
             Message::ReturnLent => self.send(Command::ReturnLent),
             Message::ConfirmForget(yes) => {
@@ -1294,6 +1297,14 @@ impl Ui {
         }
 
         let mut actions = row![].spacing(8);
+        if friend.connected && !friend.blocked {
+            actions = actions.push(
+                button(text(format!("Go to {}'s screen", friend.name)).size(13))
+                    .padding([7, 12])
+                    .style(primary_button)
+                    .on_press(Message::GoIn(friend.edge)),
+            );
+        }
         if friend.connected {
             actions = actions.push(
                 button(text(format!("Send {} a file…", friend.name)).size(13))
