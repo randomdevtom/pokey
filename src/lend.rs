@@ -731,21 +731,29 @@ pub fn native_parking(saved: Option<std::path::PathBuf>) -> Result<Box<dyn Parki
     {
         Ok(Box::new(windows::WindowsParking::new(saved)))
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::MacParking::new(saved)))
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = saved;
         bail!("lending windows is not supported on this system yet")
     }
 }
 
-/// How lent windows are captured here: parked windows on Windows sit off
-/// every monitor, so they are drawn by handle.
+/// How lent windows are captured here: parked windows on Windows and macOS
+/// sit off every monitor, so they are drawn by handle.
 pub fn native_screen() -> Result<Box<dyn Screen>> {
     #[cfg(windows)]
     {
         windows::parked_screen()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::parked_screen()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         crate::visit::screen::native()
     }
@@ -755,6 +763,10 @@ pub fn native_screen() -> Result<Box<dyn Screen>> {
 #[path = "lend_windows.rs"]
 mod windows;
 
+#[cfg(target_os = "macos")]
+#[path = "lend_macos.rs"]
+mod macos;
+
 /// Brings home windows a previous Pokey left parked (it was killed, crashed,
 /// or the computer lost power), and removes the hidden monitor. Run once at
 /// start, by the Pokey that holds the single-instance lock.
@@ -763,7 +775,9 @@ pub fn rescue_left_behind(saved: &std::path::Path) {
     hyprland::rescue(saved);
     #[cfg(windows)]
     windows::rescue(saved);
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    macos::rescue(saved);
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     let _ = std::fs::remove_file(saved);
 }
 

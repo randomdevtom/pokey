@@ -5063,6 +5063,7 @@ dependencies = [
  "input-event",
  "iroh",
  "jpeg-encoder",
+ "keycode",
  "ksni",
  "magic-wormhole",
  "objc2 0.6.5",
