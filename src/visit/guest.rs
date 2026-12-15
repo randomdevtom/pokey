@@ -850,10 +850,25 @@ fn capture_problem(e: &anyhow::Error) -> String {
 
 async fn create_capture() -> anyhow::Result<InputCapture> {
     #[cfg(target_os = "linux")]
-    let backend = Some(input_capture::Backend::LayerShell);
+    {
+        // Layer shell where the compositor has it (Hyprland, Sway, KDE);
+        // else the desktop portal's input capture (GNOME, KDE).
+        match InputCapture::new(Some(input_capture::Backend::LayerShell)).await {
+            Ok(capture) => Ok(capture),
+            Err(layer) => {
+                debug!(
+                    "layer-shell cursor capture unavailable ({layer}), trying the desktop portal"
+                );
+                InputCapture::new(Some(input_capture::Backend::InputCapturePortal))
+                    .await
+                    .map_err(|portal| anyhow::anyhow!("{layer}; the desktop portal: {portal}"))
+            }
+        }
+    }
     #[cfg(not(target_os = "linux"))]
-    let backend = None;
-    Ok(InputCapture::new(backend).await?)
+    {
+        Ok(InputCapture::new(None).await?)
+    }
 }
 
 /// Gives the cursor back. A compositor that doesn't answer within

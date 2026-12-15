@@ -106,8 +106,13 @@ pub fn native() -> Result<Arc<dyn Desktop>> {
         if let Ok(sway) = sway::Sway::connect() {
             return Ok(Arc::new(sway));
         }
-        Ok(Arc::new(hyprland::Hyprland::connect().map_err(|_| {
-            anyhow::anyhow!("cursor sharing on Linux needs Hyprland or Sway for now")
+        if let Ok(hyprland) = hyprland::Hyprland::connect() {
+            return Ok(Arc::new(hyprland));
+        }
+        // KDE, GNOME and the rest: no way to ask where the pointer is, but
+        // the screens are known and the pointer can be moved.
+        Ok(Arc::new(wayland::Wayland::connect().map_err(|e| {
+            anyhow::anyhow!("cursor sharing on Linux needs a Wayland desktop: {e:#}")
         })?))
     }
     #[cfg(windows)]
@@ -182,6 +187,159 @@ impl Desktop for FakeDesktop {
         *self.cursor.lock().expect("fake cursor") = (x, y);
         Ok(())
     }
+}
+
+/// Any Wayland desktop without its own way to talk to Pokey (KDE, GNOME
+/// and others): the monitors come from the compositor's outputs, and the
+/// pointer is moved with emulated input (pushed into the top-left corner,
+/// then on by the distance). Where the pointer is can't be asked.
+#[cfg(target_os = "linux")]
+pub mod wayland {
+    use std::sync::{Mutex, mpsc};
+
+    use smithay_client_toolkit::{
+        delegate_output, delegate_registry,
+        output::{OutputHandler, OutputState},
+        reexports::client::{
+            Connection, EventQueue, QueueHandle,
+            globals::{GlobalList, registry_queue_init},
+            protocol::wl_output,
+        },
+        registry::{ProvidesRegistryState, RegistryState},
+        registry_handlers,
+    };
+
+    use super::*;
+    use crate::{protocol::Input, visit::Emulator};
+
+    type Move = ((f64, f64), mpsc::Sender<Result<()>>);
+
+    pub struct Wayland {
+        outputs: Mutex<(EventQueue<State>, State)>,
+        mover: mpsc::Sender<Move>,
+    }
+
+    struct State {
+        registry: RegistryState,
+        outputs: OutputState,
+    }
+
+    impl Wayland {
+        pub fn connect() -> Result<Wayland> {
+            let conn = Connection::connect_to_env()?;
+            let (globals, mut queue): (GlobalList, EventQueue<State>) = registry_queue_init(&conn)?;
+            let qh = queue.handle();
+            let mut state = State {
+                registry: RegistryState::new(&globals),
+                outputs: OutputState::new(&globals, &qh),
+            };
+            queue.roundtrip(&mut state)?;
+            queue.roundtrip(&mut state)?;
+            let (mover, jobs) = mpsc::channel::<Move>();
+            std::thread::Builder::new()
+                .name("pokey-pointer".into())
+                .spawn(move || {
+                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    let mut emulator = Emulator::native();
+                    for ((dx, dy), reply) in jobs {
+                        let moved = runtime.block_on(emulator.apply(Input::Motion { dx, dy }));
+                        let _ = reply.send(moved);
+                    }
+                })?;
+            let desktop = Wayland {
+                outputs: Mutex::new((queue, state)),
+                mover,
+            };
+            desktop.bounds()?;
+            Ok(desktop)
+        }
+
+        fn push(&self, dx: f64, dy: f64) -> Result<()> {
+            let (reply, answer) = mpsc::channel();
+            self.mover
+                .send(((dx, dy), reply))
+                .map_err(|_| anyhow::anyhow!("moving the pointer stopped"))?;
+            answer
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .map_err(|_| anyhow::anyhow!("moving the pointer took too long"))?
+        }
+    }
+
+    impl Desktop for Wayland {
+        fn bounds(&self) -> Result<Rect> {
+            self.monitors()?
+                .into_iter()
+                .reduce(|a, b| a.union(&b))
+                .ok_or_else(|| anyhow::anyhow!("the compositor lists no screens"))
+        }
+
+        fn monitors(&self) -> Result<Vec<Rect>> {
+            let mut guard = self
+                .outputs
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?;
+            let (queue, state) = &mut *guard;
+            queue.dispatch_pending(state)?;
+            Ok(state
+                .outputs
+                .outputs()
+                .filter_map(|output| {
+                    let info = state.outputs.info(&output)?;
+                    let (x, y) = info.logical_position?;
+                    let (w, h) = info.logical_size?;
+                    Some(Rect {
+                        x: x as f64,
+                        y: y as f64,
+                        w: w as f64,
+                        h: h as f64,
+                    })
+                })
+                .collect())
+        }
+
+        fn cursor(&self) -> Result<(f64, f64)> {
+            bail!("this desktop doesn't tell where the pointer is")
+        }
+
+        fn warp(&self, x: f64, y: f64) -> Result<()> {
+            let bounds = self.bounds()?;
+            // Into the corner (the desktop stops it there), then out by
+            // the distance.
+            self.push(-(bounds.w + bounds.h) * 2.0, -(bounds.w + bounds.h) * 2.0)?;
+            self.push(x - bounds.x, y - bounds.y)
+        }
+    }
+
+    impl OutputHandler for State {
+        fn output_state(&mut self) -> &mut OutputState {
+            &mut self.outputs
+        }
+        fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+        fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        }
+        fn output_destroyed(
+            &mut self,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+            _: wl_output::WlOutput,
+        ) {
+        }
+    }
+
+    impl ProvidesRegistryState for State {
+        fn registry(&mut self) -> &mut RegistryState {
+            &mut self.registry
+        }
+        registry_handlers![OutputState];
+    }
+
+    delegate_output!(State);
+    delegate_registry!(State);
 }
 
 #[cfg(target_os = "linux")]

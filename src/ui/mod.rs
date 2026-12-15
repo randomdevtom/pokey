@@ -351,7 +351,7 @@ enum Message {
         id: u32,
         to: Edge,
     },
-    SendDropped(Edge),
+    SendDropped([u8; 32]),
     ForgetDropped,
     /// Closing the window without a tray: minimize instead.
     CloseRequested(window::Id),
@@ -539,11 +539,11 @@ impl Ui {
             Message::WindowOpened => {}
             Message::Proxy(event) => return self.on_proxy(event),
             Message::PassBorrowed { id, to } => self.send(Command::PassBorrowed { id, to }),
-            Message::SendDropped(to) => {
+            Message::SendDropped(id) => {
                 if let Some(path) = self.dropped.take() {
                     self.send(Command::SendFile {
                         path,
-                        to: Some(FileTo::Side(to)),
+                        to: Some(FileTo::Friend(id)),
                     });
                 }
             }
@@ -1258,16 +1258,35 @@ impl Ui {
             let size = std::fs::metadata(path)
                 .map(|m| format!(" ({})", size_text(m.len())))
                 .unwrap_or_default();
-            let mut choices = row![].spacing(8);
-            for edge in [Edge::Left, Edge::Right] {
-                if let Some(friend) = connected(edge) {
-                    choices = choices.push(
-                        button(text(format!("To {}", friend.name)).size(14))
-                            .padding([8, 14])
-                            .style(primary_button)
-                            .on_press(Message::SendDropped(edge)),
-                    );
-                }
+            // Everyone connected, my street in order (left far to near,
+            // then right near to far), then the rest.
+            let mut online: Vec<&FriendState> = self
+                .state
+                .friends
+                .iter()
+                .filter(|f| f.connected && !f.blocked)
+                .collect();
+            online.sort_by_key(|f| match f.edge {
+                Some(Edge::Left) => -1 - i64::from(f.place),
+                Some(_) => 1 + i64::from(f.place),
+                None => i64::MAX,
+            });
+            let anyone = !online.is_empty();
+            let mut choices = iced::widget::Row::new().spacing(8);
+            for friend in online {
+                choices = choices.push(
+                    button(
+                        row![
+                            dot(to_iced(friend.color), 10.0),
+                            text(format!("To {}", friend.name)).size(14)
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 14])
+                    .style(primary_button)
+                    .on_press(Message::SendDropped(friend.id)),
+                );
             }
             choices = choices.push(
                 button(text("Cancel").size(14))
@@ -1277,14 +1296,14 @@ impl Ui {
             );
             let mut ask =
                 column![text(format!("Send {name}{size}")).size(16).font(BOLD)].spacing(10);
-            if connected(Edge::Left).is_none() && connected(Edge::Right).is_none() {
+            if !anyone {
                 ask = ask.push(
                     text("Nobody is connected right now.")
                         .size(13)
                         .color(muted()),
                 );
             }
-            notices.push(notice(ask.push(choices)));
+            notices.push(notice(ask.push(choices.wrap())));
         }
 
         for offer in &self.state.files.offers {
