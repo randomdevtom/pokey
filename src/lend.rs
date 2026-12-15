@@ -77,6 +77,12 @@ pub trait Parking: Send {
     fn resize(&mut self, address: &str, size: (u32, u32)) -> Result<Rect>;
     /// Puts the window back where it was.
     fn unpark(&mut self, window: &WindowInfo) -> Result<()>;
+    /// Hands a pointer event at `at` (desktop coordinates, inside the
+    /// parked window) straight to the window; `false` if this parking
+    /// can't, and the pointer must go there instead.
+    fn pointer(&mut self, _address: &str, _at: (f64, f64), _input: &Input) -> Result<bool> {
+        Ok(false)
+    }
     /// Presses `key` (an evdev code) with `mods` held, in that window,
     /// without focusing it.
     fn send_key(&mut self, address: &str, mods: &[&str], key: u32) -> Result<()>;
@@ -310,6 +316,12 @@ impl Lender {
             lent.rect.x + (at.0.clamp(0.0, 1.0) * lent.rect.w).min(lent.rect.w - 1.0),
             lent.rect.y + (at.1.clamp(0.0, 1.0) * lent.rect.h).min(lent.rect.h - 1.0),
         );
+        if !matches!(input, Input::Key { .. }) {
+            let address = lent.window.address.clone();
+            if self.parking.pointer(&address, point, &input)? {
+                return Ok(());
+            }
+        }
         match input {
             Input::Motion { .. } => {
                 if !lent.buttons.is_empty() {
@@ -705,12 +717,33 @@ pub fn native_parking(saved: Option<std::path::PathBuf>) -> Result<Box<dyn Parki
         parking.saved = saved;
         Ok(Box::new(parking))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        Ok(Box::new(windows::WindowsParking::new(saved)))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = saved;
         bail!("lending windows is not supported on this system yet")
     }
 }
+
+/// How lent windows are captured here: parked windows on Windows sit off
+/// every monitor, so they are drawn by handle.
+pub fn native_screen() -> Result<Box<dyn Screen>> {
+    #[cfg(windows)]
+    {
+        windows::parked_screen()
+    }
+    #[cfg(not(windows))]
+    {
+        crate::visit::screen::native()
+    }
+}
+
+#[cfg(windows)]
+#[path = "lend_windows.rs"]
+mod windows;
 
 /// Brings home windows a previous Pokey left parked (it was killed, crashed,
 /// or the computer lost power), and removes the hidden monitor. Run once at
@@ -718,7 +751,9 @@ pub fn native_parking(saved: Option<std::path::PathBuf>) -> Result<Box<dyn Parki
 pub fn rescue_left_behind(saved: &std::path::Path) {
     #[cfg(target_os = "linux")]
     hyprland::rescue(saved);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    windows::rescue(saved);
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = std::fs::remove_file(saved);
 }
 
