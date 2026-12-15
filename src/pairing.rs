@@ -103,6 +103,62 @@ pub async fn join(
     friend_from(theirs, my_id, edge)
 }
 
+const INVITE_APP_ID: &str = "github.com/randomdevtom/pokey/party";
+
+fn invite_config() -> AppConfig<serde_json::Value> {
+    AppConfig {
+        id: AppID::new(INVITE_APP_ID),
+        rendezvous_url: rendezvous::DEFAULT_RENDEZVOUS_SERVER.into(),
+        app_version: serde_json::json!({ "pokey": PAIRING_VERSION }),
+    }
+}
+
+/// Makes a short code (like `7-guitar-ocean`) for one person to join a
+/// party with, hands it to `show_code`, and gives them the long party code
+/// when they type it in.
+pub async fn invite(party_code: &str, show_code: impl FnOnce(&str)) -> Result<()> {
+    let mailbox = MailboxConnection::create(invite_config(), CODE_WORDS)
+        .await
+        .context("could not reach the pairing server")?;
+    show_code(&mailbox.code().to_string());
+    let mut wormhole = Wormhole::connect(mailbox)
+        .await
+        .context("the invite failed (wrong code?)")?;
+    wormhole.send_json(&party_code).await?;
+    wormhole.close().await?;
+    Ok(())
+}
+
+/// Turns a short invite code into the long party code.
+pub async fn redeem(code: &str) -> Result<String> {
+    let code: Code = code
+        .trim()
+        .parse()
+        .map_err(|e| anyhow!("that isn't a party code: {e}"))?;
+    let mailbox = MailboxConnection::connect(invite_config(), code, false)
+        .await
+        .context("could not reach the pairing server, or the code has expired")?;
+    let mut wormhole = Wormhole::connect(mailbox)
+        .await
+        .context("joining failed (wrong code?)")?;
+    let party: String = wormhole
+        .receive_json()
+        .await?
+        .context("the host sent something that isn't a party")?;
+    wormhole.close().await?;
+    Ok(party)
+}
+
+/// A short code like `7-guitar-ocean`, not a long party code.
+pub fn is_short_code(code: &str) -> bool {
+    let code = code.trim();
+    code.split('-').count() == CODE_WORDS + 1
+        && code
+            .split('-')
+            .next()
+            .is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
 fn offer(me: &Profile, my_id: EndpointId, edge: Option<Edge>, seated: &[Seated]) -> Offer {
     Offer {
         version: PAIRING_VERSION,

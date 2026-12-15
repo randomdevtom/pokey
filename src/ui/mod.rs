@@ -257,6 +257,8 @@ struct Ui {
     party_code: String,
     /// The empty seat being filled: shows the pairing card for that side.
     adding: Option<Edge>,
+    /// Pairing a friend from the Friends tab, onto the list only.
+    adding_friend: bool,
     /// The neighbor whose details show.
     selected: Option<Edge>,
     /// The neighbor's details are open over the window.
@@ -312,6 +314,8 @@ enum Message {
     Party(Command),
     AddFriend(Edge),
     CloseAdd,
+    /// Pair a friend without a seat (Friends tab).
+    AddUnseated,
     Tab(Tab),
     CloseSheet,
     MoveFriend {
@@ -369,6 +373,7 @@ impl Ui {
             code: String::new(),
             party_code: String::new(),
             adding: None,
+            adding_friend: false,
             selected: None,
             sheet: false,
             tab: Tab::Row,
@@ -465,6 +470,7 @@ impl Ui {
                 ) && state.pairing == Pairing::Idle;
                 if paired || new_friend.is_some() && self.adding.is_some() {
                     self.adding = None;
+                    self.adding_friend = false;
                     self.code.clear();
                     if new_friend.is_some() {
                         self.selected = new_friend;
@@ -658,13 +664,24 @@ impl Ui {
                 self.adding = Some(edge);
                 self.confirm_forget = None;
             }
-            Message::CloseAdd => self.adding = None,
+            Message::CloseAdd => {
+                self.adding = None;
+                self.adding_friend = false;
+            }
+            Message::AddUnseated => {
+                self.adding_friend = true;
+                self.confirm_forget = None;
+            }
             Message::MoveFriend { from, to } => {
                 self.selected = Some(to);
                 self.send(Command::MoveFriend { from, to });
             }
             Message::GetCode => self.send(Command::StartPairing {
-                edge: self.adding_seat(),
+                edge: if self.adding_friend {
+                    None
+                } else {
+                    self.adding_seat()
+                },
             }),
             Message::CodeChanged(code) => self.code = code,
             Message::Join => {
@@ -808,12 +825,18 @@ impl Ui {
                     content = content.push(notice);
                 }
                 let pairing_busy = !matches!(self.state.pairing, Pairing::Idle);
-                if let Some(edge) = self.adding_seat().or(pairing_busy.then_some(Edge::Right)) {
-                    content = content.push(self.pairing_panel(edge));
+                if !self.adding_friend
+                    && let Some(edge) = self.adding_seat().or(pairing_busy.then_some(Edge::Right))
+                {
+                    content = content.push(self.pairing_panel(Some(edge)));
                 }
             }
             Tab::Friends => {
-                content = content.push(self.party_section()).push(self.friends_list());
+                content = content.push(self.party_section());
+                if self.adding_friend {
+                    content = content.push(self.pairing_panel(None));
+                }
+                content = content.push(self.friends_list());
             }
             Tab::Files => {
                 content = content.push(self.files_tab());
@@ -1485,7 +1508,7 @@ impl Ui {
             let code = self.party_code.trim().to_string();
             body = body.push(
                 row![
-                    text_input("Party code", &self.party_code)
+                    text_input("Their code, like 7-guitar-ocean", &self.party_code)
                         .on_input(Message::PartyCodeChanged)
                         .on_submit(Message::Party(Command::JoinPartyCode(code.clone())))
                         .padding(8)
@@ -1506,19 +1529,61 @@ impl Ui {
 
         body = body.push(
             text(if party.hosting {
-                "Your party. Share the code; anyone with it can join.".to_string()
+                "Your party. Invite people with a short code, one code per person.".to_string()
             } else {
                 format!("{}'s party.", party.host_name)
             })
             .size(13)
             .color(muted()),
         );
+        let invite: Element<'_, Message> = match self.state.party_invite.as_deref() {
+            None => button(text("Invite someone").size(14))
+                .padding([8, 14])
+                .style(primary_button)
+                .on_press(Message::Party(Command::InviteToParty))
+                .into(),
+            Some("") => row![
+                text("Getting a code…").size(14),
+                space::horizontal(),
+                button(text("Cancel").size(13))
+                    .padding([6, 12])
+                    .style(secondary_button)
+                    .on_press(Message::Party(Command::CancelInvite)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            Some(code) => column![
+                row![
+                    text(code.to_string()).size(22).font(MONO),
+                    space::horizontal(),
+                    button(text("Copy").size(13))
+                        .padding([6, 12])
+                        .style(secondary_button)
+                        .on_press(Message::CopyCode(code.to_string())),
+                    button(text("Cancel").size(13))
+                        .padding([6, 12])
+                        .style(secondary_button)
+                        .on_press(Message::Party(Command::CancelInvite)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("They type it in under Party on their Friends tab. Waiting for them…")
+                    .size(12)
+                    .color(muted()),
+            ]
+            .spacing(6)
+            .into(),
+        };
+        body = body.push(invite);
         body = body.push(
             row![
-                text(party.code.clone()).size(13).font(BOLD),
-                space::horizontal(),
-                button(text("Copy code").size(13))
-                    .padding([6, 12])
+                text("Or a link-style code for a group chat, good for everyone:")
+                    .size(12)
+                    .color(muted())
+                    .width(Length::Fill),
+                button(text("Copy long code").size(12))
+                    .padding([5, 10])
                     .style(secondary_button)
                     .on_press(Message::CopyCode(party.code.clone())),
             ]
@@ -1600,11 +1665,22 @@ impl Ui {
 
     /// Everyone I've paired with: where they sit, and their parties.
     fn friends_list(&self) -> Element<'_, Message> {
-        let mut body = column![heading("Friends")].spacing(12);
+        let mut body = column![
+            row![
+                heading("Friends"),
+                space::horizontal(),
+                button(text("Add a friend").size(13))
+                    .padding([6, 12])
+                    .style(primary_button)
+                    .on_press_maybe((!self.adding_friend).then_some(Message::AddUnseated)),
+            ]
+            .align_y(Alignment::Center)
+        ]
+        .spacing(12);
         let friends: Vec<&FriendState> = self.state.friends.iter().filter(|f| f.friend).collect();
         if friends.is_empty() {
             body = body.push(
-                text("No friends yet. Click an empty seat on the Row tab to pair with someone.")
+                text("No friends yet. Click Add a friend, or an empty seat on the Row tab.")
                     .size(13)
                     .color(muted()),
             );
@@ -1712,12 +1788,15 @@ impl Ui {
     }
 
     /// Pairing someone who will sit behind `edge`.
-    fn pairing_panel(&self, edge: Edge) -> Element<'_, Message> {
+    fn pairing_panel(&self, edge: Option<Edge>) -> Element<'_, Message> {
         let cancel = button(text("Cancel").size(14))
             .padding([8, 14])
             .style(secondary_button)
             .on_press(Message::CancelPairing);
-        let title = format!("Add someone on your {} side", side_name(edge));
+        let title = match edge {
+            Some(edge) => format!("Add someone on your {} side", side_name(edge)),
+            None => "Add a friend".to_string(),
+        };
         let body = match &self.state.pairing {
             Pairing::Contacting => column![
                 heading(title),
@@ -1788,7 +1867,10 @@ impl Ui {
                         .size(12)
                         .color(muted()),
                 ];
-                if let Some(name) = self.state.friend_on(edge).map(|f| f.name.clone()) {
+                if let Some(name) = edge
+                    .and_then(|edge| self.state.friend_on(edge))
+                    .map(|f| f.name.clone())
+                {
                     body = body.push(
                         text(format!("{name} sits there now: move or forget them first."))
                             .size(13)
@@ -1798,7 +1880,7 @@ impl Ui {
                 if let Pairing::Failed(error) = &self.state.pairing {
                     body = body.push(text(error).size(13).color(red_ink()));
                 }
-                if self.state.friends.is_empty() {
+                if self.state.friends.is_empty() && edge.is_some() {
                     body
                 } else {
                     body.push(

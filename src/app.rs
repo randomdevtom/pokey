@@ -55,6 +55,9 @@ pub struct AppState {
     pub party: Option<PartyView>,
     /// How joining a party went, while it's going or when it failed.
     pub party_note: Option<String>,
+    /// A short code inviting one person to my party: `None` without one,
+    /// empty while it's being made.
+    pub party_invite: Option<String>,
     /// Pokey starts (hidden) when I log in.
     pub start_at_login: bool,
     /// Why starting at login may not work here, or why turning it on
@@ -323,8 +326,11 @@ pub enum Command {
         host: [u8; 32],
         token: u64,
     },
-    /// Joins a party with its code.
+    /// Joins a party with its code: the long one, or a short invite.
     JoinPartyCode(String),
+    /// Makes a short code that lets one person into my party.
+    InviteToParty,
+    CancelInvite,
     LeaveParty,
     /// Host: moves someone one place on in the circle (or back).
     PartyMove {
@@ -418,6 +424,16 @@ pub enum Command {
     },
     CancelFile(u32),
     Quit,
+}
+
+/// How a short party invite is going.
+enum InviteEvent {
+    /// The code to read out.
+    Code(String),
+    /// The invited person got the party code (or it failed).
+    Sent(Result<()>),
+    /// A typed-in invite turned into the long party code.
+    Redeemed(Result<String>),
 }
 
 enum PairingEvent {
@@ -568,6 +584,10 @@ pub async fn run(
     let (joined_tx, mut joined) = mpsc::unbounded_channel::<Result<crate::config::Party>>();
     let mut party_note: Option<String> = None;
     let mut _party_join: Option<AbortOnDrop<()>> = None;
+    // Short invite codes: made for one person, or typed in to join.
+    let (invite_tx, mut invites) = mpsc::unbounded_channel::<InviteEvent>();
+    let mut party_invite: Option<String> = None;
+    let mut _invite_task: Option<AbortOnDrop<()>> = None;
 
     // Visiting: the host shows a visitor on my screen, the guest takes my
     // cursor to a neighbor's. Both talk to neighbors through `out`.
@@ -811,6 +831,7 @@ pub async fn run(
             guns: crate::protocol::shop(),
             party: party_view(&config, &neighbors, my_id),
             party_note: party_note.clone(),
+            party_invite: party_invite.clone(),
             start_at_login,
             start_at_login_note: start_at_login_note.clone(),
             me: config.me.clone(),
@@ -1184,6 +1205,32 @@ pub async fn run(
                         Err(e) => warn!("bad party host: {e}"),
                     }
                 }
+                Some(Command::InviteToParty) => {
+                    if let Some(party) = &config.party {
+                        let code = party.code();
+                        let events = invite_tx.clone();
+                        party_invite = Some(String::new());
+                        _invite_task = Some(AbortOnDrop(tokio::spawn(async move {
+                            let shown = events.clone();
+                            let result = pairing::invite(&code, move |short| {
+                                let _ = shown.send(InviteEvent::Code(short.to_string()));
+                            })
+                            .await;
+                            let _ = events.send(InviteEvent::Sent(result));
+                        }.in_current_span())));
+                    }
+                }
+                Some(Command::CancelInvite) => {
+                    _invite_task = None;
+                    party_invite = None;
+                }
+                Some(Command::JoinPartyCode(code)) if pairing::is_short_code(&code) => {
+                    party_note = Some("Looking up that code…".into());
+                    let events = invite_tx.clone();
+                    _invite_task = Some(AbortOnDrop(tokio::spawn(async move {
+                        let _ = events.send(InviteEvent::Redeemed(pairing::redeem(&code).await));
+                    }.in_current_span())));
+                }
                 Some(Command::JoinPartyCode(code)) => match crate::config::parse_party_code(&code) {
                     Ok((host, _)) if host == my_id => {
                         party_note = Some("That's your own party.".into());
@@ -1371,6 +1418,34 @@ pub async fn run(
                     }
                 }
             }
+            Some(event) = invites.recv() => match event {
+                InviteEvent::Code(code) => party_invite = Some(code),
+                InviteEvent::Sent(result) => {
+                    _invite_task = None;
+                    party_invite = None;
+                    if let Err(e) = result {
+                        info!("the party invite didn't go through: {e:#}");
+                        party_note = Some(format!("The invite didn't go through: {e:#}"));
+                    }
+                }
+                InviteEvent::Redeemed(Ok(code)) => {
+                    _invite_task = None;
+                    match crate::config::parse_party_code(&code) {
+                        Ok((host, _)) if host == my_id => {
+                            party_note = Some("That's your own party.".into());
+                        }
+                        Ok((host, token)) => {
+                            party_note = Some("Joining…".into());
+                            _party_join = Some(spawn_party_join(&endpoint, &links, host, token, &config.me, &joined_tx));
+                        }
+                        Err(e) => party_note = Some(format!("{e:#}")),
+                    }
+                }
+                InviteEvent::Redeemed(Err(e)) => {
+                    _invite_task = None;
+                    party_note = Some(format!("{e:#}"));
+                }
+            },
             Some(result) = joined.recv() => {
                 _party_join = None;
                 match result {
