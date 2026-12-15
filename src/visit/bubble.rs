@@ -39,7 +39,14 @@ pub const FULL_H: u32 = 1080;
 /// Frames a second at most; acknowledgements slow it to what the
 /// connection and the visitor's computer keep up with.
 const FPS: u64 = 30;
+/// The full-screen view aims higher: as smooth as the owner's computer can
+/// grab and encode (a slower one just sends fewer).
+const VIDEO_FPS: u64 = 60;
+/// Bubble frames sent ahead of the visitor's acknowledgements.
 const IN_FLIGHT: usize = 3;
+/// Video frames sent ahead: small, and over the internet an acknowledgement
+/// takes 100-250 ms, so 3 would cap the full view at 12-30 fps.
+const VIDEO_IN_FLIGHT: usize = 8;
 const QUALITY: u8 = 80;
 /// Frames not acknowledged after this long count as lost.
 pub const STALL: Duration = Duration::from_secs(1);
@@ -75,9 +82,12 @@ impl Streamer {
     /// `screen` is created on the streaming thread, when the first visitor
     /// arrives.
     pub fn spawn(
-        screen: impl Fn() -> Result<Box<dyn Screen>> + Send + 'static,
+        screen: impl Fn() -> Result<Box<dyn Screen>> + Send + Sync + 'static,
         out: Outbox,
     ) -> Streamer {
+        let screen: std::sync::Arc<dyn Fn() -> Result<Box<dyn Screen>> + Send + Sync> =
+            std::sync::Arc::new(screen);
+        let screen = move || super::screen::prefetching(screen.clone());
         let (target, target_rx) = watch::channel(None);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let keyframe = Arc::new(AtomicBool::new(false));
@@ -134,13 +144,18 @@ fn stream(
     let mut last_frame: Option<Last> = None;
     let mut encoder: Option<VideoEncoder> = None;
     let mut stats = Stats::default();
-    let period = Duration::from_millis(1000 / FPS);
+    let bubble_period = Duration::from_millis(1000 / FPS);
+    let video_period = Duration::from_millis(1000 / VIDEO_FPS);
     let mut last_sent = Instant::now();
     loop {
         let started = Instant::now();
         if target.has_changed().is_err() {
             return; // the host is gone
         }
+        let period = match *target.borrow() {
+            Some(target) if target.full => video_period,
+            _ => bubble_period,
+        };
         // A frame dropped on the way never gets its acknowledgement.
         if last_sent.elapsed() > STALL {
             in_flight.store(0, Ordering::Relaxed);
@@ -151,7 +166,14 @@ fn stream(
                 last_frame = None;
                 encoder = None;
             }
-            Some(target) if in_flight.load(Ordering::Relaxed) < IN_FLIGHT => {
+            Some(target)
+                if in_flight.load(Ordering::Relaxed)
+                    < if target.full {
+                        VIDEO_IN_FLIGHT
+                    } else {
+                        IN_FLIGHT
+                    } =>
+            {
                 if grabber.is_none() && Instant::now() >= not_before {
                     match make_screen() {
                         Ok(made) => grabber = Some(made),
@@ -361,7 +383,7 @@ fn frame(
         let image = video::even(image.shrunk_to_fit(FULL_W, FULL_H));
         let size = (image.width, image.height);
         if encoder.as_ref().map(VideoEncoder::size) != Some(size) {
-            *encoder = Some(VideoEncoder::new(size.0, size.1, FPS as f32)?);
+            *encoder = Some(VideoEncoder::new(size.0, size.1, VIDEO_FPS as f32)?);
         }
         encoder.as_mut().expect("just made").encode(&image)?
     };

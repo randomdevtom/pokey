@@ -106,6 +106,88 @@ pub fn native() -> Result<Box<dyn Screen>> {
     }
 }
 
+/// A screen that grabs the next picture on its own thread while the last
+/// one is being encoded: the compositor's copy (most of a grab) and the
+/// encoding overlap, so frames come about twice as often. A picture is one
+/// frame older when it's used.
+pub fn prefetching(
+    make: std::sync::Arc<dyn Fn() -> Result<Box<dyn Screen>> + Send + Sync>,
+) -> Result<Box<dyn Screen>> {
+    use std::sync::mpsc;
+    let (ask, asked) = mpsc::sync_channel::<Rect>(1);
+    let (give, given) = mpsc::sync_channel::<(Rect, Result<Image>)>(1);
+    let (ready, made) = mpsc::sync_channel::<Result<()>>(1);
+    std::thread::Builder::new()
+        .name("pokey-grab".into())
+        .spawn(move || {
+            let mut screen = match make() {
+                Ok(screen) => {
+                    let _ = ready.send(Ok(()));
+                    screen
+                }
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                    return;
+                }
+            };
+            while let Ok(rect) = asked.recv() {
+                if give.send((rect, screen.grab(rect))).is_err() {
+                    return;
+                }
+            }
+        })?;
+    made.recv()
+        .map_err(|_| anyhow::anyhow!("the screen thread stopped"))??;
+    Ok(Box::new(Prefetch {
+        ask,
+        given,
+        pending: None,
+    }))
+}
+
+struct Prefetch {
+    ask: std::sync::mpsc::SyncSender<Rect>,
+    given: std::sync::mpsc::Receiver<(Rect, Result<Image>)>,
+    /// The region being grabbed ahead.
+    pending: Option<Rect>,
+}
+
+impl Prefetch {
+    fn request(&mut self, rect: Rect) -> Result<()> {
+        self.ask
+            .send(rect)
+            .map_err(|_| anyhow::anyhow!("the screen thread stopped"))?;
+        self.pending = Some(rect);
+        Ok(())
+    }
+
+    fn take(&mut self) -> Result<(Rect, Result<Image>)> {
+        self.pending = None;
+        self.given
+            .recv()
+            .map_err(|_| anyhow::anyhow!("the screen thread stopped"))
+    }
+}
+
+impl Screen for Prefetch {
+    fn grab(&mut self, rect: Rect) -> Result<Image> {
+        let image = match self.pending {
+            Some(ahead) if ahead == rect => self.take()?.1,
+            ahead => {
+                // Another region now (the visitor moved to another
+                // monitor, or the bubble moved): grab this one first.
+                if ahead.is_some() {
+                    let _ = self.take()?;
+                }
+                self.request(rect)?;
+                self.take()?.1
+            }
+        };
+        self.request(rect)?;
+        image
+    }
+}
+
 /// A made-up screen: a dark grid with soft colors, so the bubble has
 /// something to show in fake-friend mode.
 pub struct FakeScreen;
@@ -287,23 +369,27 @@ mod linux {
                 .pool
                 .canvas(&buffer)
                 .context("capture buffer is gone")?;
-            let mut rgb = Vec::with_capacity((info.width * info.height * 3) as usize);
-            for row in 0..info.height {
+            // Little-endian: [A|X]RGB8888 is B,G,R,A in memory and
+            // [A|X]BGR8888 is R,G,B,A.
+            let bgr = !matches!(format, wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888);
+            let (width, height) = (info.width as usize, info.height as usize);
+            let mut rgb = vec![0u8; width * height * 3];
+            for (row, out) in rgb.chunks_exact_mut(width * 3).enumerate() {
                 let source = if self.state.frame.y_invert {
-                    info.height - 1 - row
+                    height - 1 - row
                 } else {
                     row
                 };
-                let start = (source * info.stride) as usize;
-                let line = &canvas[start..start + (info.width * 4) as usize];
-                for px in line.as_chunks::<4>().0 {
-                    // Little-endian: [A|X]RGB8888 is B,G,R,A in memory and
-                    // [A|X]BGR8888 is R,G,B,A.
-                    match format {
-                        wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => {
-                            rgb.extend_from_slice(&[px[0], px[1], px[2]])
-                        }
-                        _ => rgb.extend_from_slice(&[px[2], px[1], px[0]]),
+                let start = source * info.stride as usize;
+                let line = &canvas[start..start + width * 4];
+                let pixels = line.as_chunks::<4>().0.iter();
+                if bgr {
+                    for (o, p) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+                        *o = [p[2], p[1], p[0]];
+                    }
+                } else {
+                    for (o, p) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+                        *o = [p[0], p[1], p[2]];
                     }
                 }
             }
