@@ -34,6 +34,9 @@ pub enum Message {
     /// The sender moved the shared border: `edge` is the edge of the
     /// sender's desktop that leads to the receiver.
     Edge { edge: Edge },
+    /// The sender's switches that matter to the receiver; sent after hello
+    /// and whenever they change.
+    Status(Status),
 
     // Visiting. The visitor is the side whose cursor crossed over; the owner
     // is the side whose screen it is on.
@@ -56,6 +59,9 @@ pub enum Message {
         along: f64,
         cursor: (f32, f32),
         jpeg: Vec<u8>,
+        /// In battle: where the owner's own pointer is in the frame (0..1
+        /// each way when it's in it), so the visitor can aim at it.
+        owner: Option<(f32, f32)>,
     },
     /// Visitor → owner: got a bubble frame, send the next.
     BubbleAck,
@@ -89,6 +95,12 @@ pub enum Message {
     Gun { weapon: Option<Weapon> },
     /// Owner → visitor: your shot landed (play the bang too).
     Shot,
+    /// Owner → visitor, in battle: both pointers' health, out of
+    /// [`FULL_HEALTH`], whenever either changes.
+    Health { owner: u8, visitor: u8 },
+    /// Owner → visitor, in battle: a pointer was knocked out: the owner's
+    /// (`owner`, the visitor got them) or the visitor's.
+    Down { owner: bool },
     /// A relay → the next owner, right after `Enter`: the visitor is really
     /// this person, passing through from further down the row.
     Relayed { name: String, color: Color },
@@ -122,6 +134,17 @@ pub enum Message {
     /// The people past me in the row, on my side away from you, nearest
     /// first (so you can show the whole row).
     Beyond { people: Vec<Person> },
+}
+
+/// A pointer's health in battle, full.
+pub const FULL_HEALTH: u8 = 100;
+
+/// The sender's switches that matter to the receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Status {
+    /// Battle mode is on. It counts between two neighbors only when both
+    /// have it on.
+    pub battle: bool,
 }
 
 /// Someone in the row, as a neighbor describes them.
@@ -162,6 +185,14 @@ impl Weapon {
             Weapon::Ak => "AK-47",
         }
     }
+
+    /// How much health one round takes off a pointer it hits, in battle.
+    pub fn damage(self) -> u8 {
+        match self {
+            Weapon::Pistol => 20,
+            Weapon::Ak => 10,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -200,6 +231,8 @@ pub enum HomeReason {
     Flicked,
     /// Someone else is visiting that screen right now.
     Busy,
+    /// In battle, the owner knocked the visitor's pointer out.
+    KnockedOut,
 }
 
 /// Where messages for my neighbors go: each with the edge of my desktop

@@ -52,6 +52,8 @@ pub struct Target {
     pub along: f64,
     /// The visitor shows my screen full-size, not in the bubble.
     pub full: bool,
+    /// In battle: where my own pointer is, so the visitor can aim at it.
+    pub owner: Option<(f64, f64)>,
 }
 
 /// The owner's end: a thread that grabs and sends frames while there is a
@@ -214,6 +216,10 @@ fn frame(
     target.x.to_bits().hash(&mut hasher);
     target.y.to_bits().hash(&mut hasher);
     target.full.hash(&mut hasher);
+    if let Some((ox, oy)) = target.owner {
+        ox.to_bits().hash(&mut hasher);
+        oy.to_bits().hash(&mut hasher);
+    }
     let hash = hasher.finish();
     if *last == Some((hash, rect)) {
         return Ok(None);
@@ -238,6 +244,9 @@ fn frame(
             ((target.y - rect.y) / rect.h) as f32,
         ),
         jpeg,
+        owner: target.owner.map(|(ox, oy)| {
+            (((ox - rect.x) / rect.w) as f32, ((oy - rect.y) / rect.h) as f32)
+        }),
     }))
 }
 

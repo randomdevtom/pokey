@@ -18,7 +18,7 @@ use crate::{
     lend::{self, Lender, LenderEvent},
     link::{self, AbortOnDrop, Doorman, FriendTarget, LinkEvent, Local},
     pairing,
-    protocol::{Input, Message, Outbox, PROTOCOL_VERSION, Person},
+    protocol::{Input, Message, Outbox, PROTOCOL_VERSION, Person, Status},
     visit::{
         Emulator,
         bubble::Streamer,
@@ -45,6 +45,8 @@ pub struct AppState {
     pub whole_screen: bool,
     /// The Pokey window in dark colors.
     pub dark: bool,
+    /// My battle mode switch.
+    pub battle: bool,
     /// Pokey starts (hidden) when I log in.
     pub start_at_login: bool,
     /// Why starting at login may not work here, or why turning it on
@@ -226,6 +228,8 @@ pub struct FriendState {
     pub blocked: bool,
     /// Who sits past them in the row, nearest first.
     pub beyond: Vec<Person>,
+    /// Their battle mode switch.
+    pub battle: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -275,6 +279,8 @@ pub enum Command {
     SetStartAtLogin(bool),
     /// "Allow effects": gun shots on my screen.
     SetEffects(bool),
+    /// Battle mode on or off.
+    SetBattle(bool),
     /// "Show their whole screen when I visit".
     SetWholeScreen(bool),
     SetDark(bool),
@@ -374,6 +380,7 @@ impl Links {
             edge: friend.edge,
             edge_moves: 0,
             beyond: Vec::new(),
+            status: Status::default(),
         });
         let (out, out_rx) = mpsc::channel(1024);
         let (tx, mut rx) = mpsc::channel(256);
@@ -696,6 +703,7 @@ pub async fn run(
             effects: !config.effects_off,
             whole_screen: !config.whole_screen_off,
             dark: config.dark,
+            battle: config.battle,
             start_at_login,
             start_at_login_note: start_at_login_note.clone(),
             me: config.me.clone(),
@@ -710,13 +718,18 @@ pub async fn run(
             files: files_state.borrow().clone(),
             problems: problems.borrow_and_update().clone(),
         });
-        // Each neighbor hears who sits past me on the other side.
+        // Each neighbor hears who sits past me on the other side, and my
+        // switches.
         let my_id = *links.endpoint.id().as_bytes();
+        let status = Status {
+            battle: config.battle,
+        };
         for n in &neighbors {
             let beyond = row_beyond(&neighbors, n, my_id);
             n.local.send_if_modified(|l| {
-                let changed = l.beyond != beyond;
+                let changed = l.beyond != beyond || l.status != status;
                 l.beyond = beyond;
+                l.status = status;
                 changed
             });
         }
@@ -774,6 +787,10 @@ pub async fn run(
                 },
                 Some(Command::SetEffects(on)) => {
                     save(&store, &mut config, |c| c.effects_off = !on);
+                }
+                Some(Command::SetBattle(on)) => {
+                    info!("battle mode {}", if on { "on" } else { "off" });
+                    save(&store, &mut config, |c| c.battle = on);
                 }
                 Some(Command::FetchLogs) => {
                     for n in neighbors.iter().filter(|n| n.state.connected) {
@@ -972,7 +989,13 @@ pub async fn run(
                 let relayed = *relaying.borrow() == Some(edge)
                     && matches!(
                         event,
-                        LinkEvent::Visit(Message::SendHome { .. } | Message::Bubble { .. } | Message::Shot)
+                        LinkEvent::Visit(
+                            Message::SendHome { .. }
+                                | Message::Bubble { .. }
+                                | Message::Shot
+                                | Message::Health { .. }
+                                | Message::Down { .. }
+                        )
                     );
                 match &event {
                     LinkEvent::Visit(message) if relayed => {
@@ -984,7 +1007,15 @@ pub async fn run(
                     LinkEvent::Visit(Message::Shot) => {
                         let _ = guest_tx.try_send((edge, GuestEvent::Shot));
                     }
-                    LinkEvent::Visit(Message::Bubble { along, cursor, jpeg }) => {
+                    LinkEvent::Visit(Message::Health { owner, visitor }) => {
+                        let _ = guest_tx
+                            .send((edge, GuestEvent::Health { owner: *owner, visitor: *visitor }))
+                            .await;
+                    }
+                    LinkEvent::Visit(Message::Down { owner }) => {
+                        let _ = guest_tx.send((edge, GuestEvent::Down { owner: *owner })).await;
+                    }
+                    LinkEvent::Visit(Message::Bubble { along, cursor, jpeg, owner }) => {
                         // Dropped when the visitor's side is busy: the next
                         // frame is newer anyway.
                         let _ = guest_tx.try_send((
@@ -993,6 +1024,7 @@ pub async fn run(
                                 along: *along,
                                 cursor: *cursor,
                                 jpeg: jpeg.clone(),
+                                owner: *owner,
                             },
                         ));
                     }
@@ -1083,6 +1115,16 @@ pub async fn run(
                         live.beyond = people;
                         live.beyond.truncate(MAX_BEYOND);
                     }
+                    LinkEvent::FriendStatus(status) => {
+                        if live.battle != status.battle {
+                            info!(
+                                "{} turned battle mode {}",
+                                live.name,
+                                if status.battle { "on" } else { "off" }
+                            );
+                        }
+                        live.battle = status.battle;
+                    }
                     LinkEvent::FriendProfile { name, color } => {
                         save_friend_profile(&store, &mut config, id, live, name, color);
                     }
@@ -1105,6 +1147,7 @@ pub async fn run(
                         live.connected = false;
                         live.door_open = false;
                         live.beyond.clear();
+                        live.battle = false;
                     }
                 }
             }
@@ -1705,6 +1748,11 @@ fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -
     HostSettings {
         door_open,
         effects: !config.effects_off,
+        battle: neighbors
+            .iter()
+            .filter(|n| config.battle && n.state.connected && n.state.battle)
+            .map(|n| n.state.edge)
+            .collect(),
         blocked: neighbors
             .iter()
             .filter(|n| n.state.blocked)
@@ -1823,5 +1871,6 @@ fn friend_state(friend: &Friend) -> FriendState {
         mismatch: None,
         blocked: friend.blocked,
         beyond: Vec::new(),
+        battle: false,
     }
 }

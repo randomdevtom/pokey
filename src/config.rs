@@ -206,6 +206,9 @@ pub struct Config {
     pub whole_screen_off: bool,
     /// The Pokey window in dark colors.
     pub dark: bool,
+    /// Battle mode: visitors and I can shoot each other's pointers, and
+    /// nobody gets flicked. Counts with a neighbor who has it on too.
+    pub battle: bool,
 }
 
 impl Config {

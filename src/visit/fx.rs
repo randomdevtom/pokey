@@ -24,6 +24,9 @@ pub const BURST_H: i32 = 300;
 const BURST_CENTER: (f64, f64) = (160.0, 150.0);
 
 /// How much screen the jolt shakes around a hit.
+/// The skull marking a knocked-out pointer.
+pub const SKULL: i32 = 96;
+
 pub const JOLT_W: i32 = 420;
 pub const JOLT_H: i32 = 300;
 /// How far the jolt's edges fade into the real screen.
@@ -426,6 +429,41 @@ pub fn hole(seed: u64, scale: f64, opacity: f64) -> Vec<u8> {
 }
 
 /// How long a shot's burst lasts, in seconds.
+/// A cartoon skull over crossed bones, [`SKULL`] square, faded to `opacity`.
+pub fn skull(opacity: f64) -> Vec<u8> {
+    let mut c = Canvas::new(SKULL, SKULL);
+    let ink: Rgb = [24.0, 22.0, 30.0];
+    let bone: Rgb = [246.0, 240.0, 226.0];
+    let a = opacity.clamp(0.0, 1.0);
+    // Crossed bones behind, ink first so they get an outline.
+    for (from, to) in [((14.0, 86.0), (82.0, 50.0)), ((14.0, 50.0), (82.0, 86.0))] {
+        c.line(from, to, 14.0, ink, ink, a);
+        for (x, y) in [from, to] {
+            c.disc(x, y, 9.0, ink, a);
+        }
+    }
+    for (from, to) in [((14.0, 86.0), (82.0, 50.0)), ((14.0, 50.0), (82.0, 86.0))] {
+        c.line(from, to, 9.0, bone, bone, a);
+        for (x, y) in [from, to] {
+            c.disc(x, y, 6.5, bone, a);
+        }
+    }
+    // Head and jaw.
+    c.disc(48.0, 38.0, 31.0, ink, a);
+    c.polygon(&[(29.0, 52.0), (67.0, 52.0), (65.0, 80.0), (31.0, 80.0)], ink, a);
+    c.disc(48.0, 38.0, 28.0, bone, a);
+    c.polygon(&[(32.0, 54.0), (64.0, 54.0), (62.0, 77.0), (34.0, 77.0)], bone, a);
+    // Eyes, nose and teeth.
+    c.disc(37.5, 40.0, 8.5, ink, a);
+    c.disc(58.5, 40.0, 8.5, ink, a);
+    c.polygon(&[(48.0, 49.0), (43.5, 58.0), (52.5, 58.0)], ink, a);
+    for x in [40.0, 48.0, 56.0] {
+        c.line((x, 64.0), (x, 77.0), 2.2, ink, ink, a);
+    }
+    c.line((34.0, 70.0), (62.0, 70.0), 2.0, ink, ink, a);
+    c.bgra()
+}
+
 pub fn burst_length(weapon: Weapon) -> f64 {
     match weapon {
         Weapon::Pistol => 1.45,
@@ -683,6 +721,7 @@ mod tests {
             );
         }
         assert_eq!(hole(1, 1.0, 1.0).len(), (HOLE * HOLE * 4) as usize);
+        assert_eq!(skull(1.0).len(), (SKULL * SKULL * 4) as usize);
     }
 
     #[test]

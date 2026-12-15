@@ -25,7 +25,7 @@ use super::{
 use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
-    protocol::{HomeReason, Input, Message, Outbox, Weapon},
+    protocol::{FULL_HEALTH, HomeReason, Input, Message, Outbox, Weapon},
 };
 
 /// A visitor holding a button this long without sending anything gets their
@@ -37,6 +37,15 @@ const DRAG_WARP_INTERVAL: Duration = Duration::from_millis(8);
 const AK_INTERVAL: Duration = Duration::from_millis(100);
 /// Rounds in the AK's magazine: a held trigger stops after these.
 const MAGAZINE: u32 = 30;
+/// In battle, a shot within this many pixels of a pointer hits it.
+pub const HIT_RADIUS: f64 = 30.0;
+/// In battle, a knocked-out pointer is out for this long: a visitor can't
+/// come back, an owner can't shoot.
+pub const KNOCKOUT: Duration = Duration::from_secs(5);
+/// How often, in a battle visit, the owner's pointer is looked up for the
+/// visitor's view (and a knocked-out owner checked for coming back).
+const BATTLE_TICK: Duration = Duration::from_millis(100);
+
 /// A flicked visitor can't come back for this long.
 pub const FLICK_COOLDOWN: Duration = Duration::from_secs(10);
 /// One frame of the flick animation.
@@ -56,6 +65,8 @@ pub struct HostSettings {
     pub open: Vec<Edge>,
     /// Neighbors I keep out, door open or not.
     pub blocked: Vec<Edge>,
+    /// Neighbors I'm in battle with (both of us have battle mode on).
+    pub battle: Vec<Edge>,
 }
 
 /// How a neighbor's cursor looks on my screen.
@@ -108,6 +119,12 @@ struct Visit {
     trigger: Option<Trigger>,
     /// The visitor wants my whole screen at full size, not the bubble.
     full: bool,
+    /// We're in battle: pointers can be shot.
+    battle: bool,
+    /// The visitor's pointer's health, in battle.
+    health: u8,
+    /// Where my own pointer was last seen, for the visitor's view (battle).
+    owner_seen: Option<(f64, f64)>,
 }
 
 /// The AK firing: which button holds the trigger, when the next round goes
@@ -135,6 +152,10 @@ pub struct Host {
     /// Where I'm relaying a visitor to, for the app's message routing.
     relaying: watch::Sender<Option<Edge>>,
     effects: Effects,
+    /// My own pointer's health, in battle.
+    owner_health: u8,
+    /// My pointer was knocked out; it comes back then.
+    owner_down_until: Option<Instant>,
 }
 
 /// A visitor who walked through my screen to the next neighbor: their
@@ -187,6 +208,8 @@ impl Host {
             effects: Effects::default(),
             relay: None,
             relaying,
+            owner_health: FULL_HEALTH,
+            owner_down_until: None,
         }
     }
 
@@ -223,7 +246,8 @@ impl Host {
     /// spreads as it keeps firing.
     async fn shoot(&mut self, round: u32) {
         let Some(visit) = &self.visit else { return };
-        if !self.settings.borrow().effects {
+        let effects = self.settings.borrow().effects;
+        if !effects && !visit.battle {
             return;
         }
         let weapon = visit.gun.unwrap_or(Weapon::Pistol);
@@ -237,6 +261,13 @@ impl Host {
             }
         };
         let (x, y) = visit.bounds.clamp(x, y);
+        if visit.battle {
+            self.battle_hit(x, y, weapon).await;
+        }
+        if !effects {
+            return;
+        }
+        let Some(visit) = &self.visit else { return };
         // An imaginary computer (tests, the fake friend) shakes nothing and
         // makes no sound.
         let native = matches!(self.emulator, Emulator::Native { .. });
@@ -257,6 +288,122 @@ impl Host {
             crate::sound::shot(weapon);
         }
         let _ = self.out.send((from, Message::Shot)).await;
+    }
+
+    /// In battle, the visitor's shot at `x`,`y` may hit my own pointer.
+    async fn battle_hit(&mut self, x: f64, y: f64, weapon: Weapon) {
+        if self.owner_down() {
+            return;
+        }
+        let Ok((ox, oy)) = self.desktop.cursor() else {
+            return;
+        };
+        if (x - ox).hypot(y - oy) > HIT_RADIUS {
+            return;
+        }
+        self.owner_health = self.owner_health.saturating_sub(weapon.damage());
+        let name = self.visit.as_ref().map(|v| v.who.name.clone()).unwrap_or_default();
+        info!(health = self.owner_health, "{name} hit your pointer");
+        if self.owner_health == 0 {
+            self.knock_owner_out((ox, oy), &name).await;
+        }
+        self.send_health().await;
+    }
+
+    /// My pointer is out: it drops to the bottom of its screen, a skull
+    /// marks it, and it can't shoot for [`KNOCKOUT`].
+    async fn knock_owner_out(&mut self, at: (f64, f64), by: &str) {
+        info!("{by} knocked your pointer out");
+        self.owner_down_until = Some(Instant::now() + KNOCKOUT);
+        if let Some(visit) = &self.visit {
+            let _ = self.out.send((visit.from, Message::Down { owner: true })).await;
+        }
+        let native = matches!(self.emulator, Emulator::Native { .. });
+        let floor = self
+            .visit
+            .as_ref()
+            .and_then(|v| v.monitors.iter().find(|m| m.contains(at.0, at.1)).copied())
+            .or_else(|| self.desktop.bounds().ok())
+            .map(|m| m.bottom() - 2.0)
+            .unwrap_or(at.1);
+        tokio::spawn(drop_pointer(
+            native.then(|| self.desktop.clone()),
+            self.overlay.clone(),
+            at,
+            floor,
+        ));
+    }
+
+    /// Whether my pointer is knocked out; once its time is up it comes
+    /// back at full health.
+    fn owner_down(&mut self) -> bool {
+        match self.owner_down_until {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                self.owner_down_until = None;
+                self.owner_health = FULL_HEALTH;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Tells the visitor both pointers' health.
+    async fn send_health(&mut self) {
+        let Some(visit) = self.visit.as_ref().filter(|v| v.battle) else {
+            return;
+        };
+        let health = Message::Health {
+            owner: self.owner_health,
+            visitor: visit.health,
+        };
+        let _ = self.out.send((visit.from, health)).await;
+    }
+
+    /// In battle: I shot the visitor's pointer for `damage`; at zero they
+    /// go home and can't come back for [`KNOCKOUT`].
+    #[allow(dead_code)]
+    async fn hit_visitor(&mut self, damage: u8) {
+        let Some(visit) = self.visit.as_mut().filter(|v| v.battle) else {
+            return;
+        };
+        visit.health = visit.health.saturating_sub(damage);
+        info!(health = visit.health, "you hit {}", visit.who.name);
+        if visit.health > 0 {
+            return self.send_health().await;
+        }
+        let (side, at, bounds, name) = (visit.from, visit.pos, visit.bounds, visit.who.name.clone());
+        info!("you knocked {name} out");
+        self.send_health().await;
+        let _ = self.out.send((side, Message::Down { owner: false })).await;
+        self.flicked_until.insert(side, Instant::now() + KNOCKOUT);
+        let _ = self
+            .out
+            .send((side, Message::SendHome { reason: HomeReason::KnockedOut }))
+            .await;
+        self.finish_visit(false).await;
+        if let Some(overlay) = self.overlay.clone() {
+            tokio::spawn(animate_knockout(overlay, at, bounds));
+        }
+    }
+
+    /// In a battle visit: where my pointer is, for the visitor's view, and
+    /// whether a knocked-out pointer is back.
+    async fn battle_tick(&mut self) {
+        if !self.visit.as_ref().is_some_and(|v| v.battle) {
+            return;
+        }
+        let was_down = self.owner_down_until.is_some();
+        if was_down && !self.owner_down() {
+            info!("your pointer is back");
+            self.send_health().await;
+        }
+        let seen = self.desktop.cursor().ok();
+        let visit = self.visit.as_mut().expect("checked above");
+        if visit.owner_seen != seen {
+            visit.owner_seen = seen;
+            self.follow();
+        }
     }
 
     /// The AK's next round, while its trigger is held.
@@ -309,12 +456,15 @@ impl Host {
                 y: visit.pos.1,
                 along: visit.bounds.along(visit.from, visit.pos.0, visit.pos.1),
                 full: visit.full,
+                owner: visit.owner_seen.filter(|_| visit.battle),
             }
         }));
     }
 
     pub async fn run(mut self, mut events: mpsc::Receiver<HostEvent>) {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut battle_tick = tokio::time::interval(BATTLE_TICK);
+        battle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let next_round = self.visit.as_ref().and_then(|v| v.trigger).map(|t| t.next);
             tokio::select! {
@@ -357,6 +507,7 @@ impl Host {
                     }
                 }
                 _ = tick.tick() => self.release_stuck_buttons().await,
+                _ = battle_tick.tick() => self.battle_tick().await,
             }
         }
         self.end_visit().await;
@@ -494,7 +645,27 @@ impl Host {
             showing_gun: None,
             trigger: None,
             full,
+            battle: false,
+            health: FULL_HEALTH,
+            owner_seen: None,
         });
+        let battle = self.settings.borrow().battle.contains(&from);
+        if battle {
+            self.owner_down();
+            let seen = self.desktop.cursor().ok();
+            let owner = self.owner_health;
+            let visit = self.visit.as_mut().expect("just set");
+            visit.battle = true;
+            visit.owner_seen = seen;
+            info!("{} came in battle mode", visit.who.name);
+            let _ = self.out.try_send((
+                from,
+                Message::Health {
+                    owner,
+                    visitor: FULL_HEALTH,
+                },
+            ));
+        }
         self.draw_pointer(true);
         self.visitor_here.send_replace(true);
         self.follow();
@@ -540,7 +711,11 @@ impl Host {
                 Message::SendHome {
                     reason: HomeReason::CrossedBack | HomeReason::Busy | HomeReason::DoorClosed,
                 } => self.relay_comes_back().await,
-                Message::SendHome { .. } | Message::Bubble { .. } | Message::Shot => {
+                Message::SendHome { .. }
+                | Message::Bubble { .. }
+                | Message::Shot
+                | Message::Health { .. }
+                | Message::Down { .. } => {
                     let back = relay.from;
                     let ends = matches!(message, Message::SendHome { .. });
                     let _ = self.out.send((back, message)).await;
@@ -764,6 +939,10 @@ impl Host {
             debug!("eject key, but nobody is visiting");
             return;
         };
+        if visit.battle {
+            info!("battle mode: no flicking, shoot {} instead", visit.who.name);
+            return;
+        }
         let (side, from, bounds) = (visit.from, visit.pos, visit.bounds);
         info!("flicking {} out", visit.who.name);
         self.flicked_until
@@ -909,6 +1088,58 @@ async fn animate_flick(overlay: Overlay, from: (f64, f64), edge: Edge, bounds: R
     }
     overlay.hide_cursor();
     overlay.hide_finger();
+}
+
+/// A knocked-out visitor's arrow drops off the bottom of the screen; a
+/// skull stays where it was hit for a moment.
+async fn animate_knockout(overlay: Overlay, from: (f64, f64), bounds: Rect) {
+    overlay.show_skull(from.0, from.1, super::fx::skull(1.0));
+    let mut frame = tokio::time::interval(FLICK_FRAME);
+    let fall = bounds.bottom() + 40.0 - from.1;
+    const FALL: u32 = 30;
+    for i in 1..=FALL {
+        frame.tick().await;
+        let t = i as f64 / FALL as f64;
+        overlay.move_cursor(from.0 + 14.0 * t, from.1 + fall * t * t);
+    }
+    overlay.hide_cursor();
+    fade_skull(&overlay, from, Duration::from_millis(1800)).await;
+}
+
+/// My knocked-out pointer drops to `floor` (only on a real computer: the
+/// `desktop` given), and a skull marks where it lands until it's back.
+async fn drop_pointer(
+    desktop: Option<Arc<dyn Desktop>>,
+    overlay: Option<Overlay>,
+    from: (f64, f64),
+    floor: f64,
+) {
+    let mut frame = tokio::time::interval(FLICK_FRAME);
+    const FALL: u32 = 24;
+    if let Some(desktop) = &desktop {
+        for i in 1..=FALL {
+            frame.tick().await;
+            let t = i as f64 / FALL as f64;
+            let _ = desktop.warp(from.0, from.1 + (floor - from.1) * t * t);
+        }
+    }
+    let Some(overlay) = overlay else { return };
+    let at = (from.0, floor - super::fx::SKULL as f64 / 2.0);
+    overlay.show_skull(at.0, at.1, super::fx::skull(1.0));
+    tokio::time::sleep(KNOCKOUT - Duration::from_millis(600)).await;
+    fade_skull(&overlay, at, Duration::from_millis(600)).await;
+}
+
+/// Fades the skull at `at` out over `time`.
+async fn fade_skull(overlay: &Overlay, at: (f64, f64), time: Duration) {
+    let steps = (time.as_millis() / FLICK_FRAME.as_millis()).max(1) as u32;
+    let mut frame = tokio::time::interval(time / steps);
+    for i in 0..steps {
+        frame.tick().await;
+        let opacity = 1.0 - f64::from(i) / f64::from(steps);
+        overlay.show_skull(at.0, at.1, super::fx::skull(opacity));
+    }
+    overlay.hide_skull();
 }
 
 /// Waits until `at`, or forever without one.

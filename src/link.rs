@@ -27,7 +27,7 @@ use tracing::{Instrument, debug, info, warn};
 
 use crate::{
     config::{Color, Edge, Profile},
-    protocol::{ALPN, Message, PROTOCOL_VERSION, Person, read_message, write_message},
+    protocol::{ALPN, Message, PROTOCOL_VERSION, Person, Status, read_message, write_message},
 };
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
@@ -162,6 +162,8 @@ pub enum LinkEvent {
     FriendEdge { edge: Edge },
     /// Who sits past the friend, nearest first.
     FriendBeyond { people: Vec<Person> },
+    /// The friend's switches (battle mode).
+    FriendStatus(Status),
     /// A visiting message from the friend (see [`Message::Enter`] and on).
     Visit(Message),
     /// The connection to the friend went away.
@@ -183,6 +185,8 @@ pub struct Local {
     pub edge_moves: u64,
     /// The people past me, away from this friend.
     pub beyond: Vec<Person>,
+    /// My switches that matter to the friend.
+    pub status: Status,
 }
 
 /// Aborts the task when dropped.
@@ -343,6 +347,7 @@ async fn session(
         )
         .await?;
     }
+    write_message(&mut send, &Message::Status(sent.status)).await?;
     events
         .send(LinkEvent::Connected {
             name,
@@ -378,6 +383,9 @@ async fn session(
                 if now.beyond != sent.beyond {
                     write_message(&mut send, &Message::Beyond { people: now.beyond.clone() }).await?;
                 }
+                if now.status != sent.status {
+                    write_message(&mut send, &Message::Status(now.status)).await?;
+                }
                 sent = now;
             }
             Some(message) = out_queue.recv() => {
@@ -391,6 +399,7 @@ async fn session(
                         Message::Profile { name, color } => LinkEvent::FriendProfile { name, color },
                         Message::Edge { edge } => LinkEvent::FriendEdge { edge },
                         Message::Beyond { people } => LinkEvent::FriendBeyond { people },
+                        Message::Status(status) => LinkEvent::FriendStatus(status),
                         hello @ Message::Hello { .. } => bail!("unexpected {hello:?}"),
                         visit => LinkEvent::Visit(visit),
                     };

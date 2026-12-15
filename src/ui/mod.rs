@@ -2094,6 +2094,7 @@ mod tests {
             mismatch: None,
             blocked: false,
             beyond: beyond.iter().map(|&id| person(id)).collect(),
+            battle: false,
         }
     }
 

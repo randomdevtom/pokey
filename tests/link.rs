@@ -40,6 +40,7 @@ fn local(name: &str, door_open: bool) -> Local {
         edge: Edge::Right,
         edge_moves: 0,
         beyond: Vec::new(),
+        status: Default::default(),
     }
 }
 

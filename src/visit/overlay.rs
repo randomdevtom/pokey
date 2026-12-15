@@ -7,9 +7,10 @@
 
 use std::sync::Arc;
 
-use super::fx::{BURST_H, BURST_W, GUN_H, GUN_MUZZLE, GUN_W, HOLE, JOLT_H, JOLT_W};
+use super::fx::{BURST_H, BURST_W, GUN_H, GUN_MUZZLE, GUN_W, HOLE, JOLT_H, JOLT_W, SKULL};
 use crate::{
     config::{Color, Edge},
+    protocol::FULL_HEALTH,
     visit::screen::Image,
 };
 
@@ -68,6 +69,8 @@ enum SpriteKind {
     Hole(u8),
     /// A shot's flash, sparks, debris, smoke and casing, reused in turn.
     Burst(u8),
+    /// Where a pointer was knocked out, in battle.
+    Skull,
 }
 
 impl SpriteKind {
@@ -92,6 +95,7 @@ impl SpriteKind {
             all[after + 4 + j] = SpriteKind::Burst(j as u8);
             j += 1;
         }
+        all[after + 4 + BURSTS as usize] = SpriteKind::Skull;
         all
     };
 
@@ -106,6 +110,7 @@ impl SpriteKind {
             SpriteKind::Gun => (GUN_W, GUN_H),
             SpriteKind::Hole(_) => (HOLE, HOLE),
             SpriteKind::Burst(_) => (BURST_W, BURST_H),
+            SpriteKind::Skull => (SKULL, SKULL),
         }
     }
 
@@ -121,6 +126,7 @@ impl SpriteKind {
             SpriteKind::Gun => GUN_MUZZLE,
             SpriteKind::Hole(_) => (HOLE as f64 / 2.0, HOLE as f64 / 2.0),
             SpriteKind::Burst(_) => (BURST_W as f64 / 2.0, BURST_H as f64 / 2.0),
+            SpriteKind::Skull => (SKULL as f64 / 2.0, SKULL as f64 / 2.0),
         }
     }
 }
@@ -280,6 +286,22 @@ impl Overlay {
         });
     }
 
+    /// Shows a skull (a [`fx::skull`] picture) centered on `x`,`y`.
+    pub fn show_skull(&self, x: f64, y: f64, pixels: Vec<u8>) {
+        self.send(Command::Show {
+            sprite: SpriteKind::Skull,
+            x: x - SKULL as f64 / 2.0,
+            y: y - SKULL as f64 / 2.0,
+            pixels: Some(Arc::new(pixels)),
+        });
+    }
+
+    pub fn hide_skull(&self) {
+        self.send(Command::Hide {
+            sprite: SpriteKind::Skull,
+        });
+    }
+
     /// Shows a neighbor's whole screen (from [`screen_sprite`], `w`×`h`)
     /// with its top-left corner at `x`,`y`.
     pub fn show_screen(&self, x: f64, y: f64, w: i32, h: i32, pixels: Vec<u8>) {
@@ -410,9 +432,9 @@ pub fn finger_sprite(edge: Edge) -> Vec<u8> {
 pub const HOLES: u8 = 24;
 /// How many shots' bursts can play at once.
 pub const BURSTS: u8 = 4;
-/// Every sprite: screen, jolt, cursor, bubble, finger, gun, the holes and
-/// the bursts.
-const SPRITES: usize = 6 + HOLES as usize + BURSTS as usize;
+/// Every sprite: screen, jolt, cursor, bubble, finger, gun, the holes, the
+/// bursts and the skull.
+const SPRITES: usize = 7 + HOLES as usize + BURSTS as usize;
 
 const ARROW: [(f64, f64); 7] = [
     (1.5, 1.5),
@@ -465,7 +487,14 @@ pub fn cursor_sprite(color: Color) -> Vec<u8> {
 /// A neighbor's whole screen filling `w`×`h`: scaled to fit, keeping its
 /// shape, centered on black, with the visitor's arrow at `cursor` (fractions
 /// of the frame) drawn at full size on top.
-pub fn screen_sprite(frame: &Image, cursor: (f32, f32), arrow: Color, w: i32, h: i32) -> Vec<u8> {
+pub fn screen_sprite(
+    frame: &Image,
+    cursor: (f32, f32),
+    arrow: Color,
+    w: i32,
+    h: i32,
+    battle: Option<&BattleView>,
+) -> Vec<u8> {
     let (w, h) = (w.max(1), h.max(1));
     // Opaque black everywhere first: the bars around a frame of another shape.
     let mut pixels = [0u8, 0, 0, 255].repeat((w * h) as usize);
@@ -497,6 +526,10 @@ pub fn screen_sprite(frame: &Image, cursor: (f32, f32), arrow: Color, w: i32, h:
         }
     }
 
+    if let Some(battle) = battle {
+        battle_marks(&mut pixels, w, h, (fx, fy, fw, fh), arrow, battle);
+    }
+
     // The visitor's arrow, at its real size.
     let sprite = cursor_sprite(arrow);
     let tip_x = fx as f64 + cursor.0 as f64 * fw as f64 - HOTSPOT.0;
@@ -519,7 +552,13 @@ pub fn screen_sprite(frame: &Image, cursor: (f32, f32), arrow: Color, w: i32, h:
     pixels
 }
 
-pub fn bubble_sprite(frame: &Image, cursor: (f32, f32), border: Color, arrow: Color) -> Vec<u8> {
+pub fn bubble_sprite(
+    frame: &Image,
+    cursor: (f32, f32),
+    border: Color,
+    arrow: Color,
+    battle: Option<&BattleView>,
+) -> Vec<u8> {
     let (w, h) = (BUBBLE_W, BUBBLE_H);
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     // The frame (a whole screen, shrunk to fit) sits centered; the bubble's
@@ -566,6 +605,10 @@ pub fn bubble_sprite(frame: &Image, cursor: (f32, f32), border: Color, arrow: Co
         }
     }
 
+    if let Some(battle) = battle {
+        battle_marks(&mut pixels, w, h, (fx, fy, fw, fh), arrow, battle);
+    }
+
     // The visitor's arrow, composited on top.
     let sprite = cursor_sprite(arrow);
     let tip_x = fx as f64 + cursor.0 as f64 * fw as f64 - HOTSPOT.0;
@@ -586,6 +629,93 @@ pub fn bubble_sprite(frame: &Image, cursor: (f32, f32), border: Color, arrow: Co
         }
     }
     pixels
+}
+
+/// What a visitor in battle sees over the neighbor's screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BattleView {
+    /// Where the owner's pointer is in the frame (0..1 each way), when it
+    /// is in it.
+    pub owner: Option<(f32, f32)>,
+    pub owner_color: Color,
+    pub owner_health: u8,
+    pub my_health: u8,
+}
+
+/// Draws the battle over a view: a red ring on the owner's pointer with
+/// their health under it, and both health bars at the top of the frame
+/// (mine on the left in `me`, theirs on the right). `frame` is where the
+/// picture sits inside the `w`×`h` premultiplied BGRA `pixels`.
+fn battle_marks(
+    pixels: &mut [u8],
+    w: i32,
+    h: i32,
+    frame: (i32, i32, i32, i32),
+    me: Color,
+    view: &BattleView,
+) {
+    let (fx, fy, fw, fh) = frame;
+    let ink = Color { r: 20, g: 20, b: 26 };
+    let red = Color { r: 235, g: 45, b: 45 };
+    let mut paint = |x: i32, y: i32, color: Color, alpha: f64| {
+        if x < fx.max(0) || y < fy.max(0) || x >= (fx + fw).min(w) || y >= (fy + fh).min(h) {
+            return;
+        }
+        let i = ((y * w + x) * 4) as usize;
+        let a = alpha.clamp(0.0, 1.0);
+        for (c, v) in [color.b, color.g, color.r].into_iter().enumerate() {
+            pixels[i + c] = (v as f64 * a + pixels[i + c] as f64 * (1.0 - a)).round() as u8;
+        }
+        pixels[i + 3] = (255.0 * a + pixels[i + 3] as f64 * (1.0 - a)).round() as u8;
+    };
+    let mut bar = |x: i32, y: i32, bw: i32, bh: i32, health: u8, color: Color| {
+        for py in y - 2..y + bh + 2 {
+            for px in x - 2..x + bw + 2 {
+                paint(px, py, ink, 0.85);
+            }
+        }
+        let filled = (bw as f64 * f64::from(health.min(FULL_HEALTH)) / f64::from(FULL_HEALTH))
+            .round() as i32;
+        for py in y..y + bh {
+            for px in x..x + filled {
+                paint(px, py, color, 1.0);
+            }
+        }
+    };
+    // The bars at the top: mine left of the middle, theirs right.
+    let (bw, bh) = ((fw / 4).clamp(60, 240), 12);
+    let top = fy + 14;
+    let mid = fx + fw / 2;
+    bar(mid - 12 - bw, top, bw, bh, view.my_health, me);
+    bar(mid + 12, top, bw, bh, view.owner_health, view.owner_color);
+    // The ring on the owner's pointer.
+    if let Some((ox, oy)) = view.owner
+        && (0.0..=1.0).contains(&ox)
+        && (0.0..=1.0).contains(&oy)
+    {
+        let (cx, cy) = (fx as f64 + ox as f64 * fw as f64, fy as f64 + oy as f64 * fh as f64);
+        let (r, width) = (22.0, 3.0);
+        for py in (cy - r - 12.0) as i32..=(cy + r + 12.0) as i32 {
+            for px in (cx - r - 12.0) as i32..=(cx + r + 12.0) as i32 {
+                let (dx, dy) = (px as f64 + 0.5 - cx, py as f64 + 0.5 - cy);
+                let d = (dx * dx + dy * dy).sqrt();
+                let ring = (width / 2.0 - (d - r).abs() + 0.5).clamp(0.0, 1.0);
+                // Crosshair ticks through the ring.
+                let tick = if (dx.abs() < 1.5 && (r - 8.0..r + 10.0).contains(&dy.abs()))
+                    || (dy.abs() < 1.5 && (r - 8.0..r + 10.0).contains(&dx.abs()))
+                {
+                    1.0
+                } else {
+                    0.0
+                };
+                let a = f64::max(ring, tick);
+                if a > 0.0 {
+                    paint(px, py, red, a);
+                }
+            }
+        }
+        bar(cx as i32 - 30, (cy + r + 14.0) as i32, 60, 7, view.owner_health, view.owner_color);
+    }
 }
 
 /// How much of pixel `px`,`py` is inside a `w`×`h` rectangle with corners
@@ -898,6 +1028,7 @@ mod linux {
                     SpriteKind::Gun => "pokey-gun",
                     SpriteKind::Hole(_) => "pokey-hole",
                     SpriteKind::Burst(_) => "pokey-burst",
+                    SpriteKind::Skull => "pokey-skull",
                 };
                 let layer = self.layer_shell.create_layer_surface(
                     qh,
