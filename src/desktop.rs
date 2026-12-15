@@ -1,6 +1,6 @@
 //! The local desktop: its bounds, and where the real pointer is.
 //!
-//! Hyprland is reached through its IPC socket; Windows through Win32; macOS
+//! Hyprland and Sway are reached through their IPC sockets; Windows through Win32; macOS
 //! through CoreGraphics (where desktop coordinates are points from the
 //! top-left of the main display, the same as CoreGraphics'). The
 //! fake desktop backs `--fake-friend`, so the simulated friend never touches
@@ -103,7 +103,12 @@ pub trait Desktop: Send + Sync {
 pub fn native() -> Result<Arc<dyn Desktop>> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Arc::new(hyprland::Hyprland::connect()?))
+        if let Ok(sway) = sway::Sway::connect() {
+            return Ok(Arc::new(sway));
+        }
+        Ok(Arc::new(hyprland::Hyprland::connect().map_err(|_| {
+            anyhow::anyhow!("cursor sharing on Linux needs Hyprland or Sway for now")
+        })?))
     }
     #[cfg(windows)]
     {
@@ -361,6 +366,154 @@ pub mod hyprland {
                 bail!("Hyprland refused to move the cursor: {reply}");
             }
             Ok(())
+        }
+    }
+}
+
+/// Sway (and other i3-compatible wlroots compositors) through its IPC
+/// socket. Sway never says where the pointer is, so [`Desktop::cursor`]
+/// fails there and Pokey uses the middle of an edge instead.
+#[cfg(target_os = "linux")]
+pub mod sway {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        path::PathBuf,
+    };
+
+    use anyhow::Context;
+
+    use super::*;
+
+    const MAGIC: &[u8] = b"i3-ipc";
+    const RUN_COMMAND: u32 = 0;
+    const GET_OUTPUTS: u32 = 3;
+    const GET_VERSION: u32 = 7;
+
+    pub struct Sway {
+        socket: PathBuf,
+    }
+
+    impl Sway {
+        pub fn connect() -> Result<Self> {
+            let socket = std::env::var_os("SWAYSOCK")
+                .map(PathBuf::from)
+                .context("not running under Sway")?;
+            let sway = Sway { socket };
+            sway.request(GET_VERSION, "")?;
+            Ok(sway)
+        }
+
+        fn request(&self, kind: u32, payload: &str) -> Result<serde_json::Value> {
+            let mut stream = UnixStream::connect(&self.socket)
+                .with_context(|| format!("connecting to Sway at {}", self.socket.display()))?;
+            let mut message = MAGIC.to_vec();
+            message.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
+            message.extend_from_slice(&kind.to_ne_bytes());
+            message.extend_from_slice(payload.as_bytes());
+            stream.write_all(&message)?;
+            let mut header = [0u8; 14];
+            stream.read_exact(&mut header)?;
+            if &header[..6] != MAGIC {
+                bail!("Sway sent something that isn't i3-ipc");
+            }
+            let len = u32::from_ne_bytes(header[6..10].try_into().expect("4 bytes")) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body)?;
+            serde_json::from_slice(&body).context("Sway's reply isn't JSON")
+        }
+
+        /// Runs a Sway command; fails if Sway refuses it.
+        pub fn command(&self, command: &str) -> Result<()> {
+            let reply = self.request(RUN_COMMAND, command)?;
+            let results = reply.as_array().context("Sway's reply isn't a list")?;
+            for result in results {
+                if result["success"].as_bool() != Some(true) {
+                    bail!(
+                        "Sway refused {command}: {}",
+                        result["error"].as_str().unwrap_or("no reason given")
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        /// Binds `keys` (like `CTRL ALT`, `Q`) to run `command`.
+        pub fn bind(&self, (mods, key): (&str, &str), command: &str) -> Result<()> {
+            let combo = sway_keys(mods, key);
+            self.command(&format!("bindsym --no-repeat {combo} exec {command}"))
+        }
+
+        pub fn unbind(&self, (mods, key): (&str, &str)) -> Result<()> {
+            self.command(&format!("unbindsym {}", sway_keys(mods, key)))
+        }
+    }
+
+    /// `CTRL ALT`, `Q` → `Ctrl+Mod1+q`.
+    fn sway_keys(mods: &str, key: &str) -> String {
+        let mut parts: Vec<String> = mods
+            .split_whitespace()
+            .map(|m| match m {
+                "CTRL" => "Ctrl".to_string(),
+                "ALT" => "Mod1".to_string(),
+                "SHIFT" => "Shift".to_string(),
+                "SUPER" => "Mod4".to_string(),
+                other => other.to_string(),
+            })
+            .collect();
+        parts.push(key.to_lowercase());
+        parts.join("+")
+    }
+
+    impl Desktop for Sway {
+        fn bounds(&self) -> Result<Rect> {
+            self.monitors()?
+                .into_iter()
+                .reduce(|a, b| a.union(&b))
+                .context("Sway reports no outputs")
+        }
+
+        fn monitors(&self) -> Result<Vec<Rect>> {
+            let outputs = self.request(GET_OUTPUTS, "")?;
+            let mut rects = Vec::new();
+            for output in outputs.as_array().context("outputs is not a list")? {
+                if output["active"].as_bool() != Some(true) {
+                    continue;
+                }
+                let rect = &output["rect"];
+                let number = |key: &str| {
+                    rect[key]
+                        .as_f64()
+                        .with_context(|| format!("missing {key} in Sway's output"))
+                };
+                rects.push(Rect {
+                    x: number("x")?,
+                    y: number("y")?,
+                    w: number("width")?,
+                    h: number("height")?,
+                });
+            }
+            Ok(rects)
+        }
+
+        fn cursor(&self) -> Result<(f64, f64)> {
+            bail!("Sway doesn't tell where the pointer is")
+        }
+
+        fn warp(&self, x: f64, y: f64) -> Result<()> {
+            self.command(&format!(
+                "seat * cursor set {} {}",
+                x.round() as i64,
+                y.round() as i64
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn keys_are_spelled_sways_way() {
+            assert_eq!(super::sway_keys("CTRL ALT", "Q"), "Ctrl+Mod1+q");
         }
     }
 }

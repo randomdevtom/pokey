@@ -227,11 +227,15 @@ mod platform {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
             #[cfg(target_os = "linux")]
-            if self.bound
-                && let Ok(hyprland) = crate::desktop::hyprland::Hyprland::connect()
-            {
-                for (keys, _, _) in KEYS {
-                    let _ = hyprland.unbind(keys);
+            if self.bound {
+                if let Ok(sway) = crate::desktop::sway::Sway::connect() {
+                    for (keys, _, _) in KEYS {
+                        let _ = sway.unbind(keys);
+                    }
+                } else if let Ok(hyprland) = crate::desktop::hyprland::Hyprland::connect() {
+                    for (keys, _, _) in KEYS {
+                        let _ = hyprland.unbind(keys);
+                    }
                 }
             }
         }
@@ -284,15 +288,26 @@ mod platform {
     fn bind_hyprland_key() -> bool {
         #[cfg(target_os = "linux")]
         {
-            let Ok(hyprland) = crate::desktop::hyprland::Hyprland::connect() else {
-                return false;
-            };
             let exe = match std::env::current_exe() {
                 Ok(exe) => exe,
                 Err(e) => {
                     warn!("cannot bind Ctrl+Alt+Q: {e}");
                     return false;
                 }
+            };
+            if let Ok(sway) = crate::desktop::sway::Sway::connect() {
+                let mut bound = false;
+                for (keys, _, subcommand) in KEYS {
+                    let command = format!("{} {subcommand}", shell_quote(&exe.to_string_lossy()));
+                    match sway.bind(keys, &command) {
+                        Ok(()) => bound = true,
+                        Err(e) => warn!("cannot bind {} {} in Sway: {e:#}", keys.0, keys.1),
+                    }
+                }
+                return bound;
+            }
+            let Ok(hyprland) = crate::desktop::hyprland::Hyprland::connect() else {
+                return false;
             };
             let mut bound = false;
             for (keys, description, subcommand) in KEYS {

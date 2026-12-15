@@ -10,7 +10,7 @@ You sit in a **row**: a friend on your left, a friend on your right, and they ca
 
 > **Status:** early development, but it works: pairing, visits, the bubble, flicks, the gun and lending windows (from Hyprland) are all in. See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
-**Platforms:** Linux (Wayland, Hyprland first), Windows and macOS (new, still untested on a real Mac: tell us how it goes).
+**Platforms:** Linux (Wayland: Hyprland, and Sway), Windows and macOS (new, still untested on a real Mac: tell us how it goes).
 
 ## Install
 
@@ -45,7 +45,7 @@ Pokey is in early development. Today you can pair, open your doors, move your cu
 
 Lending a window works from Hyprland; on Windows you can receive lent windows but not lend yet. Windows can only be lent while both doors are open.
 
-Cursor sharing works on Hyprland and Windows. On other Linux desktops Pokey still pairs and connects, but nothing crosses.
+Cursor sharing works on Hyprland, Sway, Windows and macOS. On Sway, Pokey can't tell where your pointer is, so a crossing starts from the middle of the edge and the gun at home isn't there. On other Linux desktops (GNOME, KDE, X11) Pokey still pairs and connects, but nothing crosses yet.
 
 Run `pokey` (or open it from your launcher) and the Pokey window opens on your street: your front door in the middle, a doorway on each side for a neighbor, and a door for everyone further down the row (drag the street sideways when it doesn't fit). One of you clicks **Get a code** and reads it out; the other types it in and clicks **Join**. After that, open your door whenever you want visits: it lights up, and the path to a neighbor whose door is open lights up too. Closing the window keeps Pokey running in the tray (Linux); click the tray icon to bring it back.
 
@@ -56,7 +56,7 @@ Other ways to run it:
 - `pokey --hidden` starts in the tray, without the window. **Start Pokey when you log in** (under You) sets that up for you on Windows and on desktops that run `~/.config/autostart` (GNOME, KDE, uwsm sessions); on plain Hyprland, run `pokey --hidden` from your config instead.
 - `pokey --headless` has no window or tray: type `open`, `close`, `keep`, `forget` or `quit` in the terminal.
 - `pokey pair`, `pokey join <code>`, `pokey status` and `pokey forget` do the same from the command line.
-- `pokey flick` flicks your visitor out and `pokey lend` lends the window you're using. On Hyprland, Pokey binds `Ctrl+Alt+Q` and `Ctrl+Alt+S` to them while it runs.
+- `pokey flick` flicks your visitor out and `pokey lend` lends the window you're using. On Hyprland and Sway, Pokey binds `Ctrl+Alt+Q`, `Ctrl+Alt+S` and `Ctrl+Alt+G` while it runs.
 - `pokey bring-back` brings your lent windows home; `pokey door open` and `pokey door close` work the door.
 - On Linux, copy `packaging/linux/pokey.desktop` to `~/.local/share/applications/` to get Pokey in your app launcher.
 

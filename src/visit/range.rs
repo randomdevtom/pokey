@@ -51,7 +51,7 @@ mod platform {
     impl Inner {
         pub fn start(_trigger: Trigger) -> Result<Inner> {
             let hyprland = Hyprland::connect()
-                .context("the gun at home works on Hyprland (and Windows) for now")?;
+                .context("the gun at home works on Hyprland, Windows and macOS (Sway doesn't say where the pointer is)")?;
             let exe = std::env::current_exe()?;
             let exe = crate::eject::shell_quote(&exe.to_string_lossy());
             for (release, action) in [(false, "down"), (true, "up")] {

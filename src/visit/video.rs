@@ -35,7 +35,10 @@ impl VideoEncoder {
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
             .intra_frame_period(IntraFramePeriod::from_num_frames(KEYFRAME_EVERY))
-            .skip_frames(false);
+            .adaptive_quantization(false)
+            .background_detection(false)
+            // Lets the rate control hold the bitrate.
+            .skip_frames(true);
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
             .context("cannot start the video encoder")?;
         Ok(VideoEncoder {
