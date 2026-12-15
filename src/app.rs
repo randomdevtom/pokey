@@ -631,7 +631,7 @@ pub async fn run(
     let parking: Option<LendingParts> = match visiting.lending {
         LendingKind::Native => {
             match lend::native_parking(Some(store.dir().join(lend::PARKED_FILE))) {
-                Ok(parking) => Some((parking, Emulator::native(), screen::native)),
+                Ok(parking) => Some((parking, Emulator::native(), lend::native_screen)),
                 Err(e) => {
                     info!("lending windows is unavailable: {e:#}");
                     None
