@@ -590,7 +590,7 @@ mod platform {
                 matches!(
                     &file,
                     Some(Command::SendFile {
-                        to: Some(Edge::Left),
+                        to: Some(crate::app::FileTo::Side(Edge::Left)),
                         ..
                     })
                 ),
