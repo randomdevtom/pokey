@@ -18,7 +18,7 @@ use crate::{
     lend::{self, Lender, LenderEvent},
     link::{self, AbortOnDrop, Doorman, FriendTarget, LinkEvent, Local},
     pairing,
-    protocol::{Input, Message, Outbox, PROTOCOL_VERSION, Person, Status},
+    protocol::{Input, Message, Outbox, PROTOCOL_VERSION, PartyAd, Person, Status},
     visit::{
         Emulator,
         bubble::Streamer,
@@ -47,6 +47,10 @@ pub struct AppState {
     pub dark: bool,
     /// My battle mode switch.
     pub battle: bool,
+    /// The party I'm in.
+    pub party: Option<PartyView>,
+    /// How joining a party went, while it's going or when it failed.
+    pub party_note: Option<String>,
     /// Pokey starts (hidden) when I log in.
     pub start_at_login: bool,
     /// Why starting at login may not work here, or why turning it on
@@ -78,7 +82,7 @@ pub struct AppState {
 impl AppState {
     /// The neighbor behind that edge of my desktop.
     pub fn friend_on(&self, edge: Edge) -> Option<&FriendState> {
-        self.friends.iter().find(|f| f.edge == edge)
+        self.friends.iter().find(|f| f.edge == Some(edge))
     }
 }
 
@@ -218,8 +222,13 @@ pub struct FriendState {
     pub id: [u8; 32],
     pub name: String,
     pub color: Color,
-    /// The edge of my desktop that leads to the friend.
-    pub edge: Edge,
+    /// The edge of my desktop that leads to them, when they sit next to me
+    /// (by my choice, or in a party).
+    pub edge: Option<Edge>,
+    /// On my friends list (not only in my party).
+    pub friend: bool,
+    /// The party they host, which I can join.
+    pub party_ad: Option<PartyAd>,
     pub connected: bool,
     pub door_open: bool,
     /// Their protocol version, when it isn't mine: one of us must update.
@@ -230,6 +239,29 @@ pub struct FriendState {
     pub beyond: Vec<Person>,
     /// Their battle mode switch.
     pub battle: bool,
+}
+
+/// The party I'm in, for the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartyView {
+    /// It's mine: I can reorder and remove people.
+    pub hosting: bool,
+    pub host_name: String,
+    /// Anyone with it can join.
+    pub code: String,
+    /// The host's battle switch, which counts for everyone.
+    pub battle: bool,
+    /// Everyone, me too, in circle order.
+    pub members: Vec<PartyMemberView>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartyMemberView {
+    pub id: [u8; 32],
+    pub name: String,
+    pub color: Color,
+    pub me: bool,
+    pub connected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -259,10 +291,40 @@ pub enum Command {
         from: Edge,
         to: Edge,
     },
-    /// Gets a code to give a friend; `edge` is where they will sit.
+    /// Gets a code to give a friend; `edge` is where they will sit (`None`:
+    /// on my friends list only).
     StartPairing {
-        edge: Edge,
+        edge: Option<Edge>,
     },
+    /// Seats a friend on that side of me, or takes them off it.
+    SetSeat {
+        id: [u8; 32],
+        seat: Option<Edge>,
+    },
+    /// Unpairs a friend.
+    ForgetById([u8; 32]),
+    /// Keep a friend out (or let them back in).
+    BlockById {
+        id: [u8; 32],
+        blocked: bool,
+    },
+    /// Starts a party with me as its host.
+    StartParty,
+    /// Joins a friend's party (from their ad).
+    JoinParty {
+        host: [u8; 32],
+        token: u64,
+    },
+    /// Joins a party with its code.
+    JoinPartyCode(String),
+    LeaveParty,
+    /// Host: moves someone one place on in the circle (or back).
+    PartyMove {
+        id: [u8; 32],
+        later: bool,
+    },
+    /// Host: takes someone out of the party.
+    PartyRemove([u8; 32]),
     /// Pairs with a code the friend gave.
     JoinPairing {
         code: String,
@@ -384,7 +446,7 @@ impl Links {
         let (local, local_rx) = watch::channel(Local {
             door_open: door_open && !friend.blocked,
             profile: profile.clone(),
-            edge: friend.edge,
+            edge: friend.edge.unwrap_or_default(),
             edge_moves: 0,
             beyond: Vec::new(),
             status: Status::default(),
@@ -479,11 +541,20 @@ pub async fn run(
         events: link_tx,
         next_generation: 0,
     };
-    let mut neighbors: Vec<Neighbor> = config
-        .friends
+    let my_id = endpoint.id();
+    let mut neighbors: Vec<Neighbor> = peers(&config, my_id)
         .iter()
-        .map(|f| links.start(f, door_open, &config.me))
+        .map(|(f, friend)| {
+            let mut n = links.start(f, door_open, &config.me);
+            n.state.friend = *friend;
+            n
+        })
         .collect();
+    let mut party_joins = links.doorman.party_joins();
+    let (knock_tx, mut knocks) = mpsc::channel::<crate::party::Knock>(8);
+    let (joined_tx, mut joined) = mpsc::unbounded_channel::<Result<crate::config::Party>>();
+    let mut party_note: Option<String> = None;
+    let mut party_join_task: Option<AbortOnDrop<()>> = None;
 
     // Visiting: the host shows a visitor on my screen, the guest takes my
     // cursor to a neighbor's. Both talk to neighbors through `out`.
@@ -691,7 +762,7 @@ pub async fn run(
         let open_edges: Vec<Edge> = neighbors
             .iter()
             .filter(|n| n.state.connected && n.state.door_open)
-            .map(|n| n.state.edge)
+            .filter_map(|n| n.state.edge)
             .collect();
         let crossable: Vec<Edge> = open_edges
             .iter()
@@ -715,6 +786,8 @@ pub async fn run(
             whole_screen: !config.whole_screen_off,
             dark: config.dark,
             battle: config.battle,
+            party: party_view(&config, &neighbors, my_id),
+            party_note: party_note.clone(),
             start_at_login,
             start_at_login_note: start_at_login_note.clone(),
             me: config.me.clone(),
@@ -731,12 +804,17 @@ pub async fn run(
         });
         // Each neighbor hears who sits past me on the other side, and my
         // switches.
-        let my_id = *links.endpoint.id().as_bytes();
+        let my_bytes = *my_id.as_bytes();
+        let hosting = config.party.as_ref().filter(|p| p.host == my_id);
         let status = Status {
-            battle: config.battle,
+            battle: effective_battle(&config),
+            party: hosting.map(|p| PartyAd {
+                token: p.token,
+                members: p.members.len().min(255) as u8,
+            }),
         };
         for n in &neighbors {
-            let beyond = row_beyond(&neighbors, n, my_id);
+            let beyond = row_beyond(&neighbors, n, my_bytes);
             n.local.send_if_modified(|l| {
                 let changed = l.beyond != beyond || l.status != status;
                 l.beyond = beyond;
@@ -749,14 +827,14 @@ pub async fn run(
                 n,
                 neighbors
                     .iter()
-                    .map(|n| {
-                        (
-                            n.state.edge,
+                    .filter_map(|n| {
+                        Some((
+                            n.state.edge?,
                             Profile {
                                 name: n.state.name.clone(),
                                 color: n.state.color,
                             },
-                        )
+                        ))
                     })
                     .collect(),
             )
@@ -801,7 +879,13 @@ pub async fn run(
                 }
                 Some(Command::SetBattle(on)) => {
                     info!("battle mode {}", if on { "on" } else { "off" });
-                    save(&store, &mut config, |c| c.battle = on);
+                    save(&store, &mut config, |c| {
+                        c.battle = on;
+                        if let Some(p) = c.party.as_mut().filter(|p| p.host == my_id) {
+                            p.battle = on;
+                        }
+                    });
+                    broadcast_party(&config, &neighbors, my_id);
                 }
                 Some(Command::FetchLogs) => {
                     for n in neighbors.iter().filter(|n| n.state.connected) {
@@ -823,20 +907,32 @@ pub async fn run(
                     for n in &neighbors {
                         n.local.send_modify(|l| l.profile = profile.clone());
                     }
-                    save(&store, &mut config, |c| c.me = profile.clone());
+                    save(&store, &mut config, |c| {
+                        c.me = profile.clone();
+                        if let Some(p) = c.party.as_mut()
+                            && let Some(m) = p.members.iter_mut().find(|m| m.id == my_id)
+                        {
+                            m.name = profile.name.clone();
+                            m.color = profile.color;
+                        }
+                    });
+                    broadcast_party(&config, &neighbors, my_id);
+                }
+                Some(Command::MoveFriend { .. }) if in_party(&config) => {
+                    info!("in a party, the host decides who sits where");
                 }
                 Some(Command::MoveFriend { from, to }) => {
-                    if from == to || neighbors.iter().any(|n| n.state.edge == to) {
+                    if from == to || neighbors.iter().any(|n| n.state.edge == Some(to)) {
                         info!(%to, "someone already sits there");
-                    } else if let Some(n) = neighbors.iter_mut().find(|n| n.state.edge == from) {
+                    } else if let Some(n) = neighbors.iter_mut().find(|n| n.state.edge == Some(from)) {
                         parts.neighbor_gone(from, &mut borrowed).await;
-                        n.state.edge = to;
+                        n.state.edge = Some(to);
                         n.local.send_modify(|l| {
                             l.edge = to;
                             l.edge_moves += 1;
                         });
                         let id = n.id;
-                        save(&store, &mut config, |c| set_friend_edge(c, id, to));
+                        save(&store, &mut config, |c| set_friend_edge(c, id, Some(to)));
                     }
                 }
                 Some(Command::StartPairing { edge }) => {
@@ -910,7 +1006,7 @@ pub async fn run(
                     let connected: Vec<Edge> = neighbors
                         .iter()
                         .filter(|n| n.state.connected)
-                        .map(|n| n.state.edge)
+                        .filter_map(|n| n.state.edge)
                         .collect();
                     let to = match to {
                         Some(edge) => connected.contains(&edge).then_some(edge),
@@ -941,7 +1037,7 @@ pub async fn run(
                     }
                 }
                 Some(Command::SetBlocked { edge, blocked }) => {
-                    if let Some(id) = neighbors.iter().find(|n| n.state.edge == edge).map(|n| n.id) {
+                    if let Some(id) = neighbors.iter().find(|n| n.state.edge == Some(edge)).map(|n| n.id) {
                         save(&store, &mut config, |c| {
                             if let Some(f) = c.friends.iter_mut().find(|f| f.id == id) {
                                 f.blocked = blocked;
@@ -970,8 +1066,136 @@ pub async fn run(
                         borrowed.focused = None;
                     }
                 }
+                Some(Command::SetSeat { id, seat }) => {
+                    let Some(n) = neighbors.iter().find(|n| *n.id.as_bytes() == id && n.state.friend) else {
+                        continue;
+                    };
+                    let id = n.id;
+                    if in_party(&config) {
+                        info!("in a party, the host decides who sits where");
+                    } else if seat.is_some() && config.friends.iter().any(|f| f.id != id && f.edge == seat) {
+                        info!(?seat, "someone already sits there: move them off first");
+                    } else {
+                        info!(friend = %n.state.name, ?seat, "seat");
+                        let _ = n.out.try_send(match seat {
+                            Some(edge) => Message::Edge { edge },
+                            None => Message::Unseated,
+                        });
+                        save(&store, &mut config, |c| set_friend_edge(c, id, seat));
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                    }
+                }
+                Some(Command::ForgetById(id)) => {
+                    if let Some(n) = neighbors.iter().find(|n| *n.id.as_bytes() == id && n.state.friend) {
+                        info!(friend = %n.state.name, "forgetting friend");
+                        let id = n.id;
+                        save(&store, &mut config, |c| c.forget_friend(id));
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                    }
+                }
+                Some(Command::BlockById { id, blocked }) => {
+                    if let Some(id) = neighbors.iter().find(|n| *n.id.as_bytes() == id && n.state.friend).map(|n| n.id) {
+                        save(&store, &mut config, |c| {
+                            if let Some(f) = c.friends.iter_mut().find(|f| f.id == id) {
+                                f.blocked = blocked;
+                            }
+                        });
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                    }
+                }
+                Some(Command::StartParty) => {
+                    if config.party.is_some() {
+                        info!("you're in a party already: leave it first");
+                    } else {
+                        let party = crate::config::Party {
+                            host: my_id,
+                            token: crate::party::new_token(),
+                            battle: config.battle,
+                            members: vec![crate::config::Member {
+                                id: my_id,
+                                name: config.me.name.clone(),
+                                color: config.me.color,
+                            }],
+                        };
+                        info!(code = %party.code(), "started a party");
+                        party_note = None;
+                        save(&store, &mut config, |c| c.party = Some(party.clone()));
+                    }
+                }
+                Some(Command::JoinParty { host, token }) => {
+                    match EndpointId::from_bytes(&host) {
+                        Ok(host) => {
+                            party_note = Some("Joining…".into());
+                            party_join_task = Some(spawn_party_join(&endpoint, &links, host, token, &config.me, &joined_tx));
+                        }
+                        Err(e) => warn!("bad party host: {e}"),
+                    }
+                }
+                Some(Command::JoinPartyCode(code)) => match crate::config::parse_party_code(&code) {
+                    Ok((host, _)) if host == my_id => {
+                        party_note = Some("That's your own party.".into());
+                    }
+                    Ok((host, token)) => {
+                        party_note = Some("Joining…".into());
+                        party_join_task = Some(spawn_party_join(&endpoint, &links, host, token, &config.me, &joined_tx));
+                    }
+                    Err(e) => party_note = Some(format!("{e:#}")),
+                },
+                Some(Command::LeaveParty) => {
+                    if let Some(party) = config.party.clone() {
+                        if party.host == my_id {
+                            info!("ending your party");
+                            for n in &neighbors {
+                                if party.members.iter().any(|m| m.id == n.id) {
+                                    let _ = n.out.try_send(Message::PartyOver);
+                                }
+                            }
+                        } else {
+                            info!("leaving the party");
+                            if let Some(n) = neighbors.iter().find(|n| n.id == party.host) {
+                                let _ = n.out.try_send(Message::LeaveParty);
+                            }
+                        }
+                        // Let the goodbyes go out before the links close.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        party_note = None;
+                        save(&store, &mut config, |c| c.party = None);
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                    }
+                }
+                Some(Command::PartyMove { id, later }) => {
+                    if let Some(party) = config.party.as_ref().filter(|p| p.host == my_id)
+                        && let Some(i) = party.members.iter().position(|m| *m.id.as_bytes() == id)
+                    {
+                        let n = party.members.len();
+                        let j = if later { (i + 1) % n } else { (i + n - 1) % n };
+                        save(&store, &mut config, |c| {
+                            if let Some(p) = c.party.as_mut() {
+                                p.members.swap(i, j);
+                            }
+                        });
+                        broadcast_party(&config, &neighbors, my_id);
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                    }
+                }
+                Some(Command::PartyRemove(id)) => {
+                    if config.party.as_ref().is_some_and(|p| p.host == my_id) && id != *my_id.as_bytes() {
+                        if let Some(n) = neighbors.iter().find(|n| *n.id.as_bytes() == id) {
+                            info!("taking {} out of your party", n.state.name);
+                            let _ = n.out.try_send(Message::PartyOver);
+                        }
+                        save(&store, &mut config, |c| {
+                            if let Some(p) = c.party.as_mut() {
+                                p.members.retain(|m| *m.id.as_bytes() != id);
+                            }
+                        });
+                        broadcast_party(&config, &neighbors, my_id);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                    }
+                }
                 Some(Command::ForgetFriend(edge)) => {
-                    if let Some(n) = neighbors.iter().find(|n| n.state.edge == edge) {
+                    if let Some(n) = neighbors.iter().find(|n| n.state.edge == Some(edge)) {
                         info!(friend = %n.state.name, "forgetting friend");
                         let id = n.id;
                         parts.neighbor_gone(edge, &mut borrowed).await;
@@ -987,7 +1211,7 @@ pub async fn run(
                     }
                 }
                 PairingEvent::Done(Ok(new_friend)) => {
-                    info!(friend = %new_friend.name, edge = %new_friend.edge, "paired");
+                    info!(friend = %new_friend.name, edge = ?new_friend.edge, "paired");
                     pairing_task = None;
                     pairing = Pairing::Idle;
                     save(&store, &mut config, |c| c.set_friend(new_friend.clone()));
@@ -1001,7 +1225,7 @@ pub async fn run(
             },
             Some((edge, message)) = out_rx.recv() => {
                 // Dropped when disconnected or congested: input is live, not queued.
-                if let Some(n) = neighbors.iter().find(|n| n.state.edge == edge) {
+                if let Some(n) = neighbors.iter().find(|n| n.state.edge == Some(edge)) {
                     let _ = n.out.try_send(message);
                 }
             }
@@ -1018,13 +1242,70 @@ pub async fn run(
             Ok(()) = files_state.changed() => {}
             () = borrowed.tick() => {}
             Some((id, generation, event)) = link_events.recv() => {
+                if !neighbors.iter().any(|n| n.id == id && n.generation == generation) {
+                    continue;
+                }
+                // Party and seat news, from anyone I'm linked to.
+                if let LinkEvent::Visit(
+                    message @ (Message::Party(_)
+                    | Message::PartyOver
+                    | Message::LeaveParty
+                    | Message::Unseated),
+                ) = &event
+                {
+                    let host = config.party.as_ref().map(|p| p.host);
+                    match message {
+                        Message::Party(info) if host == Some(id) => match crate::party::from_wire(info) {
+                            Ok(party) if party.members.iter().any(|m| m.id == my_id) => {
+                                if config.party.as_ref() != Some(&party) {
+                                    info!(members = party.members.len(), "the party changed");
+                                    save(&store, &mut config, |c| c.party = Some(party.clone()));
+                                    sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                                }
+                            }
+                            Ok(_) => {
+                                info!("you're no longer in the party");
+                                party_note = Some("You were taken out of the party.".into());
+                                save(&store, &mut config, |c| c.party = None);
+                                sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                            }
+                            Err(e) => warn!("a bad party list: {e:#}"),
+                        },
+                        Message::PartyOver if host == Some(id) => {
+                            info!("the party is over");
+                            party_note = Some("The party ended.".into());
+                            save(&store, &mut config, |c| c.party = None);
+                            sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                        }
+                        Message::LeaveParty if host == Some(my_id) => {
+                            info!("someone left your party");
+                            save(&store, &mut config, |c| {
+                                if let Some(p) = c.party.as_mut() {
+                                    p.members.retain(|m| m.id != id);
+                                }
+                            });
+                            broadcast_party(&config, &neighbors, my_id);
+                            sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                        }
+                        Message::Unseated if !in_party(&config) => {
+                            if config.friends.iter().any(|f| f.id == id && f.edge.is_some()) {
+                                info!("a friend stopped sitting next to you");
+                                save(&store, &mut config, |c| set_friend_edge(c, id, None));
+                                sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                            }
+                        }
+                        other => debug!(?other, "party news from someone it isn't for"),
+                    }
+                    continue;
+                }
                 let Some(n) = neighbors
                     .iter_mut()
                     .find(|n| n.id == id && n.generation == generation)
                 else {
                     continue;
                 };
-                let edge = n.state.edge;
+                let seat = n.state.edge;
+                if let Some(edge) = seat {
                 // A visitor I'm passing on to them: their replies are the
                 // host's to send back down the row.
                 let relayed = *relaying.borrow() == Some(edge)
@@ -1152,6 +1433,7 @@ pub async fn run(
                     }
                     _ => {}
                 }
+                }
                 let live = &mut n.state;
                 match event {
                     LinkEvent::Visit(_) => {}
@@ -1160,6 +1442,12 @@ pub async fn run(
                         live.mismatch = Some(theirs);
                     }
                     LinkEvent::Connected { name, color, door_open } => {
+                        // Someone in my party: they hear how it stands.
+                        if let Some(party) = config.party.as_ref().filter(|p| p.host == my_id)
+                            && party.members.iter().any(|m| m.id == id)
+                        {
+                            let _ = n.out.try_send(Message::Party(crate::party::to_wire(party)));
+                        }
                         live.connected = true;
                         live.mismatch = None;
                         live.door_open = door_open;
@@ -1174,6 +1462,7 @@ pub async fn run(
                         live.beyond.truncate(MAX_BEYOND);
                     }
                     LinkEvent::FriendStatus(status) => {
+                        live.party_ad = status.party;
                         if live.battle != status.battle {
                             info!(
                                 "{} turned battle mode {}",
@@ -1186,19 +1475,22 @@ pub async fn run(
                     LinkEvent::FriendProfile { name, color } => {
                         save_friend_profile(&store, &mut config, id, live, name, color);
                     }
+                    LinkEvent::FriendEdge { .. } if in_party(&config) || !live.friend => {}
                     LinkEvent::FriendEdge { edge: theirs } => {
                         let mine = theirs.mirror();
-                        let taken = mine != edge
-                            && neighbors.iter().any(|other| other.id != id && other.state.edge == mine);
+                        let taken = Some(mine) != seat
+                            && neighbors.iter().any(|other| other.id != id && other.state.edge == Some(mine));
                         if taken {
                             warn!(%mine, "a neighbor wants to sit where someone already is: ignored");
-                        } else if mine != edge {
-                            parts.neighbor_gone(edge, &mut borrowed).await;
+                        } else if Some(mine) != seat {
+                            if let Some(edge) = seat {
+                                parts.neighbor_gone(edge, &mut borrowed).await;
+                            }
                             let n = neighbors.iter_mut().find(|n| n.id == id).expect("found above");
-                            info!("{} moved: they now sit on your {mine} side", n.state.name);
-                            n.state.edge = mine;
+                            info!("{} now sits on your {mine} side", n.state.name);
+                            n.state.edge = Some(mine);
                             n.local.send_modify(|l| l.edge = mine);
-                            save(&store, &mut config, |c| set_friend_edge(c, id, mine));
+                            save(&store, &mut config, |c| set_friend_edge(c, id, Some(mine)));
                         }
                     }
                     LinkEvent::Disconnected => {
@@ -1258,7 +1550,7 @@ pub async fn run(
     // What they said on the way out goes to the neighbors; then each link
     // says goodbye.
     while let Ok((edge, message)) = out_rx.try_recv() {
-        if let Some(n) = neighbors.iter().find(|n| n.state.edge == edge) {
+        if let Some(n) = neighbors.iter().find(|n| n.state.edge == Some(edge)) {
             let _ = n.out.try_send(message);
         }
     }
@@ -1274,9 +1566,55 @@ pub async fn run(
     Ok(())
 }
 
-/// Makes `neighbors` match the friends in `config`: links to new friends
-/// start, links to forgotten ones stop, and friends who moved keep their
-/// link at the new edge.
+/// Everyone I keep a link to: my friends, and the people in my party. Each
+/// with where they sit: in a party (of two or more) the circle decides;
+/// otherwise the side I gave the friend.
+fn peers(config: &Config, me: EndpointId) -> Vec<(Friend, bool)> {
+    let party_seats = config
+        .party
+        .as_ref()
+        .filter(|p| p.members.len() >= 2)
+        .map(|p| p.seats(me));
+    let seat = |id: EndpointId, own: Option<Edge>| match &party_seats {
+        Some(seats) => seats.iter().find(|(s, _)| *s == id).map(|(_, e)| *e),
+        None => own,
+    };
+    let mut peers: Vec<(Friend, bool)> = config
+        .friends
+        .iter()
+        .map(|f| {
+            (
+                Friend {
+                    edge: seat(f.id, f.edge),
+                    ..f.clone()
+                },
+                true,
+            )
+        })
+        .collect();
+    if let Some(party) = &config.party {
+        for m in &party.members {
+            if m.id == me || peers.iter().any(|(f, _)| f.id == m.id) {
+                continue;
+            }
+            peers.push((
+                Friend {
+                    id: m.id,
+                    name: m.name.clone(),
+                    color: m.color,
+                    edge: seat(m.id, None),
+                    blocked: false,
+                },
+                false,
+            ));
+        }
+    }
+    peers
+}
+
+/// Makes `neighbors` match [`peers`]: links to new people start, links to
+/// people who are gone stop, and anyone who moved keeps their link at the
+/// new seat.
 async fn sync_neighbors(
     neighbors: &mut Vec<Neighbor>,
     config: &Config,
@@ -1285,38 +1623,93 @@ async fn sync_neighbors(
     parts: &Parts,
     borrowed: &mut Borrowed,
 ) {
+    let peers = peers(config, links.endpoint.id());
     let mut gone = Vec::new();
     neighbors.retain(|n| {
-        let keep = config.friends.iter().any(|f| f.id == n.id);
+        let keep = peers.iter().any(|(f, _)| f.id == n.id);
         if !keep {
-            gone.push(n.state.edge);
+            gone.extend(n.state.edge);
         }
         keep
     });
-    for friend in &config.friends {
-        match neighbors.iter_mut().find(|n| n.id == friend.id) {
+    for (peer, friend) in &peers {
+        match neighbors.iter_mut().find(|n| n.id == peer.id) {
             Some(n) => {
-                if n.state.edge != friend.edge {
-                    gone.push(n.state.edge);
-                    n.state.edge = friend.edge;
-                    n.local.send_modify(|l| l.edge = friend.edge);
-                }
-                n.state.name = friend.name.clone();
-                n.state.color = friend.color;
-                if n.state.blocked != friend.blocked {
-                    n.state.blocked = friend.blocked;
+                if n.state.edge != peer.edge {
+                    gone.extend(n.state.edge);
+                    n.state.edge = peer.edge;
                     n.local
-                        .send_modify(|l| l.door_open = door_open && !friend.blocked);
-                    if friend.blocked {
-                        borrowed.give_back_from(n.state.edge).await;
+                        .send_modify(|l| l.edge = peer.edge.unwrap_or_default());
+                }
+                n.state.friend = *friend;
+                n.state.name = peer.name.clone();
+                n.state.color = peer.color;
+                if n.state.blocked != peer.blocked {
+                    n.state.blocked = peer.blocked;
+                    n.local
+                        .send_modify(|l| l.door_open = door_open && !peer.blocked);
+                    if peer.blocked
+                        && let Some(edge) = n.state.edge
+                    {
+                        borrowed.give_back_from(edge).await;
                     }
                 }
             }
-            None => neighbors.push(links.start(friend, door_open, &config.me)),
+            None => {
+                let mut n = links.start(peer, door_open, &config.me);
+                n.state.friend = *friend;
+                neighbors.push(n);
+            }
         }
     }
     for edge in gone {
         parts.neighbor_gone(edge, borrowed).await;
+    }
+}
+
+/// The party as the window shows it.
+fn party_view(config: &Config, neighbors: &[Neighbor], me: EndpointId) -> Option<PartyView> {
+    let party = config.party.as_ref()?;
+    let host_name = party
+        .members
+        .iter()
+        .find(|m| m.id == party.host)
+        .map(|m| m.name.clone())
+        .unwrap_or_default();
+    Some(PartyView {
+        hosting: party.host == me,
+        host_name,
+        code: party.code(),
+        battle: party.battle,
+        members: party
+            .members
+            .iter()
+            .map(|m| PartyMemberView {
+                id: *m.id.as_bytes(),
+                name: if m.id == me {
+                    config.me.name.clone()
+                } else {
+                    m.name.clone()
+                },
+                color: m.color,
+                me: m.id == me,
+                connected: m.id == me
+                    || neighbors.iter().any(|n| n.id == m.id && n.state.connected),
+            })
+            .collect(),
+    })
+}
+
+/// Host: tells everyone in my party how it stands now.
+fn broadcast_party(config: &Config, neighbors: &[Neighbor], me: EndpointId) {
+    let Some(party) = config.party.as_ref().filter(|p| p.host == me) else {
+        return;
+    };
+    let info = crate::party::to_wire(party);
+    for n in neighbors {
+        if party.members.iter().any(|m| m.id == n.id) {
+            let _ = n.out.try_send(Message::Party(info.clone()));
+        }
     }
 }
 
@@ -1328,9 +1721,12 @@ const MAX_BEYOND: usize = 16;
 /// whoever sits past them, nearest first, stopping where the row loops
 /// back to `to` or me.
 fn row_beyond(neighbors: &[Neighbor], to: &Neighbor, me: [u8; 32]) -> Vec<Person> {
+    let Some(seat) = to.state.edge else {
+        return Vec::new();
+    };
     let Some(other) = neighbors
         .iter()
-        .find(|n| n.state.edge == to.state.edge.mirror() && n.state.connected)
+        .find(|n| n.state.edge == Some(seat.mirror()) && n.state.connected)
     else {
         return Vec::new();
     };
@@ -1356,13 +1752,55 @@ fn row_beyond(neighbors: &[Neighbor], to: &Neighbor, me: [u8; 32]) -> Vec<Person
     people
 }
 
+/// I'm in a party with someone else: the circle decides who sits where.
+fn in_party(config: &Config) -> bool {
+    config.party.as_ref().is_some_and(|p| p.members.len() >= 2)
+}
+
+/// Starts asking `host` to let me into their party; the answer goes to
+/// `joined`.
+fn spawn_party_join(
+    endpoint: &Endpoint,
+    links: &Links,
+    host: EndpointId,
+    token: u64,
+    me: &Profile,
+    joined: &mpsc::UnboundedSender<Result<crate::config::Party>>,
+) -> AbortOnDrop<()> {
+    let endpoint = endpoint.clone();
+    let addr: EndpointAddr = links
+        .friend_addrs
+        .iter()
+        .find(|a| a.id == host)
+        .cloned()
+        .unwrap_or_else(|| host.into());
+    let me = me.clone();
+    let joined = joined.clone();
+    AbortOnDrop(tokio::spawn(
+        async move {
+            let _ = joined.send(crate::party::join(&endpoint, addr, token, &me).await);
+        }
+        .in_current_span(),
+    ))
+}
+
+/// My battle switch, or in a party the host's (it counts for everyone).
+fn effective_battle(config: &Config) -> bool {
+    match config.party.as_ref().filter(|p| p.members.len() >= 2) {
+        Some(party) => party.battle,
+        None => config.battle,
+    }
+}
+
 fn colors_for(config: &Config, neighbors: &[Neighbor]) -> Colors {
     let mut colors = Colors {
         me: config.me.color,
         ..Colors::default()
     };
     for n in neighbors {
-        colors.set_neighbor(n.state.edge, n.state.color);
+        if let Some(edge) = n.state.edge {
+            colors.set_neighbor(edge, n.state.color);
+        }
     }
     colors
 }
@@ -1810,36 +2248,36 @@ fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -
         away_at: None,
         battle: neighbors
             .iter()
-            .filter(|n| config.battle && n.state.connected && n.state.battle)
-            .map(|n| n.state.edge)
+            .filter(|n| effective_battle(config) && n.state.connected && n.state.battle)
+            .filter_map(|n| n.state.edge)
             .collect(),
         blocked: neighbors
             .iter()
             .filter(|n| n.state.blocked)
-            .map(|n| n.state.edge)
+            .filter_map(|n| n.state.edge)
             .collect(),
         open: neighbors
             .iter()
             .filter(|n| n.state.connected && n.state.door_open)
-            .map(|n| n.state.edge)
+            .filter_map(|n| n.state.edge)
             .collect(),
         neighbors: neighbors
             .iter()
-            .map(|n| {
-                (
-                    n.state.edge,
+            .filter_map(|n| {
+                Some((
+                    n.state.edge?,
                     Visitor {
                         name: n.state.name.clone(),
                         color: n.state.color,
                     },
-                )
+                ))
             })
             .collect(),
     }
 }
 
 enum PairWith {
-    Host(Edge),
+    Host(Option<Edge>),
     Code(String),
 }
 
@@ -1876,10 +2314,12 @@ pub fn seated(config: &Config) -> Vec<pairing::Seated> {
     config
         .friends
         .iter()
-        .map(|f| pairing::Seated {
-            edge: f.edge,
-            id: f.id,
-            name: f.name.clone(),
+        .filter_map(|f| {
+            Some(pairing::Seated {
+                edge: f.edge?,
+                id: f.id,
+                name: f.name.clone(),
+            })
         })
         .collect()
 }
@@ -1893,7 +2333,7 @@ fn save(store: &Store, config: &mut Config, change: impl Fn(&mut Config)) {
     }
 }
 
-fn set_friend_edge(config: &mut Config, id: EndpointId, edge: Edge) {
+fn set_friend_edge(config: &mut Config, id: EndpointId, edge: Option<Edge>) {
     if let Some(friend) = config.friends.iter_mut().find(|f| f.id == id) {
         friend.edge = edge;
     }
@@ -1926,6 +2366,8 @@ fn friend_state(friend: &Friend) -> FriendState {
         name: friend.name.clone(),
         color: friend.color,
         edge: friend.edge,
+        friend: true,
+        party_ad: None,
         connected: false,
         door_open: false,
         mismatch: None,

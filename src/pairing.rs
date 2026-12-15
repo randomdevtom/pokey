@@ -50,11 +50,12 @@ fn app_config() -> AppConfig<serde_json::Value> {
 }
 
 /// Creates a pairing code, hands it to `show_code`, and waits for the friend
-/// to join. `friend_edge` is the edge of my desktop that leads to the friend.
+/// to join. `friend_edge` is the edge of my desktop that leads to the friend,
+/// or `None` to only put them on my friends list.
 pub async fn host(
     me: &Profile,
     my_id: EndpointId,
-    friend_edge: Edge,
+    friend_edge: Option<Edge>,
     seated: &[Seated],
     show_code: impl FnOnce(&str),
 ) -> Result<Friend> {
@@ -67,10 +68,12 @@ pub async fn host(
         .context("pairing failed (wrong code?)")?;
     let theirs = exchange(
         wormhole,
-        &offer(me, my_id, Some(friend_edge.mirror()), seated),
+        &offer(me, my_id, friend_edge.map(Edge::mirror), seated),
     )
     .await?;
-    check_seats(friend_edge, seated, &theirs, my_id)?;
+    if let Some(edge) = friend_edge {
+        check_seats(edge, seated, &theirs, my_id)?;
+    }
     friend_from(theirs, my_id, friend_edge)
 }
 
@@ -92,10 +95,11 @@ pub async fn join(
         .await
         .context("pairing failed (wrong code?)")?;
     let theirs = exchange(wormhole, &offer(me, my_id, None, seated)).await?;
-    let edge = theirs
-        .edge
-        .context("the other side did not choose an edge")?;
-    check_seats(edge, seated, &theirs, my_id)?;
+    // No edge from the host: friends list only.
+    let edge = theirs.edge;
+    if let Some(edge) = edge {
+        check_seats(edge, seated, &theirs, my_id)?;
+    }
     friend_from(theirs, my_id, edge)
 }
 
@@ -157,7 +161,7 @@ async fn exchange(mut wormhole: Wormhole, mine: &Offer) -> Result<Offer> {
     Ok(theirs)
 }
 
-fn friend_from(theirs: Offer, my_id: EndpointId, edge: Edge) -> Result<Friend> {
+fn friend_from(theirs: Offer, my_id: EndpointId, edge: Option<Edge>) -> Result<Friend> {
     let id: EndpointId = theirs
         .endpoint_id
         .parse()
@@ -198,7 +202,7 @@ mod tests {
 
         let (code_tx, code_rx) = tokio::sync::oneshot::channel();
         let host = tokio::spawn(async move {
-            host(&host_profile, host_id, Edge::Right, &[], |code| {
+            host(&host_profile, host_id, Some(Edge::Right), &[], |code| {
                 code_tx.send(code.to_string()).unwrap();
             })
             .await
@@ -209,10 +213,10 @@ mod tests {
 
         assert_eq!(hosted.id, join_id);
         assert_eq!(hosted.name, "Joiner");
-        assert_eq!(hosted.edge, Edge::Right);
+        assert_eq!(hosted.edge, Some(Edge::Right));
         assert_eq!(joined.id, host_id);
         assert_eq!(joined.name, "Host");
-        assert_eq!(joined.edge, Edge::Left);
+        assert_eq!(joined.edge, Some(Edge::Left));
     }
 
     fn offer_from(id: EndpointId, name: &str, seated: Option<Vec<(Edge, String)>>) -> Offer {

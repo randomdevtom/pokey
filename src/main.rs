@@ -58,9 +58,10 @@ struct Cli {
 enum Cmd {
     /// Show a pairing code for your friend to type in.
     Pair {
-        /// The edge of your screen that leads to your friend.
-        #[arg(long, default_value_t = Edge::Right)]
-        edge: Edge,
+        /// The edge of your screen that leads to your friend. Without it
+        /// they go on your friends list (join them in a party to visit).
+        #[arg(long)]
+        edge: Option<Edge>,
         #[command(flatten)]
         profile: ProfileArgs,
     },
@@ -692,7 +693,7 @@ async fn console(commands: mpsc::UnboundedSender<Command>, state: watch::Receive
     }
 }
 
-async fn pair(edge: Edge, profile: ProfileArgs) -> Result<()> {
+async fn pair(edge: Option<Edge>, profile: ProfileArgs) -> Result<()> {
     let store = Store::default_location()?;
     let me = apply_profile(&store, profile)?;
     let my_id = store.secret_key()?.public();
@@ -729,16 +730,17 @@ fn apply_profile(store: &Store, args: ProfileArgs) -> Result<Profile> {
 }
 
 fn finish_pairing(store: &Store, friend: pokey::config::Friend) -> Result<()> {
-    let message = format!(
-        "Paired with {}. They sit on your {} side.",
-        friend.name, friend.edge
-    );
-    if let Some(old) = store
-        .load_config()?
-        .friend_on(friend.edge)
-        .filter(|old| old.id != friend.id)
+    let message = match friend.edge {
+        Some(edge) => format!("Paired with {}. They sit on your {edge} side.", friend.name),
+        None => format!("Paired with {}. They're on your friends list.", friend.name),
+    };
+    if let Some(edge) = friend.edge
+        && let Some(old) = store
+            .load_config()?
+            .friend_on(edge)
+            .filter(|old| old.id != friend.id)
     {
-        info!("replacing {}, who sat there before", old.name);
+        info!("{} moves off your {edge} side to make room", old.name);
     }
     store.update(|c| c.set_friend(friend))?;
     println!("{message}");
@@ -755,10 +757,18 @@ fn status() -> Result<()> {
         println!("Friends:    not paired");
     }
     for f in &config.friends {
+        let seat = match f.edge {
+            Some(edge) => format!("on your {edge} side"),
+            None => "on your friends list".into(),
+        };
         println!(
-            "Friend:     {} ({}), on your {} side\n            {}",
-            f.name, f.color, f.edge, f.id
+            "Friend:     {} ({}), {seat}\n            {}",
+            f.name, f.color, f.id
         );
+    }
+    if let Some(party) = &config.party {
+        let names: Vec<&str> = party.members.iter().map(|m| m.name.as_str()).collect();
+        println!("Party:      {} (code {})", names.join(", "), party.code());
     }
     println!(
         "Door:       {}",

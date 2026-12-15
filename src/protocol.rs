@@ -12,8 +12,12 @@ use crate::config::{Color, Edge, Profile};
 /// iroh ALPN for the Pokey link protocol.
 pub const ALPN: &[u8] = b"pokey/0";
 
+/// iroh ALPN for joining a party with its code: one [`Message::JoinParty`]
+/// and its answer, then the connection closes.
+pub const PARTY_ALPN: &[u8] = b"pokey/party/0";
+
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 4 << 20;
@@ -145,6 +149,52 @@ pub enum Message {
     /// The people past me in the row, on my side away from you, nearest
     /// first (so you can show the whole row).
     Beyond { people: Vec<Person> },
+    /// The sender stopped sitting next to the receiver (they're only on
+    /// each other's friends list now).
+    Unseated,
+
+    // Parties.
+    /// Joiner → host, on a [`PARTY_ALPN`] connection: let me in.
+    JoinParty {
+        token: u64,
+        name: String,
+        color: Color,
+    },
+    /// Host → joiner on that connection: no.
+    PartyRefused { reason: String },
+    /// Host → every member, whenever it changes (and to the joiner on the
+    /// join connection): who's in the party, in circle order.
+    Party(PartyInfo),
+    /// Member → host: I'm leaving.
+    LeaveParty,
+    /// Host → member: the party is over for you (it ended, or you were
+    /// taken out).
+    PartyOver,
+}
+
+/// A party as the host sends it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartyInfo {
+    pub host: [u8; 32],
+    pub token: u64,
+    /// The host's battle mode switch: it counts for everyone.
+    pub battle: bool,
+    pub members: Vec<PartyMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartyMember {
+    pub id: [u8; 32],
+    pub name: String,
+    pub color: Color,
+}
+
+/// A friend's party, as they tell their friends (who can join it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyAd {
+    pub token: u64,
+    /// How many are in it.
+    pub members: u8,
 }
 
 /// A pointer's health in battle, full.
@@ -156,6 +206,8 @@ pub struct Status {
     /// Battle mode is on. It counts between two neighbors only when both
     /// have it on.
     pub battle: bool,
+    /// The party I host, for my friends to join.
+    pub party: Option<PartyAd>,
 }
 
 /// Someone in the row, as a neighbor describes them.

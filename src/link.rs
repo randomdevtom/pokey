@@ -27,7 +27,9 @@ use tracing::{Instrument, debug, info, warn};
 
 use crate::{
     config::{Color, Edge, Profile},
-    protocol::{ALPN, Message, PROTOCOL_VERSION, Person, Status, read_message, write_message},
+    protocol::{
+        ALPN, Message, PARTY_ALPN, PROTOCOL_VERSION, Person, Status, read_message, write_message,
+    },
 };
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
@@ -43,7 +45,7 @@ const CLOSE_NOT_PAIRED: u32 = 1;
 pub async fn bind_endpoint(secret: SecretKey) -> Result<Endpoint> {
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(secret)
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), PARTY_ALPN.to_vec()])
         .bind()
         .await?;
     Ok(endpoint)
@@ -54,7 +56,7 @@ pub async fn bind_endpoint(secret: SecretKey) -> Result<Endpoint> {
 pub async fn bind_local_endpoint(secret: SecretKey) -> Result<(Endpoint, EndpointAddr)> {
     let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), PARTY_ALPN.to_vec()])
         .relay_mode(RelayMode::Disabled)
         .bind()
         .await?;
@@ -73,6 +75,8 @@ pub async fn bind_local_endpoint(secret: SecretKey) -> Result<(Endpoint, Endpoin
 #[derive(Clone, Default)]
 pub struct Doorman {
     links: Arc<Mutex<HashMap<EndpointId, mpsc::Sender<Connection>>>>,
+    /// Where party join connections go (from anyone: the code decides).
+    party: Arc<Mutex<Option<mpsc::Sender<Connection>>>>,
 }
 
 impl Doorman {
@@ -97,6 +101,13 @@ impl Doorman {
             tx,
         };
         (ticket, rx)
+    }
+
+    /// Party join connections go to the returned receiver from now on.
+    pub fn party_joins(&self) -> mpsc::Receiver<Connection> {
+        let (tx, rx) = mpsc::channel(8);
+        *self.party.lock().expect("doorman lock") = Some(tx);
+        rx
     }
 
     fn link_for(&self, friend: EndpointId) -> Option<mpsc::Sender<Connection>> {
@@ -272,6 +283,16 @@ async fn accept_loop(endpoint: Endpoint, doorman: Doorman) {
                     }
                 };
                 let remote = conn.remote_id();
+                if conn.alpn() == PARTY_ALPN {
+                    let party = doorman.party.lock().expect("doorman lock").clone();
+                    match party {
+                        Some(party) => {
+                            let _ = party.send(conn).await;
+                        }
+                        None => conn.close(CLOSE_NOT_PAIRED.into(), b"no party here"),
+                    }
+                    return;
+                }
                 let Some(link) = doorman.link_for(remote) else {
                     warn!(%remote, "rejected a connection from someone who is not your friend");
                     conn.close(CLOSE_NOT_PAIRED.into(), b"not paired");
