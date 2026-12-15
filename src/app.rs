@@ -593,7 +593,7 @@ pub async fn run(
     // cursor to a neighbor's. Both talk to neighbors through `out`.
     let (out_tx, mut out_rx) = mpsc::channel::<(Edge, Message)>(1024);
     let (host_tx, host_rx) = mpsc::channel::<HostEvent>(1024);
-    let (guest_tx, guest_rx) = mpsc::channel::<(Edge, GuestEvent)>(16);
+    let (guest_tx, guest_rx) = mpsc::channel::<(Edge, GuestEvent)>(64);
     let (colors, colors_rx) = watch::channel(colors_for(&config, &neighbors));
     let (host_settings, host_settings_rx) =
         watch::channel(host_settings_for(&config, &neighbors, door_open));
@@ -1096,11 +1096,20 @@ pub async fn run(
                         info!("you're visiting already");
                     } else if !neighbors.iter().any(|n| n.state.edge == Some(edge) && n.state.connected) {
                         info!(%edge, "nobody to visit there right now");
+                        crate::problems::set(crate::problems::Area::Crossing, "They aren't connected right now.");
+                    } else if !neighbors.iter().any(|n| n.state.edge == Some(edge) && n.state.door_open) {
+                        info!(%edge, "their door is closed");
+                        crate::problems::set(crate::problems::Area::Crossing, "Their door is closed: they open it to let you in.");
                     } else if go_in_native {
                         let desktop = go_in_desktop.clone();
+                        let crossed = visiting_now.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = crate::visit::go_in(desktop.as_ref(), edge).await {
-                                warn!("couldn't take your pointer across: {e:#}");
+                            match crate::visit::go_in(desktop.as_ref(), edge, &crossed).await {
+                                Ok(()) => crate::problems::clear(crate::problems::Area::Crossing),
+                                Err(e) => {
+                                    warn!("couldn't take your pointer across: {e:#}");
+                                    crate::problems::set(crate::problems::Area::Crossing, format!("Couldn't go in: {e:#}"));
+                                }
                             }
                         });
                     } else {
@@ -1551,13 +1560,15 @@ pub async fn run(
                     LinkEvent::Visit(Message::Shot) => {
                         let _ = guest_tx.try_send((edge, GuestEvent::Shot));
                     }
+                    LinkEvent::Visit(Message::Ping) => {
+                        let _ = guest_tx.try_send((edge, GuestEvent::Alive));
+                    }
                     LinkEvent::Visit(Message::Health { owner, visitor }) => {
                         let _ = guest_tx
-                            .send((edge, GuestEvent::Health { owner: *owner, visitor: *visitor }))
-                            .await;
+                            .try_send((edge, GuestEvent::Health { owner: *owner, visitor: *visitor }));
                     }
                     LinkEvent::Visit(Message::Down { owner }) => {
-                        let _ = guest_tx.send((edge, GuestEvent::Down { owner: *owner })).await;
+                        let _ = guest_tx.try_send((edge, GuestEvent::Down { owner: *owner }));
                     }
                     LinkEvent::Visit(Message::Bubble { along, cursor, jpeg, owner }) => {
                         // Dropped when the visitor's side is busy: the next
@@ -1573,20 +1584,22 @@ pub async fn run(
                         ));
                     }
                     LinkEvent::Visit(Message::Video { along, cursor, owner, data }) => {
-                        // Never dropped: each frame builds on the one
-                        // before (the owner sends no more than a few
-                        // ahead of the acknowledgements).
-                        let _ = guest_tx
-                            .send((
-                                edge,
-                                GuestEvent::Video {
-                                    along: *along,
-                                    cursor: *cursor,
-                                    owner: *owner,
-                                    data: data.clone(),
-                                },
-                            ))
-                            .await;
+                        // Never waited on: a visitor's side that falls
+                        // behind must not stall Pokey (that froze the
+                        // cursor). A dropped frame breaks the video, so a
+                        // fresh picture is asked for.
+                        let sent = guest_tx.try_send((
+                            edge,
+                            GuestEvent::Video {
+                                along: *along,
+                                cursor: *cursor,
+                                owner: *owner,
+                                data: data.clone(),
+                            },
+                        ));
+                        if sent.is_err() {
+                            let _ = n.out.try_send(Message::Keyframe);
+                        }
                     }
                     LinkEvent::Visit(
                         message @ (Message::LendInput { id, .. }
@@ -1644,7 +1657,11 @@ pub async fn run(
                         let _ = lender_tx.send(LenderEvent::ReturnFrom(edge)).await;
                     }
                     LinkEvent::Visit(message) => {
-                        let _ = host_tx.send(HostEvent::Message(edge, message.clone())).await;
+                        // Never waited on: a host that falls behind (slow
+                        // input emulation) must not stall everything else.
+                        if host_tx.try_send(HostEvent::Message(edge, message.clone())).is_err() {
+                            debug!("the host is behind, dropped {message:?}");
+                        }
                     }
                     LinkEvent::Disconnected => {
                         let _ = host_tx.send(HostEvent::Disconnected(edge)).await;

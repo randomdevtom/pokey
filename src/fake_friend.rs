@@ -330,7 +330,7 @@ async fn walk(
                     shots += 1;
                     continue;
                 }
-                Some((_, GuestEvent::Eject | GuestEvent::Gun | GuestEvent::Health { .. } | GuestEvent::Down { .. })) => continue,
+                Some((_, GuestEvent::Eject | GuestEvent::Gun | GuestEvent::Alive | GuestEvent::Health { .. } | GuestEvent::Down { .. })) => continue,
                 Some((_, GuestEvent::Home(_))) | None => return (true, frames, shots),
             },
         }

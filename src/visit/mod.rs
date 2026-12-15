@@ -203,30 +203,60 @@ fn now_ms() -> u32 {
 
 /// Puts my pointer just inside `edge`, where it is along it now, and pushes
 /// it across: the crossing starts as if I'd slid it there myself.
-pub async fn go_in(desktop: &dyn crate::desktop::Desktop, edge: crate::config::Edge) -> Result<()> {
+pub async fn go_in(
+    desktop: &dyn crate::desktop::Desktop,
+    edge: crate::config::Edge,
+    crossed: &tokio::sync::watch::Receiver<Option<crate::config::Edge>>,
+) -> Result<()> {
     use crate::config::Edge;
     let bounds = desktop.bounds()?;
-    let along = match desktop.cursor() {
-        Ok((x, y)) => bounds.along(edge, x, y),
-        Err(_) => 0.5,
+    // A monitor whose side is the desktop's edge there: with monitors of
+    // different sizes, a point picked on the whole desktop's edge can be
+    // off every screen, and nothing crosses.
+    let monitors = desktop.monitors().unwrap_or_else(|_| vec![bounds]);
+    let touches = |m: &crate::desktop::Rect| match edge {
+        Edge::Left => (m.x - bounds.x).abs() < 1.0,
+        Edge::Right => (m.right() - bounds.right()).abs() < 1.0,
+        Edge::Top => (m.y - bounds.y).abs() < 1.0,
+        Edge::Bottom => (m.bottom() - bounds.bottom()).abs() < 1.0,
     };
-    // A little way in, so the push below is movement into the edge.
-    let (x, y) = bounds.point_on(edge, along);
+    let cursor = desktop.cursor().ok();
+    let monitor = monitors
+        .iter()
+        .filter(|m| touches(m))
+        .find(|m| cursor.is_some_and(|(x, y)| m.contains(x, y)))
+        .or_else(|| monitors.iter().find(|m| touches(m)))
+        .copied()
+        .unwrap_or(bounds);
+    let along = cursor.map_or(0.5, |(x, y)| monitor.along(edge, x, y));
+    let (x, y) = monitor.point_on(edge, along);
     let (inward_x, inward_y) = match edge {
         Edge::Left => (40.0, 0.0),
         Edge::Right => (-40.0, 0.0),
         Edge::Top => (0.0, 40.0),
         Edge::Bottom => (0.0, -40.0),
     };
-    desktop.warp(x + inward_x, y + inward_y)?;
-    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     let mut emulator = Emulator::native();
-    for _ in 0..12 {
-        let (dx, dy) = (-inward_x / 4.0, -inward_y / 4.0);
-        emulator
-            .apply(crate::protocol::Input::Motion { dx, dy })
-            .await?;
-        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+    // A few tries: the first push can land before the edge is listening.
+    for attempt in 0..4 {
+        // A little way in, so the push below is movement into the edge.
+        desktop.warp(x + inward_x, y + inward_y)?;
+        tokio::time::sleep(std::time::Duration::from_millis(80 + 120 * attempt)).await;
+        for _ in 0..14 {
+            if crossed.borrow().is_some() {
+                return Ok(());
+            }
+            let (dx, dy) = (-inward_x / 4.0, -inward_y / 4.0);
+            emulator
+                .apply(crate::protocol::Input::Motion { dx, dy })
+                .await?;
+            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if crossed.borrow().is_some() {
+            return Ok(());
+        }
+        tracing::debug!(attempt, "the pointer didn't cross yet, trying again");
     }
-    Ok(())
+    anyhow::bail!("the pointer didn't cross: is their door open, and the edge free?")
 }

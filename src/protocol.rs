@@ -173,6 +173,9 @@ pub enum Message {
     /// Host → member: the party is over for you (it ended, or you were
     /// taken out).
     PartyOver,
+    /// Owner → visitor, twice a second: I'm still here. A visitor who
+    /// stops hearing it gives their cursor back.
+    Ping,
 }
 
 /// A party as the host sends it.

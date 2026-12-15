@@ -385,9 +385,9 @@ impl Overlay {
 }
 
 /// Cursor sprite size and hotspot.
-const SPRITE_W: i32 = 24;
-const SPRITE_H: i32 = 32;
-const HOTSPOT: (f64, f64) = (1.0, 1.0);
+pub const SPRITE_W: i32 = 24;
+pub const SPRITE_H: i32 = 32;
+pub const HOTSPOT: (f64, f64) = (1.0, 1.0);
 
 /// Bubble size: the frame plus its border.
 pub const BUBBLE_BORDER: i32 = 4;

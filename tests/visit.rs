@@ -169,7 +169,7 @@ async fn a_click_borrows_the_pointer_and_gives_it_back() {
 
     h.send(Message::Leave).await;
     h.wait_here(false).await;
-    assert!(h.out.try_recv().is_err(), "leaving needs no reply");
+    assert!(only_pings(&mut h), "leaving needs no reply");
 }
 
 #[tokio::test]
@@ -220,7 +220,7 @@ async fn a_gun_shoots_instead_of_clicking() {
     h.button(true).await;
     h.button(false).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(h.out.try_recv().is_err(), "no shot without effects");
+    assert!(only_pings(&mut h), "no shot without effects");
     assert_eq!(h.desktop.cursor().unwrap(), (100.0, 100.0));
 
     // Gun away: clicks are clicks again.
@@ -260,7 +260,7 @@ async fn the_ak_fires_while_the_button_is_held() {
 
     // Let go: it stops.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(h.out.try_recv().is_err(), "no shots after the release");
+    assert!(only_pings(&mut h), "no shots after the release");
 
     // A held trigger stops by itself once the magazine is empty.
     h.button(true).await;
@@ -591,4 +591,14 @@ async fn who_is_on_my_screen_is_known() {
         h.here.borrow().as_ref().map(|v| v.name.clone()),
         Some("Alex".into())
     );
+}
+
+/// Nothing waiting for the visitor but the host's "still here" pings.
+fn only_pings(h: &mut Harness) -> bool {
+    while let Ok((_, message)) = h.out.try_recv() {
+        if !matches!(message, Message::Ping) {
+            return false;
+        }
+    }
+    true
 }

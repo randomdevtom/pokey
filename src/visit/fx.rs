@@ -792,6 +792,169 @@ pub fn jolt(image: &Image, dx: i32, dy: i32) -> Vec<u8> {
     pixels
 }
 
+/// The door you go through to a neighbor's screen, for the crossing
+/// animation.
+pub const PORTAL_W: i32 = 150;
+pub const PORTAL_H: i32 = 210;
+
+/// One frame of the crossing animation, `t` from 0 to 1: a door in the
+/// neighbor's color swings open against the edge, my arrow flies into the
+/// dark doorway (or, `coming_home`, out of it), and the door shuts again.
+/// `edge` is the side of my screen the door stands on: the arrow moves
+/// toward it. Premultiplied BGRA, [`PORTAL_W`]×[`PORTAL_H`].
+pub fn portal(
+    t: f64,
+    door: Color,
+    me: Color,
+    edge: crate::config::Edge,
+    coming_home: bool,
+) -> Vec<u8> {
+    use crate::config::Edge;
+    let t = t.clamp(0.0, 1.0);
+    let (w, h) = (PORTAL_W as f64, PORTAL_H as f64);
+    // Fade in, hold, fade out.
+    let alpha = (t / 0.12).min(1.0) * ((1.0 - t) / 0.15).min(1.0);
+    // How open the door is: opens, stays open while the arrow passes, shuts.
+    let open = if t < 0.3 {
+        smooth(t / 0.3)
+    } else if t < 0.7 {
+        1.0
+    } else {
+        1.0 - smooth((t - 0.7) / 0.3)
+    };
+    // The doorway: an arch, its top a half circle.
+    let (dx0, dx1, dy0, dy1) = (25.0, w - 25.0, 20.0, h - 12.0);
+    let radius = (dx1 - dx0) / 2.0;
+    let inside_arch = |x: f64, y: f64| {
+        x >= dx0 && x <= dx1 && y <= dy1 && {
+            let top = dy0 + radius;
+            y >= top || ((x - (dx0 + radius)).powi(2) + (y - top).powi(2)) <= radius * radius
+        }
+    };
+    // The door leaf, hinged on the side away from the edge, narrows as it
+    // opens (seen edge-on).
+    let hinge_right = matches!(edge, Edge::Left | Edge::Top);
+    let leaf = (dx1 - dx0) * (1.0 - 0.85 * open);
+    let (lx0, lx1) = if hinge_right {
+        (dx1 - leaf, dx1)
+    } else {
+        (dx0, dx0 + leaf)
+    };
+    // The arrow: in through the doorway's middle, shrinking as it goes in.
+    let pass = ((t - 0.3) / 0.4).clamp(0.0, 1.0);
+    let pass = if coming_home { 1.0 - pass } else { pass };
+    let arrow = cursor_frames(me);
+    let scale = 2.4 - 2.0 * pass;
+    let (ax, ay) = (w / 2.0, dy1 - 20.0 - (dy1 - dy0 - 60.0) * pass);
+    let mut pixels = vec![0u8; (PORTAL_W * PORTAL_H * 4) as usize];
+    for py in 0..PORTAL_H {
+        for px in 0..PORTAL_W {
+            let (x, y) = (px as f64 + 0.5, py as f64 + 0.5);
+            let mut c = [0.0f64; 4]; // r, g, b, a (straight)
+            if inside_arch(x, y) {
+                // The dark room behind, a soft glow in the neighbor's color.
+                let glow = 0.35 * (1.0 - ((y - dy0) / (dy1 - dy0)));
+                c = [
+                    12.0 + f64::from(door.r) * glow,
+                    12.0 + f64::from(door.g) * glow,
+                    18.0 + f64::from(door.b) * glow,
+                    1.0,
+                ];
+            }
+            // Frame around the doorway.
+            if !inside_arch(x, y) && inside_arch_grown(x, y, dx0, dx1, dy0, dy1, radius, 6.0) {
+                c = [240.0, 240.0, 240.0, 1.0];
+            }
+            // The arrow, while it's in the doorway.
+            if pass > 0.0 && pass < 1.0 && inside_arch(x, y) {
+                let sx = (x - ax) / scale + super::overlay::HOTSPOT.0;
+                let sy = (y - ay) / scale + super::overlay::HOTSPOT.1;
+                if sx >= 0.0 && sy >= 0.0 {
+                    let (ix, iy) = (sx as i32, sy as i32);
+                    if ix < super::overlay::SPRITE_W && iy < super::overlay::SPRITE_H {
+                        let i = ((iy * super::overlay::SPRITE_W + ix) * 4) as usize;
+                        let a = f64::from(arrow[i + 3]) / 255.0;
+                        if a > 0.0 {
+                            // Premultiplied BGRA in the sprite.
+                            let (b, g, r) = (
+                                f64::from(arrow[i]) / a.max(1e-6),
+                                f64::from(arrow[i + 1]) / a.max(1e-6),
+                                f64::from(arrow[i + 2]) / a.max(1e-6),
+                            );
+                            c = [
+                                r * a + c[0] * (1.0 - a),
+                                g * a + c[1] * (1.0 - a),
+                                b * a + c[2] * (1.0 - a),
+                                a + c[3] * (1.0 - a),
+                            ];
+                        }
+                    }
+                }
+            }
+            // The door leaf, over everything in the doorway.
+            if inside_arch(x, y) && x >= lx0 && x <= lx1 {
+                let shade = 0.75 + 0.25 * (1.0 - open);
+                let mut rgb = [
+                    f64::from(door.r) * shade,
+                    f64::from(door.g) * shade,
+                    f64::from(door.b) * shade,
+                ];
+                // Two panels and a knob, while it faces me.
+                let u = (x - lx0) / (lx1 - lx0).max(1.0);
+                let v = (y - dy0) / (dy1 - dy0);
+                let panel = |v0: f64, v1: f64| u > 0.18 && u < 0.82 && v > v0 && v < v1;
+                let border = |v0: f64, v1: f64| {
+                    panel(v0, v1) && !(u > 0.24 && u < 0.76 && v > v0 + 0.03 && v < v1 - 0.03)
+                };
+                if open < 0.6 && (border(0.18, 0.5) || border(0.56, 0.88)) {
+                    rgb = rgb.map(|c| (c + 255.0) / 2.0);
+                }
+                let knob_u = if hinge_right { 0.16 } else { 0.84 };
+                if open < 0.6 && (u - knob_u).abs() < 0.07 && (v - 0.55).abs() < 0.03 {
+                    rgb = [250.0, 200.0, 60.0];
+                }
+                c = [rgb[0], rgb[1], rgb[2], 1.0];
+            }
+            let a = c[3] * alpha;
+            let i = ((py * PORTAL_W + px) * 4) as usize;
+            pixels[i] = (c[2].clamp(0.0, 255.0) * a) as u8;
+            pixels[i + 1] = (c[1].clamp(0.0, 255.0) * a) as u8;
+            pixels[i + 2] = (c[0].clamp(0.0, 255.0) * a) as u8;
+            pixels[i + 3] = (a * 255.0) as u8;
+        }
+    }
+    pixels
+}
+
+fn smooth(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inside_arch_grown(x: f64, y: f64, x0: f64, x1: f64, y0: f64, y1: f64, r: f64, by: f64) -> bool {
+    let (x0, x1, y0, y1, r) = (x0 - by, x1 + by, y0 - by, y1 + by, r + by);
+    x >= x0 && x <= x1 && y <= y1 && {
+        let top = y0 + r;
+        y >= top || ((x - (x0 + r)).powi(2) + (y - top).powi(2)) <= r * r
+    }
+}
+
+/// My arrow's sprite, made once per color.
+fn cursor_frames(me: Color) -> std::sync::Arc<Vec<u8>> {
+    use std::sync::{Arc, Mutex};
+    static CACHE: Mutex<Option<(Color, Arc<Vec<u8>>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((color, pixels)) = cache.as_ref()
+        && *color == me
+    {
+        return pixels.clone();
+    }
+    let pixels = Arc::new(super::overlay::cursor_sprite(me));
+    *cache = Some((me, pixels.clone()));
+    pixels
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

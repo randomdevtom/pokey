@@ -765,7 +765,18 @@ impl Host {
                         self.draw_pointer(false);
                     }
                 }
-                _ = tick.tick() => self.release_stuck_buttons().await,
+                _ = tick.tick() => {
+                    // The visitor (or the one I pass on) knows I'm here.
+                    let to = self
+                        .visit
+                        .as_ref()
+                        .map(|v| v.from)
+                        .or(self.relay.as_ref().map(|r| r.from));
+                    if let Some(to) = to {
+                        let _ = self.out.try_send((to, Message::Ping));
+                    }
+                    self.release_stuck_buttons().await;
+                }
                 _ = battle_tick.tick() => self.battle_tick().await,
             }
         }
