@@ -8,6 +8,7 @@ pub mod host;
 pub mod overlay;
 pub mod range;
 pub mod screen;
+pub mod video;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

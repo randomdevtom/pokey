@@ -258,7 +258,7 @@ pub async fn visit_script(
     mut permit: watch::Receiver<Vec<Edge>>,
     mut events: mpsc::Receiver<(Edge, GuestEvent)>,
     out: Outbox,
-    visiting: watch::Sender<bool>,
+    visiting: watch::Sender<Option<Edge>>,
 ) {
     let mut every = tokio::time::interval(VISIT_EVERY);
     every.tick().await;
@@ -280,7 +280,7 @@ pub async fn visit_script(
                     continue;
                 };
                 info!("fake friend visits your screen");
-                visiting.send_replace(true);
+                visiting.send_replace(Some(Edge::Right));
                 let _ = out.send((edge, Message::Enter { along: 0.4 })).await;
                 let _ = out.send((edge, Message::View { full: true })).await;
                 let (sent_home, frames, shots) = walk(edge, &mut events, &out).await;
@@ -288,7 +288,7 @@ pub async fn visit_script(
                 if !sent_home {
                     let _ = out.send((edge, Message::Leave)).await;
                 }
-                visiting.send_replace(false);
+                visiting.send_replace(None);
                 info!("fake friend went home");
             }
         }
@@ -321,7 +321,7 @@ async fn walk(
         tokio::select! {
             _ = frame.tick() => {}
             event = events.recv() => match event {
-                Some((_, GuestEvent::Bubble { .. })) => {
+                Some((_, GuestEvent::Bubble { .. } | GuestEvent::Video { .. })) => {
                     frames += 1;
                     let _ = send(Message::BubbleAck).await;
                     continue;

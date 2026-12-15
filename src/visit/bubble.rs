@@ -11,16 +11,19 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use tokio::sync::watch;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
-use super::screen::{Image, Screen};
+use super::{
+    screen::{Image, Screen},
+    video::{self, VideoEncoder},
+};
 use crate::{
     config::Edge,
     desktop::Rect,
@@ -29,12 +32,15 @@ use crate::{
 
 pub const WIDTH: f64 = 480.0;
 pub const HEIGHT: f64 = 300.0;
-/// The largest frame sent for the full-screen view: half of a big screen.
-pub const FULL_W: u32 = 1280;
-pub const FULL_H: u32 = 800;
-const FPS: u64 = 10;
-const IN_FLIGHT: usize = 2;
-const QUALITY: u8 = 60;
+/// The largest frame sent for the full-screen view: a full HD screen at
+/// its own size; bigger ones are shrunk to this.
+pub const FULL_W: u32 = 1920;
+pub const FULL_H: u32 = 1080;
+/// Frames a second at most; acknowledgements slow it to what the
+/// connection and the visitor's computer keep up with.
+const FPS: u64 = 30;
+const IN_FLIGHT: usize = 3;
+const QUALITY: u8 = 80;
 /// Frames not acknowledged after this long count as lost.
 pub const STALL: Duration = Duration::from_secs(1);
 
@@ -61,6 +67,8 @@ pub struct Target {
 pub struct Streamer {
     target: watch::Sender<Option<Target>>,
     in_flight: Arc<AtomicUsize>,
+    /// The visitor lost track of the video: start a fresh picture.
+    keyframe: Arc<AtomicBool>,
 }
 
 impl Streamer {
@@ -72,14 +80,25 @@ impl Streamer {
     ) -> Streamer {
         let (target, target_rx) = watch::channel(None);
         let in_flight = Arc::new(AtomicUsize::new(0));
+        let keyframe = Arc::new(AtomicBool::new(false));
         let counter = in_flight.clone();
+        let wants_keyframe = keyframe.clone();
         let spawned = std::thread::Builder::new()
             .name("pokey-bubble".into())
-            .spawn(move || stream(screen, target_rx, counter, out));
+            .spawn(move || stream(screen, target_rx, counter, wants_keyframe, out));
         if let Err(e) = spawned {
             warn!("cannot show the bubble: {e}");
         }
-        Streamer { target, in_flight }
+        Streamer {
+            target,
+            in_flight,
+            keyframe,
+        }
+    }
+
+    /// The visitor asked for a fresh picture.
+    pub fn want_keyframe(&self) {
+        self.keyframe.store(true, Ordering::Relaxed);
     }
 
     pub fn follow(&self, target: Option<Target>) {
@@ -106,12 +125,15 @@ fn stream(
     make_screen: impl Fn() -> Result<Box<dyn Screen>>,
     target: watch::Receiver<Option<Target>>,
     in_flight: Arc<AtomicUsize>,
+    keyframe: Arc<AtomicBool>,
     out: Outbox,
 ) {
     let mut grabber: Option<Box<dyn Screen>> = None;
     let mut not_before = Instant::now();
     let mut failures = 0u32;
-    let mut last_frame: Option<(u64, Rect)> = None;
+    let mut last_frame: Option<Last> = None;
+    let mut encoder: Option<VideoEncoder> = None;
+    let mut stats = Stats::default();
     let period = Duration::from_millis(1000 / FPS);
     let mut last_sent = Instant::now();
     loop {
@@ -125,7 +147,10 @@ fn stream(
         }
         let current = *target.borrow();
         match current {
-            None => last_frame = None,
+            None => {
+                last_frame = None;
+                encoder = None;
+            }
             Some(target) if in_flight.load(Ordering::Relaxed) < IN_FLIGHT => {
                 if grabber.is_none() && Instant::now() >= not_before {
                     match make_screen() {
@@ -141,8 +166,16 @@ fn stream(
                     std::thread::sleep(period);
                     continue;
                 };
-                match frame(screen.as_mut(), target, &mut last_frame) {
+                if keyframe.swap(false, Ordering::Relaxed)
+                    && let Some(encoder) = encoder.as_mut()
+                {
+                    debug!("the visitor asked for a fresh picture");
+                    encoder.keyframe();
+                }
+                let made = Instant::now();
+                match frame(screen.as_mut(), target, &mut last_frame, &mut encoder) {
                     Ok(Some(message)) => {
+                        stats.sent(&message, made.elapsed());
                         failures = 0;
                         crate::problems::clear(crate::problems::Area::Screen);
                         in_flight.fetch_add(1, Ordering::Relaxed);
@@ -168,9 +201,62 @@ fn stream(
                     }
                 }
             }
-            Some(_) => {} // waiting for acknowledgements
+            Some(_) => stats.waited += 1, // waiting for acknowledgements
         }
+        stats.report();
         std::thread::sleep(period.saturating_sub(started.elapsed()));
+    }
+}
+
+/// How streaming goes, logged every few seconds while someone watches.
+struct Stats {
+    since: Instant,
+    frames: u32,
+    bytes: usize,
+    busy: Duration,
+    /// Ticks spent waiting for the visitor to acknowledge.
+    waited: u32,
+}
+
+impl Default for Stats {
+    fn default() -> Stats {
+        Stats {
+            since: Instant::now(),
+            frames: 0,
+            bytes: 0,
+            busy: Duration::ZERO,
+            waited: 0,
+        }
+    }
+}
+
+impl Stats {
+    fn sent(&mut self, message: &Message, took: Duration) {
+        self.frames += 1;
+        self.busy += took;
+        self.bytes += match message {
+            Message::Video { data, .. } => data.len(),
+            Message::Bubble { jpeg, .. } => jpeg.len(),
+            _ => 0,
+        };
+    }
+
+    fn report(&mut self) {
+        let span = self.since.elapsed();
+        if span < Duration::from_secs(5) {
+            return;
+        }
+        if self.frames > 0 {
+            let secs = span.as_secs_f64();
+            info!(
+                fps = format!("{:.1}", f64::from(self.frames) / secs),
+                kbit_s = (self.bytes as f64 * 8.0 / 1000.0 / secs).round(),
+                ms_per_frame = (self.busy.as_secs_f64() * 1000.0 / f64::from(self.frames)).round(),
+                waiting_for_visitor = self.waited,
+                "streaming your screen"
+            );
+        }
+        *self = Stats::default();
     }
 }
 
@@ -201,55 +287,89 @@ pub fn region(target: &Target) -> Rect {
     }
 }
 
-/// Grabs and encodes one frame, or `None` when nothing changed.
+/// What the last frame showed: the picture, where the arrows were, and
+/// which part of the screen in which mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Last {
+    picture: u64,
+    pointers: u64,
+    rect: Rect,
+    full: bool,
+}
+
+/// Grabs and encodes one frame, or `None` when nothing changed. The
+/// full-screen view is video (`encoder`); the bubble is a small JPEG.
 fn frame(
     screen: &mut dyn Screen,
     target: Target,
-    last: &mut Option<(u64, Rect)>,
+    last: &mut Option<Last>,
+    encoder: &mut Option<VideoEncoder>,
 ) -> Result<Option<Message>> {
     let rect = region(&target);
     let image = screen.grab(rect)?;
     let mut hasher = DefaultHasher::new();
     image.rgb.hash(&mut hasher);
-    // The arrow is drawn from `cursor`, so a moved visitor is a new frame
-    // even over a still screen.
+    let picture = hasher.finish();
+    // The arrows are drawn from `cursor` and `owner`, so a moved pointer is
+    // a new frame even over a still screen.
+    let mut hasher = DefaultHasher::new();
     target.x.to_bits().hash(&mut hasher);
     target.y.to_bits().hash(&mut hasher);
-    target.full.hash(&mut hasher);
     if let Some((ox, oy)) = target.owner {
         ox.to_bits().hash(&mut hasher);
         oy.to_bits().hash(&mut hasher);
     }
-    let hash = hasher.finish();
-    if *last == Some((hash, rect)) {
+    let pointers = hasher.finish();
+    let now = Last {
+        picture,
+        pointers,
+        rect,
+        full: target.full,
+    };
+    if *last == Some(now) {
         return Ok(None);
     }
-    *last = Some((hash, rect));
-    let (w, h) = if target.full {
-        // Half resolution, to keep up over a home connection.
+    let same_picture =
+        last.is_some_and(|l| l.picture == picture && l.rect == rect && l.full == target.full);
+    *last = Some(now);
+    // Where the visitor (and in battle the owner) is inside the frame, so
+    // the visitor's side can tell even if the frame was clamped at the
+    // screen's edge.
+    let cursor = (
+        ((target.x - rect.x) / rect.w) as f32,
+        ((target.y - rect.y) / rect.h) as f32,
+    );
+    let owner = target.owner.map(|(ox, oy)| {
         (
-            (image.width / 2).clamp(1, FULL_W),
-            (image.height / 2).clamp(1, FULL_H),
+            ((ox - rect.x) / rect.w) as f32,
+            ((oy - rect.y) / rect.h) as f32,
         )
+    });
+    if !target.full {
+        *encoder = None;
+        let jpeg = encode(&image.shrunk_to_fit(WIDTH as u32, HEIGHT as u32))?;
+        return Ok(Some(Message::Bubble {
+            along: target.along,
+            cursor,
+            jpeg,
+            owner,
+        }));
+    }
+    let data = if same_picture && encoder.is_some() {
+        Vec::new()
     } else {
-        (WIDTH as u32, HEIGHT as u32)
+        let image = video::even(image.shrunk_to_fit(FULL_W, FULL_H));
+        let size = (image.width, image.height);
+        if encoder.as_ref().map(VideoEncoder::size) != Some(size) {
+            *encoder = Some(VideoEncoder::new(size.0, size.1, FPS as f32)?);
+        }
+        encoder.as_mut().expect("just made").encode(&image)?
     };
-    let jpeg = encode(&image.shrunk_to_fit(w, h))?;
-    Ok(Some(Message::Bubble {
+    Ok(Some(Message::Video {
         along: target.along,
-        // Where the visitor is inside the frame, so the visitor's side can
-        // tell even if the frame was clamped at the screen's edge.
-        cursor: (
-            ((target.x - rect.x) / rect.w) as f32,
-            ((target.y - rect.y) / rect.h) as f32,
-        ),
-        jpeg,
-        owner: target.owner.map(|(ox, oy)| {
-            (
-                ((ox - rect.x) / rect.w) as f32,
-                ((oy - rect.y) / rect.h) as f32,
-            )
-        }),
+        cursor,
+        owner,
+        data,
     }))
 }
 

@@ -486,13 +486,13 @@ pub async fn run(
     // cursor to a neighbor's. Both talk to neighbors through `out`.
     let (out_tx, mut out_rx) = mpsc::channel::<(Edge, Message)>(1024);
     let (host_tx, host_rx) = mpsc::channel::<HostEvent>(1024);
-    let (guest_tx, guest_rx) = mpsc::channel::<(Edge, GuestEvent)>(8);
+    let (guest_tx, guest_rx) = mpsc::channel::<(Edge, GuestEvent)>(16);
     let (colors, colors_rx) = watch::channel(colors_for(&config, &neighbors));
     let (host_settings, host_settings_rx) =
         watch::channel(host_settings_for(&config, &neighbors, door_open));
     let (permit, permit_rx) = watch::channel::<Vec<Edge>>(Vec::new());
     let (visitor_here_tx, mut visitor_here) = watch::channel(false);
-    let (visiting_tx, mut visiting_now) = watch::channel(false);
+    let (visiting_tx, mut visiting_now) = watch::channel::<Option<Edge>>(None);
     let (flicked_tx, mut flicked) = watch::channel(false);
     let (whole_screen_tx, whole_screen_rx) = watch::channel(!config.whole_screen_off);
     let mut problems = crate::problems::subscribe();
@@ -619,7 +619,7 @@ pub async fn run(
                                 Ok(()) => break,
                                 Err(_) => {
                                     tracing::error!("cursor capture crashed; starting it again");
-                                    guest.set_visiting(false);
+                                    guest.set_visiting(None);
                                     crate::problems::set(
                                         crate::problems::Area::Crossing,
                                         "Pokey's cursor capture crashed and is starting again.",
@@ -694,7 +694,8 @@ pub async fn run(
             .collect();
         permit.send_if_modified(|p| replace(p, crossable));
         let mut settings = host_settings_for(&config, &neighbors, door_open);
-        if *visiting_now.borrow() {
+        settings.away_at = *visiting_now.borrow();
+        if visiting_now.borrow().is_some() {
             settings.open.clear();
         }
         host_settings.send_if_modified(|s| replace(s, settings));
@@ -713,7 +714,7 @@ pub async fn run(
             me: config.me.clone(),
             friends: neighbors.iter().map(|n| n.state.clone()).collect(),
             pairing: pairing.clone(),
-            visiting: *visiting_now.borrow(),
+            visiting: visiting_now.borrow().is_some(),
             visitor_here: *visitor_here.borrow(),
             flicked: *flicked.borrow(),
             lending: *lending_now.borrow(),
@@ -847,14 +848,14 @@ pub async fn run(
                 // The eject key: home if I'm out visiting (the capture
                 // usually catches it first; this is when it didn't), else
                 // flick my visitor out.
-                Some(Command::Flick) if *visiting_now.borrow() => {
+                Some(Command::Flick) if visiting_now.borrow().is_some() => {
                     let _ = guest_tx.send((Edge::Right, GuestEvent::Eject)).await;
                 }
                 Some(Command::Flick) => {
                     let _ = host_tx.send(HostEvent::Flick).await;
                 }
                 // The gun key, caught by the system: next gun where I am.
-                Some(Command::Gun) if *visiting_now.borrow() => {
+                Some(Command::Gun) if visiting_now.borrow().is_some() => {
                     let _ = guest_tx.send((Edge::Right, GuestEvent::Gun)).await;
                 }
                 Some(Command::Gun) => {
@@ -984,7 +985,7 @@ pub async fn run(
             }
             Ok(()) = visitor_here.changed() => {}
             Ok(()) = visiting_now.changed() => {
-                if *visiting_now.borrow() {
+                if visiting_now.borrow().is_some() {
                     let _ = host_tx.send(HostEvent::GunAway).await;
                 }
             }
@@ -1010,6 +1011,7 @@ pub async fn run(
                         LinkEvent::Visit(
                             Message::SendHome { .. }
                                 | Message::Bubble { .. }
+                                | Message::Video { .. }
                                 | Message::Shot
                                 | Message::Health { .. }
                                 | Message::Down { .. }
@@ -1045,6 +1047,22 @@ pub async fn run(
                                 owner: *owner,
                             },
                         ));
+                    }
+                    LinkEvent::Visit(Message::Video { along, cursor, owner, data }) => {
+                        // Never dropped: each frame builds on the one
+                        // before (the owner sends no more than a few
+                        // ahead of the acknowledgements).
+                        let _ = guest_tx
+                            .send((
+                                edge,
+                                GuestEvent::Video {
+                                    along: *along,
+                                    cursor: *cursor,
+                                    owner: *owner,
+                                    data: data.clone(),
+                                },
+                            ))
+                            .await;
                     }
                     LinkEvent::Visit(
                         message @ (Message::LendInput { id, .. }
@@ -1767,6 +1785,7 @@ fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -
         door_open,
         effects: !config.effects_off,
         me: config.me.color,
+        away_at: None,
         battle: neighbors
             .iter()
             .filter(|n| config.battle && n.state.connected && n.state.battle)

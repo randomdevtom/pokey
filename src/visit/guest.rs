@@ -16,6 +16,8 @@ use super::{
     bubble,
     host::{FLICK_COOLDOWN, KNOCKOUT},
     overlay::{BattleView, Overlay},
+    screen::Image,
+    video::VideoDecoder,
 };
 use crate::{
     config::{Color, Edge},
@@ -85,6 +87,13 @@ pub enum GuestEvent {
         /// In battle: where the owner's pointer is in the frame.
         owner: Option<(f32, f32)>,
     },
+    /// A frame of the neighbor's screen as video, for the full-screen view.
+    Video {
+        along: f64,
+        cursor: (f32, f32),
+        owner: Option<(f32, f32)>,
+        data: Vec<u8>,
+    },
     /// My gun's shot landed over there.
     Shot,
     /// In battle: both pointers' health (the owner's, mine).
@@ -128,7 +137,8 @@ pub struct Guest {
     pub overlay: Option<Overlay>,
     pub colors: watch::Receiver<Colors>,
     pub out: Outbox,
-    pub visiting: watch::Sender<bool>,
+    /// Which neighbor I'm visiting, if any.
+    pub visiting: watch::Sender<Option<Edge>>,
     /// True for a while after the friend flicked me out.
     pub flicked: watch::Sender<bool>,
     /// Show the neighbor's whole screen over mine while visiting.
@@ -160,9 +170,11 @@ pub fn bubble_position(bounds: Rect, edge: Edge, along: f64) -> (f64, f64) {
 }
 
 impl Guest {
-    pub(crate) fn set_visiting(&self, visiting: bool) {
+    pub(crate) fn set_visiting(&self, visiting: Option<Edge>) {
         self.visiting.send_replace(visiting);
-        if !visiting && let Some(overlay) = &self.overlay {
+        if visiting.is_none()
+            && let Some(overlay) = &self.overlay
+        {
             overlay.hide_bubble();
             overlay.hide_screen();
         }
@@ -180,11 +192,59 @@ impl Guest {
         battle: Option<&BattleView>,
     ) {
         let _ = self.out.send((edge, Message::BubbleAck)).await;
-        let Some(overlay) = &self.overlay else { return };
+        if self.overlay.is_none() {
+            return;
+        }
         let frame = match bubble::decode(jpeg) {
             Ok(frame) => frame,
             Err(e) => return warn!("bad frame of your neighbor's screen: {e:#}"),
         };
+        self.show_frame(edge, along, cursor, &frame, crossed, battle);
+    }
+
+    /// Shows a frame of the neighbor's screen video over my monitor.
+    #[allow(clippy::too_many_arguments)]
+    async fn show_video(
+        &self,
+        decoder: &mut Option<VideoDecoder>,
+        edge: Edge,
+        along: f64,
+        cursor: (f32, f32),
+        data: &[u8],
+        crossed: f64,
+        battle: Option<&BattleView>,
+    ) {
+        let _ = self.out.send((edge, Message::BubbleAck)).await;
+        if decoder.is_none() {
+            match VideoDecoder::new() {
+                Ok(made) => *decoder = Some(made),
+                Err(e) => return warn!("can't show your neighbor's screen: {e:#}"),
+            }
+        }
+        let decoded = decoder.as_mut().expect("just made").decode(data);
+        match decoded {
+            Ok(Some(frame)) => self.show_frame(edge, along, cursor, frame, crossed, battle),
+            Ok(None) => {}
+            Err(e) => {
+                debug!("video broke, asking for a fresh picture: {e:#}");
+                *decoder = None;
+                let _ = self.out.send((edge, Message::Keyframe)).await;
+            }
+        }
+    }
+
+    /// Puts a picture of the neighbor's screen on mine: over my whole
+    /// monitor where I crossed, or in the bubble.
+    fn show_frame(
+        &self,
+        edge: Edge,
+        along: f64,
+        cursor: (f32, f32),
+        frame: &Image,
+        crossed: f64,
+        battle: Option<&BattleView>,
+    ) {
+        let Some(overlay) = &self.overlay else { return };
         let bounds = match self.desktop.bounds() {
             Ok(bounds) => bounds,
             Err(e) => return warn!("cannot show your neighbor's screen: {e:#}"),
@@ -194,14 +254,14 @@ impl Guest {
             let monitors = self.desktop.monitors().unwrap_or_else(|_| vec![bounds]);
             let monitor = monitor_on(&monitors, bounds, edge, crossed);
             let (w, h) = (monitor.w.round() as i32, monitor.h.round() as i32);
-            let pixels = super::overlay::screen_sprite(&frame, cursor, colors.me, w, h, battle);
+            let pixels = super::overlay::screen_sprite(frame, cursor, colors.me, w, h, battle);
             overlay.hide_bubble();
             overlay.show_screen(monitor.x, monitor.y, w, h, pixels);
             debug!(w, h, "showed your neighbor's whole screen");
         } else {
             let (x, y) = bubble_position(bounds, edge, along);
             let pixels = super::overlay::bubble_sprite(
-                &frame,
+                frame,
                 cursor,
                 colors.neighbor(edge),
                 colors.me,
@@ -257,6 +317,10 @@ pub async fn run(
     let mut swallowed: Option<u32> = None;
     // In battle with the neighbor I'm visiting: what I see over their screen.
     let mut battle: Option<BattleView> = None;
+    // Their screen's video, for this visit.
+    let mut decoder: Option<VideoDecoder> = None;
+    // Frames shown, for the log.
+    let mut shown = (std::time::Instant::now(), 0u32);
 
     loop {
         let mut wanted = permit.borrow_and_update().clone();
@@ -393,6 +457,25 @@ pub async fn run(
                             .await;
                     }
                 }
+                Some((from, GuestEvent::Video { along, cursor, owner, data })) => {
+                    if visiting == Some(from) {
+                        if let Some(view) = battle.as_mut() {
+                            view.owner = owner;
+                            view.owner_color = guest.colors.borrow().neighbor(from);
+                        }
+                        guest
+                            .show_video(&mut decoder, from, along, cursor, &data, crossed, battle.as_ref())
+                            .await;
+                        shown.1 += 1;
+                        if shown.0.elapsed() >= std::time::Duration::from_secs(5) {
+                            info!(
+                                fps = format!("{:.1}", f64::from(shown.1) / shown.0.elapsed().as_secs_f64()),
+                                "showing your neighbor's screen"
+                            );
+                            shown = (std::time::Instant::now(), 0);
+                        }
+                    }
+                }
                 Some((from, GuestEvent::Health { owner, visitor })) => {
                     if visiting == Some(from) {
                         let view = battle.get_or_insert_with(|| {
@@ -446,7 +529,7 @@ pub async fn run(
                     armed.clear();
                     retry_at = Some(tokio::time::Instant::now() + CAPTURE_RETRY);
                     visiting = None;
-                    guest.set_visiting(false);
+                    guest.set_visiting(None);
                 }
                 Some(Err(e)) => {
                     warn!("cursor capture failed: {e}");
@@ -454,13 +537,13 @@ pub async fn run(
                     armed.clear();
                     retry_at = Some(tokio::time::Instant::now() + CAPTURE_RETRY);
                     visiting = None;
-                    guest.set_visiting(false);
+                    guest.set_visiting(None);
                 }
                 Some(Ok((_, CaptureEvent::Released))) => {
                     if let Some(to) = visiting.take() {
                         info!("the compositor took the cursor back: coming home");
                         let _ = guest.out.send((to, Message::Leave)).await;
-                        guest.set_visiting(false);
+                        guest.set_visiting(None);
                     }
                 }
                 Some(Ok((id, CaptureEvent::Begin))) => {
@@ -479,7 +562,8 @@ pub async fn run(
                     info!(%edge, "crossing to your neighbor");
                     visiting = Some(edge);
                     battle = None;
-                    guest.set_visiting(true);
+                    decoder = None;
+                    guest.set_visiting(Some(edge));
                     crossed = along;
                     let _ = guest.out.send((edge, Message::Enter { along })).await;
                     let full = *guest.whole_screen.borrow();
@@ -558,7 +642,7 @@ async fn release(capture: &mut Option<InputCapture>, guest: &Guest) {
     {
         warn!("could not release the cursor: {e}");
     }
-    guest.set_visiting(false);
+    guest.set_visiting(None);
 }
 
 #[cfg(test)]

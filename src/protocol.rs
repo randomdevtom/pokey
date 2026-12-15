@@ -16,7 +16,7 @@ pub const ALPN: &[u8] = b"pokey/0";
 pub const PROTOCOL_VERSION: u16 = 9;
 
 /// Upper bound on one frame, to reject garbage before allocating.
-const MAX_FRAME: u32 = 1 << 20;
+const MAX_FRAME: u32 = 4 << 20;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Message {
@@ -63,6 +63,17 @@ pub enum Message {
         /// each way when it's in it), so the visitor can aim at it.
         owner: Option<(f32, f32)>,
     },
+    /// Owner → visitor, for the full-screen view: the next frame of my
+    /// screen as H.264 video (empty: the same picture, only the arrows
+    /// moved). Acknowledged with [`Message::BubbleAck`] like a bubble.
+    Video {
+        along: f64,
+        cursor: (f32, f32),
+        owner: Option<(f32, f32)>,
+        data: Vec<u8>,
+    },
+    /// Visitor → owner: the video broke here; send a fresh picture.
+    Keyframe,
     /// Visitor → owner: got a bubble frame, send the next.
     BubbleAck,
     /// Owner → friend: this window is now lent to you.

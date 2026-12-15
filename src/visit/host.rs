@@ -78,6 +78,10 @@ pub struct HostSettings {
     pub battle: Vec<Edge>,
     /// My own color: my gun and my health bar.
     pub me: Color,
+    /// The neighbor I'm out visiting: they can't visit me at the same time
+    /// (each would see the other seeing them, a picture in a picture
+    /// forever).
+    pub away_at: Option<Edge>,
 }
 
 /// How a neighbor's cursor looks on my screen.
@@ -757,6 +761,11 @@ impl Host {
                     bubble.acknowledged();
                 }
             }
+            Message::Keyframe => {
+                if let Some(bubble) = &self.bubble {
+                    bubble.want_keyframe();
+                }
+            }
             Message::Relayed { name, color } => {
                 if let Some(visit) = self.visit.as_mut() {
                     info!("{name} is passing through from further down the row");
@@ -799,6 +808,14 @@ impl Host {
         if !settings.door_open || settings.blocked.contains(&from) {
             debug!("visitor knocked on a closed door");
             let _ = self.out.send(refuse(HomeReason::DoorClosed)).await;
+            return;
+        }
+        if settings.away_at == Some(from) {
+            debug!(
+                ?from,
+                "you're on their screen: they can't come to yours too"
+            );
+            let _ = self.out.send(refuse(HomeReason::Busy)).await;
             return;
         }
         match self.visit.as_ref().map(|v| v.from) {
@@ -908,7 +925,7 @@ impl Host {
                     let to = relay.to;
                     let _ = self.out.send((to, message)).await;
                 }
-                Message::Input(_) | Message::BubbleAck => {
+                Message::Input(_) | Message::BubbleAck | Message::Keyframe => {
                     let to = relay.to;
                     let _ = self.out.send((to, message)).await;
                 }
@@ -924,6 +941,7 @@ impl Host {
                 } => self.relay_comes_back().await,
                 Message::SendHome { .. }
                 | Message::Bubble { .. }
+                | Message::Video { .. }
                 | Message::Shot
                 | Message::Health { .. }
                 | Message::Down { .. } => {

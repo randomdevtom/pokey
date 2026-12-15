@@ -40,6 +40,7 @@ fn host(door_open: bool) -> Harness {
         blocked: Vec::new(),
         battle: Vec::new(),
         me: Color::DEFAULT,
+        away_at: None,
     });
     let (out_tx, out) = mpsc::channel(64);
     let (here_tx, here) = watch::channel(false);
@@ -544,4 +545,13 @@ async fn a_miss_does_no_damage() {
         _ => None,
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_neighbor_whose_screen_i_am_on_cannot_visit_me_too() {
+    let mut h = host(true);
+    h.settings.send_modify(|s| s.away_at = Some(Edge::Right));
+    h.send(Message::Enter { along: 0.5 }).await;
+    assert_eq!(h.sent_home().await, HomeReason::Busy);
+    assert!(!*h.here.borrow());
 }
