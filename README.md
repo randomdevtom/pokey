@@ -106,7 +106,7 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 ### Your own gun
 
-- At home, press `Ctrl+Alt+G` to pull your own gun (pistol, AK, away): your left button fires it instead of clicking, on your own screen, battle mode or not. Hyprland, Windows and macOS. It goes away by itself after two minutes without a shot.
+- At home, press `Ctrl+Alt+G` to pull your own gun (pistol, AK, away): a little gunman follows your pointer and aims at it, and your left button fires it instead of clicking, on your own screen, battle mode or not. Rounds land where your pointer is. Hyprland, Windows and macOS. It goes away by itself after two minutes without a shot.
 
 ### Friends and parties
 

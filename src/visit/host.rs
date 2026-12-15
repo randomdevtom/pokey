@@ -53,6 +53,20 @@ const WALK_SPEED: f64 = 650.0;
 /// Where a visitor's gunman stands when the gun comes out: this far behind
 /// and below their pointer.
 const GUNMAN_START: (f64, f64) = (-140.0, 70.0);
+/// Where my own gunman stands for my pointer at `x`,`y`: behind and below
+/// it, on the other side near the left edge of my desktop.
+fn gunman_spot(bounds: Option<Rect>, x: f64, y: f64) -> (f64, f64) {
+    let (mut dx, dy) = GUNMAN_START;
+    if bounds.is_some_and(|b| x + dx < b.x + 20.0) {
+        dx = -dx;
+    }
+    let (gx, gy) = (x + dx, y + dy);
+    match bounds {
+        Some(b) => b.clamp(gx, gy),
+        None => (gx, gy),
+    }
+}
+
 /// W, A, S and D (evdev codes): walk up, left, down, right.
 const WALK_KEYS: [(u32, (f64, f64)); 4] = [
     (17, (0.0, -1.0)),
@@ -199,9 +213,11 @@ pub struct Host {
     my_trigger: Option<(Instant, u32)>,
     /// My last shot (or when the gun came out).
     my_gun_used: Instant,
-    /// My gun: where my pointer was, which way the gun points, and which way
-    /// it was drawn pointing.
+    /// My gun: where my gunman stands, which way the gun points (at my
+    /// pointer), and which way it was drawn pointing.
     my_aim: (f64, f64, f64, f64),
+    /// My desktop while my gun is out, to keep my gunman on it.
+    my_bounds: Option<Rect>,
     /// When the visitor's gun and mine last fired: the shotgun and the
     /// sniper rifle need a moment between shots.
     visitor_fired: Instant,
@@ -254,6 +270,7 @@ impl Host {
             my_trigger: None,
             my_gun_used: Instant::now(),
             my_aim: (0.0, 0.0, super::fx::AIM_LEFT, super::fx::AIM_LEFT),
+            my_bounds: None,
             visitor_fired: Instant::now() - Duration::from_secs(5),
             my_fired: Instant::now() - Duration::from_secs(5),
             visitor_clicked: None,
@@ -483,11 +500,15 @@ impl Host {
         let me = self.settings.borrow().me;
         match (gun, self.desktop.cursor()) {
             (Some(weapon), Ok((x, y))) => {
-                self.my_aim = (x, y, self.my_aim.2, self.my_aim.2);
+                // My gunman steps out beside my pointer and aims at it.
+                self.my_bounds = self.desktop.bounds().ok();
+                let (gx, gy) = gunman_spot(self.my_bounds, x, y);
+                let aim = super::effects::aim_from((gx, gy), (x, y), self.my_aim.2);
+                self.my_aim = (gx, gy, aim, aim);
                 overlay.show_my_gun(
-                    x,
-                    y,
-                    Some(super::fx::gun(weapon, me, self.my_aim.2, 0.0, 0.0, false)),
+                    gx,
+                    gy,
+                    Some(super::fx::gun(weapon, me, aim, 0.0, 0.0, true)),
                 )
             }
             _ => overlay.hide_my_gun(),
@@ -540,8 +561,8 @@ impl Host {
         let Ok((x, y)) = self.desktop.cursor() else {
             return;
         };
-        let (dx, dy) = super::fx::muzzle(weapon, self.my_aim.2);
-        let (x, y) = aim(weapon, round, x + dx, y + dy);
+        // The round lands on my pointer: my gunman aims at it.
+        let (x, y) = aim(weapon, round, x, y);
         let native = matches!(self.emulator, Emulator::Native { .. });
         if self.settings.borrow().effects
             && let Some(overlay) = &self.overlay
@@ -629,16 +650,19 @@ impl Host {
         if let (Some(overlay), Ok((x, y)), Some(weapon)) =
             (&self.overlay, self.desktop.cursor(), self.my_gun)
         {
-            let (px, py, aim, drawn) = self.my_aim;
-            let aim = super::fx::turn(aim, x - px, y - py);
+            // My gunman trails my pointer and keeps aiming at it.
+            let (gx, gy, aim, drawn) = self.my_aim;
+            let (goal_x, goal_y) = gunman_spot(self.my_bounds, x, y);
+            let (gx, gy) = (gx + (goal_x - gx) * 0.12, gy + (goal_y - gy) * 0.12);
+            let aim = super::effects::aim_from((gx, gy), (x, y), aim);
             let redraw = super::effects::angle_between(aim, drawn) > super::effects::TURN_STEP;
             let me = self.settings.borrow().me;
             overlay.show_my_gun(
-                x,
-                y,
-                redraw.then(|| super::fx::gun(weapon, me, aim, 0.0, 0.0, false)),
+                gx,
+                gy,
+                redraw.then(|| super::fx::gun(weapon, me, aim, 0.0, 0.0, true)),
             );
-            self.my_aim = (x, y, aim, if redraw { aim } else { drawn });
+            self.my_aim = (gx, gy, aim, if redraw { aim } else { drawn });
         }
     }
 
