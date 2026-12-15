@@ -327,6 +327,9 @@ pub struct Config {
     /// Battle mode: visitors and I can shoot each other's pointers, and
     /// nobody gets flicked. Counts with a neighbor who has it on too.
     pub battle: bool,
+    /// The guns picked in the gun shop, which the gun key goes through
+    /// (empty: all of them).
+    pub guns: Vec<crate::protocol::Weapon>,
 }
 
 impl Config {

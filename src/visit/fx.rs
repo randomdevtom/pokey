@@ -10,7 +10,7 @@ use crate::{config::Color, protocol::Weapon};
 use super::screen::Image;
 
 /// Size of the gun sprite: room for the AK, its kick and its climb.
-pub const GUN_W: i32 = 170;
+pub const GUN_W: i32 = 200;
 pub const GUN_H: i32 = 80;
 /// Where the muzzle sits in the gun sprite: the gun's hotspot.
 pub const GUN_MUZZLE: (f64, f64) = (20.0, 30.0);
@@ -59,11 +59,29 @@ const AK: Picture = Picture {
     pivot: (88.0, 26.0),
 };
 
+const SHOTGUN: Picture = Picture {
+    rgba: include_bytes!("../../assets/shotgun.rgba"),
+    w: 128,
+    h: 36,
+    muzzle: (2.0, 8.2),
+    pivot: (80.0, 20.0),
+};
+
+const SNIPER: Picture = Picture {
+    rgba: include_bytes!("../../assets/sniper.rgba"),
+    w: 164,
+    h: 40,
+    muzzle: (2.0, 16.6),
+    pivot: (104.0, 24.0),
+};
+
 impl Weapon {
     fn picture(self) -> &'static Picture {
         match self {
             Weapon::Pistol => &PISTOL,
             Weapon::Ak => &AK,
+            Weapon::Shotgun => &SHOTGUN,
+            Weapon::Sniper => &SNIPER,
         }
     }
 }
@@ -474,7 +492,8 @@ pub fn skull(opacity: f64) -> Vec<u8> {
 /// How long a shot's burst lasts, in seconds.
 pub fn burst_length(weapon: Weapon) -> f64 {
     match weapon {
-        Weapon::Pistol => 1.45,
+        Weapon::Pistol | Weapon::Shotgun => 1.45,
+        Weapon::Sniper => 1.8,
         Weapon::Ak => 1.0,
     }
 }
@@ -503,8 +522,12 @@ fn toss(p: f64, up: f64, fall: f64) -> f64 {
 pub fn burst(weapon: Weapon, seed: u64, t: f64) -> Vec<u8> {
     let mut canvas = Canvas::new(BURST_W, BURST_H);
     let (cx, cy) = BURST_CENTER;
-    let big = weapon == Weapon::Pistol;
-    let size: f64 = if big { 1.0 } else { 0.62 };
+    let big = weapon != Weapon::Ak;
+    let size: f64 = match weapon {
+        Weapon::Ak => 0.62,
+        Weapon::Sniper => 1.35,
+        _ => 1.0,
+    };
     let mut dice = Dice::new(seed + 77);
 
     // Smoke, under everything else.
@@ -614,6 +637,8 @@ pub fn burst(weapon: Weapon, seed: u64, t: f64) -> Vec<u8> {
     let casing_dx = match weapon {
         Weapon::Pistol => 28.0,
         Weapon::Ak => 70.0,
+        Weapon::Shotgun => 66.0,
+        Weapon::Sniper => 90.0,
     };
     let p = t / 0.8;
     if p < 1.0 {
@@ -714,7 +739,7 @@ mod tests {
 
     #[test]
     fn sprites_have_their_sizes() {
-        for weapon in [Weapon::Pistol, Weapon::Ak] {
+        for weapon in Weapon::ALL {
             assert_eq!(
                 gun(weapon, RED, 0.0, 0.0).len(),
                 (GUN_W * GUN_H * 4) as usize
@@ -734,7 +759,7 @@ mod tests {
 
     #[test]
     fn the_muzzle_is_at_the_hotspot() {
-        for weapon in [Weapon::Pistol, Weapon::Ak] {
+        for weapon in Weapon::ALL {
             let pixels = gun(weapon, RED, 0.0, 0.0);
             let (x, y) = (GUN_MUZZLE.0 as i32 + 1, GUN_MUZZLE.1 as i32);
             assert!(pixels[((y * GUN_W + x) * 4 + 3) as usize] > 0, "{weapon:?}");
@@ -755,7 +780,7 @@ mod tests {
 
     #[test]
     fn a_burst_dies_away() {
-        for weapon in [Weapon::Pistol, Weapon::Ak] {
+        for weapon in Weapon::ALL {
             assert!(coverage(&burst(weapon, 9, 0.02)) > 1000);
             assert_eq!(coverage(&burst(weapon, 9, burst_length(weapon))), 0);
         }

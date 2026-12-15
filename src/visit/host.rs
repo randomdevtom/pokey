@@ -185,6 +185,10 @@ pub struct Host {
     my_trigger: Option<(Instant, u32)>,
     /// My last shot (or when the gun came out).
     my_gun_used: Instant,
+    /// When the visitor's gun and mine last fired: the shotgun and the
+    /// sniper rifle need a moment between shots.
+    visitor_fired: Instant,
+    my_fired: Instant,
     /// The last time a visitor pressed a button here.
     visitor_clicked: Option<Instant>,
     /// Trigger presses from the range (Windows).
@@ -247,6 +251,8 @@ impl Host {
             range: None,
             my_trigger: None,
             my_gun_used: Instant::now(),
+            visitor_fired: Instant::now() - Duration::from_secs(5),
+            my_fired: Instant::now() - Duration::from_secs(5),
             visitor_clicked: None,
             triggers: mpsc::unbounded_channel(),
         }
@@ -290,11 +296,19 @@ impl Host {
             return;
         }
         let weapon = visit.gun.unwrap_or(Weapon::Pistol);
+        if self.visitor_fired.elapsed() < weapon.reload() {
+            debug!("{} still reloading", weapon.name());
+            return;
+        }
+        self.visitor_fired = Instant::now();
         let (from, (x, y)) = (visit.from, visit.pos);
         let (x, y) = aim(weapon, round, x, y);
         let (x, y) = visit.bounds.clamp(x, y);
         if visit.battle {
             self.battle_hit(x, y, weapon).await;
+            for (px, py) in super::effects::pellets(weapon, x, y) {
+                self.battle_hit(px, py, weapon).await;
+            }
         }
         if !effects {
             return;
@@ -503,6 +517,10 @@ impl Host {
             debug!("your pointer is knocked out: you can't shoot yet");
             return;
         }
+        if self.my_fired.elapsed() < weapon.reload() {
+            return;
+        }
+        self.my_fired = Instant::now();
         let Ok((x, y)) = self.desktop.cursor() else {
             return;
         };
@@ -522,12 +540,19 @@ impl Host {
                 crate::sound::shot(weapon);
             }
         }
-        let hit = self
-            .visit
-            .as_ref()
-            .is_some_and(|v| v.battle && (v.pos.0 - x).hypot(v.pos.1 - y) <= HIT_RADIUS);
-        if hit {
-            self.hit_visitor(weapon.damage()).await;
+        let mut landed = vec![(x, y)];
+        landed.extend(super::effects::pellets(weapon, x, y));
+        let hits = self.visit.as_ref().map_or(0, |v| {
+            if !v.battle {
+                return 0;
+            }
+            landed
+                .iter()
+                .filter(|(lx, ly)| (v.pos.0 - lx).hypot(v.pos.1 - ly) <= HIT_RADIUS)
+                .count() as u8
+        });
+        if hits > 0 {
+            self.hit_visitor(weapon.damage().saturating_mul(hits)).await;
         }
     }
 
@@ -1368,7 +1393,7 @@ async fn fade_skull(overlay: &Overlay, at: (f64, f64), time: Duration) {
 /// and spreads as it keeps firing.
 fn aim(weapon: Weapon, round: u32, x: f64, y: f64) -> (f64, f64) {
     match weapon {
-        Weapon::Pistol => (x, y),
+        Weapon::Pistol | Weapon::Shotgun | Weapon::Sniper => (x, y),
         Weapon::Ak => {
             let wobble = ((f64::from(round) * 12.9898).sin() * 43_758.545).fract();
             let spread = (3.0 + f64::from(round) * 1.1).min(18.0);

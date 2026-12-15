@@ -141,7 +141,11 @@ impl Effects {
         self.kick(overlay, weapon);
         self.hole(overlay, x, y, weapon, seed);
         self.burst(overlay, x, y, weapon, seed);
-        let strong = weapon == Weapon::Pistol;
+        // The shotgun's other pellets: holes only.
+        for (i, &(px, py)) in pellets(weapon, x, y).iter().enumerate() {
+            self.hole(overlay, px, py, weapon, seed * 31 + i as u64);
+        }
+        let strong = weapon.heavy();
         if let Some(monitor) = jolt
             && (strong || round.is_multiple_of(3))
         {
@@ -177,6 +181,27 @@ impl Effects {
                 &[(6.0, 9.0), (3.0, 4.0), (0.0, 0.0)],
                 Duration::from_millis(30),
             ),
+            Weapon::Shotgun => (
+                &[
+                    (22.0, 18.0),
+                    (16.0, 12.0),
+                    (9.0, 6.0),
+                    (4.0, 2.0),
+                    (0.0, 0.0),
+                ],
+                FRAME,
+            ),
+            Weapon::Sniper => (
+                &[
+                    (14.0, 24.0),
+                    (10.0, 16.0),
+                    (6.0, 9.0),
+                    (3.0, 4.0),
+                    (1.0, 1.0),
+                    (0.0, 0.0),
+                ],
+                FRAME,
+            ),
         };
         tokio::spawn(async move {
             for &(angle, back) in steps {
@@ -208,6 +233,8 @@ impl Effects {
         let scale = match weapon {
             Weapon::Pistol => 1.0,
             Weapon::Ak => 0.62,
+            Weapon::Shotgun => 0.5,
+            Weapon::Sniper => 1.3,
         };
         overlay.show_hole(slot, x, y, fx::hole(seed, scale, 1.0));
         let overlay = overlay.clone();
@@ -312,4 +339,24 @@ fn start_jolt(overlay: Overlay) -> std_mpsc::Sender<JoltJob> {
         debug!("no jolt thread: {e}");
     }
     tx
+}
+
+/// Where a shotgun's other pellets land around the first one at `x`,`y`
+/// (none for other guns). The spread is the same everywhere it's worked
+/// out, so holes and hits agree.
+pub fn pellets(weapon: Weapon, x: f64, y: f64) -> Vec<(f64, f64)> {
+    let seed = (x.abs() as u64)
+        .wrapping_mul(31)
+        .wrapping_add(y.abs() as u64);
+    (1..weapon.pellets())
+        .map(|i| {
+            let angle = f64::from(i) * 2.399 + (seed % 7) as f64;
+            let reach = 22.0
+                + 14.0
+                    * ((f64::from(i) * 12.9898 + seed as f64).sin() * 43_758.545)
+                        .fract()
+                        .abs();
+            (x + angle.cos() * reach, y + angle.sin() * reach)
+        })
+        .collect()
 }

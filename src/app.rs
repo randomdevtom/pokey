@@ -47,6 +47,8 @@ pub struct AppState {
     pub dark: bool,
     /// My battle mode switch.
     pub battle: bool,
+    /// The guns picked in the gun shop.
+    pub guns: Vec<crate::protocol::Weapon>,
     /// The party I'm in.
     pub party: Option<PartyView>,
     /// How joining a party went, while it's going or when it failed.
@@ -346,6 +348,8 @@ pub enum Command {
     SetEffects(bool),
     /// Battle mode on or off.
     SetBattle(bool),
+    /// The guns the gun key goes through.
+    SetGuns(Vec<crate::protocol::Weapon>),
     /// The gun key (`Ctrl+Alt+G`) at home.
     Gun,
     /// My left button while my gun is out (`pokey trigger down|up`).
@@ -524,6 +528,7 @@ pub async fn run(
     state: watch::Sender<AppState>,
 ) -> Result<()> {
     let mut config = store.load_config()?;
+    crate::protocol::set_shop(&config.guns);
     let mut pairing = Pairing::Idle;
     let mut pairing_task: Option<AbortOnDrop<()>> = None;
     let (pairing_tx, mut pairing_events) = mpsc::unbounded_channel();
@@ -786,6 +791,7 @@ pub async fn run(
             whole_screen: !config.whole_screen_off,
             dark: config.dark,
             battle: config.battle,
+            guns: crate::protocol::shop(),
             party: party_view(&config, &neighbors, my_id),
             party_note: party_note.clone(),
             start_at_login,
@@ -876,6 +882,16 @@ pub async fn run(
                 },
                 Some(Command::SetEffects(on)) => {
                     save(&store, &mut config, |c| c.effects_off = !on);
+                }
+                Some(Command::SetGuns(guns)) => {
+                    let guns: Vec<_> = crate::protocol::Weapon::ALL.into_iter().filter(|w| guns.contains(w)).collect();
+                    if guns.is_empty() {
+                        info!("keep at least one gun");
+                    } else {
+                        info!(?guns, "gun shop");
+                        crate::protocol::set_shop(&guns);
+                        save(&store, &mut config, |c| c.guns = guns.clone());
+                    }
                 }
                 Some(Command::SetBattle(on)) => {
                     info!("battle mode {}", if on { "on" } else { "off" });

@@ -17,7 +17,7 @@ pub const ALPN: &[u8] = b"pokey/0";
 pub const PARTY_ALPN: &[u8] = b"pokey/party/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 4 << 20;
@@ -230,31 +230,93 @@ pub enum Weapon {
     Pistol,
     /// Fires while the button is held.
     Ak,
+    /// Six pellets a click, spread wide.
+    Shotgun,
+    /// One heavy round, then a second to work the bolt.
+    Sniper,
 }
 
 impl Weapon {
-    /// What the gun key gives next: pistol, then the AK, then no gun.
+    /// Every gun, in the order the gun key goes through them.
+    pub const ALL: [Weapon; 4] = [Weapon::Pistol, Weapon::Ak, Weapon::Shotgun, Weapon::Sniper];
+
+    /// What the gun key gives next, going through the guns I picked in the
+    /// gun shop, then no gun.
     pub fn next(gun: Option<Weapon>) -> Option<Weapon> {
-        match gun {
-            None => Some(Weapon::Pistol),
-            Some(Weapon::Pistol) => Some(Weapon::Ak),
-            Some(Weapon::Ak) => None,
-        }
+        let shop = shop();
+        let start = match gun {
+            None => 0,
+            Some(current) => Weapon::ALL
+                .iter()
+                .position(|w| *w == current)
+                .map_or(0, |i| i + 1),
+        };
+        Weapon::ALL[start.min(Weapon::ALL.len())..]
+            .iter()
+            .copied()
+            .find(|w| shop.contains(w))
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Weapon::Pistol => "pistol",
             Weapon::Ak => "AK-47",
+            Weapon::Shotgun => "shotgun",
+            Weapon::Sniper => "sniper rifle",
         }
     }
 
-    /// How much health one round takes off a pointer it hits, in battle.
+    /// How much health one round (or pellet) takes off a pointer it hits,
+    /// in battle.
     pub fn damage(self) -> u8 {
         match self {
             Weapon::Pistol => 20,
             Weapon::Ak => 10,
+            Weapon::Shotgun => 9,
+            Weapon::Sniper => 60,
         }
+    }
+
+    /// Rounds landing from one pull of the trigger.
+    pub fn pellets(self) -> u32 {
+        match self {
+            Weapon::Shotgun => 6,
+            _ => 1,
+        }
+    }
+
+    /// The shortest time between two shots (the AK fires on its own while
+    /// held).
+    pub fn reload(self) -> std::time::Duration {
+        std::time::Duration::from_millis(match self {
+            Weapon::Pistol | Weapon::Ak => 0,
+            Weapon::Shotgun => 450,
+            Weapon::Sniper => 1100,
+        })
+    }
+
+    /// Shots that shake the whole screen hard.
+    pub fn heavy(self) -> bool {
+        self != Weapon::Ak
+    }
+}
+
+static SHOP: std::sync::RwLock<Vec<Weapon>> = std::sync::RwLock::new(Vec::new());
+
+/// The guns picked in the gun shop (all of them until it's set).
+pub fn shop() -> Vec<Weapon> {
+    let picked = SHOP.read().map(|s| s.clone()).unwrap_or_default();
+    if picked.is_empty() {
+        Weapon::ALL.to_vec()
+    } else {
+        picked
+    }
+}
+
+/// Sets the gun shop's picks (from the config).
+pub fn set_shop(guns: &[Weapon]) {
+    if let Ok(mut shop) = SHOP.write() {
+        *shop = guns.to_vec();
     }
 }
 
@@ -572,5 +634,24 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(64);
         a.write_u32(MAX_FRAME + 1).await.unwrap();
         assert!(read_message(&mut b).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod gun_tests {
+    use super::*;
+
+    #[test]
+    fn the_gun_key_goes_through_the_shop_then_puts_it_away() {
+        // The default shop: every gun, in order.
+        let mut seen = Vec::new();
+        let mut gun = Weapon::next(None);
+        while let Some(weapon) = gun {
+            seen.push(weapon);
+            gun = Weapon::next(gun);
+        }
+        assert_eq!(seen, Weapon::ALL.to_vec());
+        assert_eq!(Weapon::Shotgun.pellets(), 6);
+        assert!(Weapon::Sniper.damage() > Weapon::Pistol.damage());
     }
 }

@@ -291,6 +291,7 @@ enum Message {
     StartAtLogin(bool),
     Effects(bool),
     Battle(bool),
+    Gun(crate::protocol::Weapon, bool),
     WholeScreen(bool),
     Dark(bool),
     NameChanged(String),
@@ -571,6 +572,14 @@ impl Ui {
             Message::StartAtLogin(on) => self.send(Command::SetStartAtLogin(on)),
             Message::Effects(on) => self.send(Command::SetEffects(on)),
             Message::Battle(on) => self.send(Command::SetBattle(on)),
+            Message::Gun(weapon, on) => {
+                let mut guns = self.state.guns.clone();
+                guns.retain(|w| *w != weapon);
+                if on {
+                    guns.push(weapon);
+                }
+                self.send(Command::SetGuns(guns));
+            }
             Message::WholeScreen(on) => self.send(Command::SetWholeScreen(on)),
             Message::Dark(on) => self.send(Command::SetDark(on)),
             Message::NameChanged(name) => self.name = name,
@@ -763,6 +772,7 @@ impl Ui {
             Tab::Settings => {
                 content = content
                     .push(self.you_section())
+                    .push(self.gun_shop())
                     .push(section(keys_section()));
             }
         }
@@ -1753,6 +1763,40 @@ impl Ui {
         panel(body.spacing(12))
     }
 
+    /// The gun shop: which guns the gun key goes through.
+    fn gun_shop(&self) -> Element<'_, Message> {
+        use crate::protocol::Weapon;
+        let mut body = column![
+            heading("Gun shop"),
+            text(format!(
+                "{} goes through the guns you pick, then puts the gun away.",
+                KEYS[2]
+            ))
+            .size(13)
+            .color(muted()),
+        ]
+        .spacing(12);
+        for weapon in Weapon::ALL {
+            let what = match weapon {
+                Weapon::Pistol => "One shot a click. 20 damage.",
+                Weapon::Ak => "Hold to spray, 10 a second, climbing. 10 damage a round.",
+                Weapon::Shotgun => "Six pellets a click, spread wide. 9 damage a pellet.",
+                Weapon::Sniper => "One heavy round, then a second to work the bolt. 60 damage.",
+            };
+            let picked = self.state.guns.contains(&weapon);
+            let last = picked && self.state.guns.len() == 1;
+            let mut switch = toggler(picked)
+                .style(switch_style)
+                .label(capitalized(weapon.name()))
+                .text_size(14);
+            if !last {
+                switch = switch.on_toggle(move |on| Message::Gun(weapon, on));
+            }
+            body = body.push(setting(switch, what));
+        }
+        section(body)
+    }
+
     fn you_section(&self) -> Element<'_, Message> {
         let changed = !self.name.trim().is_empty() && self.name.trim() != self.state.me.name;
         let mut name_row = row![
@@ -2077,6 +2121,15 @@ fn friend_status(friend: &FriendState) -> (&'static str, iced::Color) {
     } else {
         ("Door closed", muted())
     }
+}
+
+/// "sniper rifle" → "Sniper rifle".
+fn capitalized(name: &str) -> String {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 fn side_name(edge: Edge) -> &'static str {

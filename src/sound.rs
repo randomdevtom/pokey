@@ -15,10 +15,16 @@ const LENGTH: f64 = 0.35;
 pub fn shot(weapon: Weapon) {
     static PISTOL: OnceLock<Option<PathBuf>> = OnceLock::new();
     static AK: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static SHOTGUN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static SNIPER: OnceLock<Option<PathBuf>> = OnceLock::new();
     let file = match weapon {
         Weapon::Pistol => PISTOL.get_or_init(|| write("bang", &bang_samples(LENGTH, 1.0))),
         // Shorter and sharper, so ten a second don't smear into a roar.
         Weapon::Ak => AK.get_or_init(|| write("rat", &bang_samples(0.14, 1.8))),
+        // Long and rough.
+        Weapon::Shotgun => SHOTGUN.get_or_init(|| write("boom", &bang_samples(0.5, 0.7))),
+        // A crack that rolls away.
+        Weapon::Sniper => SNIPER.get_or_init(|| write("crack", &bang_samples(0.7, 2.4))),
     };
     let Some(path) = file.clone() else {
         return;
