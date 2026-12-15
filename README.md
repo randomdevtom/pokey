@@ -8,7 +8,7 @@ Pokey links your computer with your friends' over the internet so each machine a
 
 You live on a **street**: as many friends as you like, on your left and your right, in the order you choose. Your cursor walks down your street one screen at a time, or jumps straight to any door you click. Everyone arranges their own street.
 
-> **Status:** early development, but it works: pairing, visits, the bubble, flicks, the gun and lending windows (from Hyprland) are all in. See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
+> **Status:** early development, but it works: pairing, visits, the bubble, flicks, the gun and lending windows (from Hyprland, Windows and macOS) are all in. See [docs/DESIGN.md](docs/DESIGN.md) for the full design.
 
 **Platforms:** Linux (Wayland: Hyprland, and Sway), Windows and macOS (new, still untested on a real Mac: tell us how it goes).
 
@@ -37,7 +37,7 @@ Your settings stay in `~/.config/pokey`, `%APPDATA%\pokey` or `~/Library/Applica
 
 **On Linux**, Pokey works best on Hyprland and Sway. On KDE Plasma, GNOME and other Wayland desktops your cursor can cross and Pokey can move the pointer for visitors (the desktop may ask once for permission), but nothing tells Pokey where your pointer is, so it isn't remembered around a visitor's click. On KDE there's no screen preview yet; on GNOME Pokey can't draw on the screen, so visitors don't see their cursor. X11 isn't supported yet.
 
-**On macOS**, Pokey needs your OK for three things, under System Settings, Privacy & Security: **Accessibility** (so visitors can click and type), **Input Monitoring** (so your cursor can cross) and **Screen Recording** (for the bubble). macOS asks the first time; the Pokey window lists what's still missing, with a button to each page. The keys are `Ctrl+Option` instead of `Ctrl+Alt`. The installer signs Pokey with a certificate it makes on your Mac, so these stick across updates; the first install asks for your password once, to let macOS trust that certificate. (Skip that, and macOS may ask for the permissions again after an update.) Lending windows from a Mac isn't there yet (a Mac can borrow them). Pokey sits in the menu bar.
+**On macOS**, Pokey needs your OK for three things, under System Settings, Privacy & Security: **Accessibility** (so visitors can click and type), **Input Monitoring** (so your cursor can cross) and **Screen Recording** (for the bubble). macOS asks the first time; the Pokey window lists what's still missing, with a button to each page. The keys are `Ctrl+Option` instead of `Ctrl+Alt`. The installer signs Pokey with a certificate it makes on your Mac, so these stick across updates; the first install asks for your password once, to let macOS trust that certificate. (Skip that, and macOS may ask for the permissions again after an update.) Lending a window from a Mac moves it just past the right end of your displays while it's away; Pokey needs Accessibility and Screen Recording for that. Pokey sits in the menu bar.
 
 After that, Pokey **updates itself**: it checks for a new release when it starts and every 5 minutes, checks the download against the release's checksum, and restarts into it when nothing is going on (no visit, no lent windows, no file on its way). Everyone in a row needs the same version, so leave this on: when a neighbor turns out to be newer, Pokey checks for it within minutes; it can be turned off under **You**. `pokey update` installs the latest release right away. (Pokey 0.2.0 and older can't update themselves: run the install command once more.)
 
@@ -159,7 +159,7 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [x] Start at login, desktop notifications for file offers
 - [x] macOS build, installer and app (needs testing on a real Mac)
 - [x] Lending windows from Windows
-- [ ] Lending windows from macOS
+- [x] Lending windows from macOS
 - [x] Tray icon on Windows, menu bar icon on macOS
 - [x] Drag a window off the screen to lend it (Hyprland)
 - [x] Friends list and parties
