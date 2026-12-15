@@ -83,6 +83,13 @@ enum Cmd {
     },
     /// Flick your visitor off your screen (what Ctrl+Alt+Q runs).
     Flick,
+    /// Pull your gun, switch guns or put it away, in battle mode (what
+    /// Ctrl+Alt+G runs).
+    Gun,
+    /// Fire your gun: the left button going down or up while it's out
+    /// (what Pokey binds the button to on Hyprland).
+    #[command(hide = true)]
+    Trigger { state: TriggerState },
     /// Lend the focused window (what Ctrl+Alt+S runs): to the neighbor
     /// behind that edge, or the nearest one.
     Lend {
@@ -106,6 +113,12 @@ enum Cmd {
         #[arg(value_enum)]
         state: DoorState,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum TriggerState {
+    Down,
+    Up,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -151,6 +164,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::Lend { edge }) => pokey::eject::send_lend(edge),
+        Some(Cmd::Gun) => pokey::eject::send("gun"),
+        Some(Cmd::Trigger { state }) => pokey::eject::send(match state {
+            TriggerState::Down => "trigger down",
+            TriggerState::Up => "trigger up",
+        }),
         Some(Cmd::BringBack) => pokey::eject::send_bring_back(),
         Some(Cmd::Logs) => fetch_logs(),
         Some(Cmd::Door { state }) => pokey::eject::send_door(matches!(state, DoorState::Open)),

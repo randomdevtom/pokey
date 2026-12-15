@@ -281,6 +281,10 @@ pub enum Command {
     SetEffects(bool),
     /// Battle mode on or off.
     SetBattle(bool),
+    /// The gun key (`Ctrl+Alt+G`) at home.
+    Gun,
+    /// My left button while my gun is out (`pokey trigger down|up`).
+    Trigger(bool),
     /// "Show their whole screen when I visit".
     SetWholeScreen(bool),
     SetDark(bool),
@@ -849,6 +853,16 @@ pub async fn run(
                 Some(Command::Flick) => {
                     let _ = host_tx.send(HostEvent::Flick).await;
                 }
+                // The gun key, caught by the system: next gun where I am.
+                Some(Command::Gun) if *visiting_now.borrow() => {
+                    let _ = guest_tx.send((Edge::Right, GuestEvent::Gun)).await;
+                }
+                Some(Command::Gun) => {
+                    let _ = host_tx.send(HostEvent::Gun).await;
+                }
+                Some(Command::Trigger(pressed)) => {
+                    let _ = host_tx.send(HostEvent::Trigger(pressed)).await;
+                }
                 Some(Command::Lend(to)) if borrowed.pass_focused(to, &open_edges).await => {}
                 Some(Command::Lend(to)) => {
                     let candidates: Vec<Edge> = match to {
@@ -969,7 +983,11 @@ pub async fn run(
                 }
             }
             Ok(()) = visitor_here.changed() => {}
-            Ok(()) = visiting_now.changed() => {}
+            Ok(()) = visiting_now.changed() => {
+                if *visiting_now.borrow() {
+                    let _ = host_tx.send(HostEvent::GunAway).await;
+                }
+            }
             Ok(()) = relaying.changed() => {}
             Ok(()) = flicked.changed() => {}
             Ok(()) = problems.changed() => {}
@@ -1748,6 +1766,7 @@ fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -
     HostSettings {
         door_open,
         effects: !config.effects_off,
+        me: config.me.color,
         battle: neighbors
             .iter()
             .filter(|n| config.battle && n.state.connected && n.state.battle)

@@ -287,6 +287,7 @@ enum Message {
     AutoUpdate(bool),
     StartAtLogin(bool),
     Effects(bool),
+    Battle(bool),
     WholeScreen(bool),
     Dark(bool),
     NameChanged(String),
@@ -567,6 +568,7 @@ impl Ui {
             Message::AutoUpdate(on) => self.send(Command::SetAutoUpdate(on)),
             Message::StartAtLogin(on) => self.send(Command::SetStartAtLogin(on)),
             Message::Effects(on) => self.send(Command::SetEffects(on)),
+            Message::Battle(on) => self.send(Command::SetBattle(on)),
             Message::WholeScreen(on) => self.send(Command::SetWholeScreen(on)),
             Message::Dark(on) => self.send(Command::SetDark(on)),
             Message::NameChanged(name) => self.name = name,
@@ -1523,6 +1525,19 @@ impl Ui {
                     .text_size(14)
                     .on_toggle(Message::Effects),
                 format!("A visitor's gun ({}) shoots holes in your screen, with a bang.", KEYS[2]),
+            ),
+            setting(
+                toggler(self.state.battle)
+                    .style(switch_style)
+                    .label("Battle mode")
+                    .text_size(14)
+                    .on_toggle(Message::Battle),
+                format!(
+                    "With a neighbor who has it on too: shoot each other's pointers. \
+                     Pointers have 100 health; at zero they're out for 5 s. No flicking. \
+                     At home, {} pulls your gun and clicks fire it (Hyprland and Windows).",
+                    KEYS[2]
+                ),
             ),
             setting(
                 toggler(self.state.auto_update)

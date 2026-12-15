@@ -98,6 +98,13 @@ async fn friends_connect_and_share_changes() {
             door_open: false
         }
     );
+    // Each side's switches come right after.
+    for events in [&mut a_events, &mut b_events] {
+        assert_eq!(
+            next(events).await,
+            LinkEvent::FriendStatus(Default::default())
+        );
+    }
 
     local_a.send_modify(|l| l.door_open = true);
     assert_eq!(

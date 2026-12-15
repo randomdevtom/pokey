@@ -21,6 +21,7 @@ use super::{
     bubble::{Streamer, Target},
     effects::Effects,
     overlay::Overlay,
+    range::Range,
 };
 use crate::{
     config::{Color, Edge},
@@ -42,6 +43,14 @@ pub const HIT_RADIUS: f64 = 30.0;
 /// In battle, a knocked-out pointer is out for this long: a visitor can't
 /// come back, an owner can't shoot.
 pub const KNOCKOUT: Duration = Duration::from_secs(5);
+/// My gun goes away by itself after this long without a shot, so the left
+/// button never stays taken by mistake.
+const GUN_IDLE: Duration = Duration::from_secs(120);
+/// How often my gun follows my pointer.
+const GUN_FOLLOW: Duration = Duration::from_millis(16);
+/// A trigger this soon after a visitor's own click is that click (Hyprland
+/// binds see emulated clicks too): ignored.
+const VISITOR_CLICK: Duration = Duration::from_millis(150);
 /// How often, in a battle visit, the owner's pointer is looked up for the
 /// visitor's view (and a knocked-out owner checked for coming back).
 const BATTLE_TICK: Duration = Duration::from_millis(100);
@@ -67,6 +76,8 @@ pub struct HostSettings {
     pub blocked: Vec<Edge>,
     /// Neighbors I'm in battle with (both of us have battle mode on).
     pub battle: Vec<Edge>,
+    /// My own color: my gun and my health bar.
+    pub me: Color,
 }
 
 /// How a neighbor's cursor looks on my screen.
@@ -93,6 +104,12 @@ pub enum HostEvent {
     Disconnected(Edge),
     /// The owner pressed the eject key.
     Flick,
+    /// The owner pressed the gun key at home: next gun (battle mode).
+    Gun,
+    /// My left button went down (`true`) or up while my gun is out.
+    Trigger(bool),
+    /// I'm off visiting: my gun goes away.
+    GunAway,
 }
 
 struct Visit {
@@ -156,6 +173,18 @@ pub struct Host {
     owner_health: u8,
     /// My pointer was knocked out; it comes back then.
     owner_down_until: Option<Instant>,
+    /// My own gun, out at home in battle.
+    my_gun: Option<Weapon>,
+    /// My left button fires while this is open.
+    range: Option<Range>,
+    /// My AK, while its trigger is held: next round and the round count.
+    my_trigger: Option<(Instant, u32)>,
+    /// My last shot (or when the gun came out).
+    my_gun_used: Instant,
+    /// The last time a visitor pressed a button here.
+    visitor_clicked: Option<Instant>,
+    /// Trigger presses from the range (Windows).
+    triggers: (mpsc::UnboundedSender<bool>, mpsc::UnboundedReceiver<bool>),
 }
 
 /// A visitor who walked through my screen to the next neighbor: their
@@ -210,6 +239,12 @@ impl Host {
             relaying,
             owner_health: FULL_HEALTH,
             owner_down_until: None,
+            my_gun: None,
+            range: None,
+            my_trigger: None,
+            my_gun_used: Instant::now(),
+            visitor_clicked: None,
+            triggers: mpsc::unbounded_channel(),
         }
     }
 
@@ -252,14 +287,7 @@ impl Host {
         }
         let weapon = visit.gun.unwrap_or(Weapon::Pistol);
         let (from, (x, y)) = (visit.from, visit.pos);
-        let (x, y) = match weapon {
-            Weapon::Pistol => (x, y),
-            Weapon::Ak => {
-                let wobble = ((f64::from(round) * 12.9898).sin() * 43_758.545).fract();
-                let spread = (3.0 + f64::from(round) * 1.1).min(18.0);
-                (x + wobble * spread, y - (f64::from(round) * 5.0).min(60.0))
-            }
-        };
+        let (x, y) = aim(weapon, round, x, y);
         let (x, y) = visit.bounds.clamp(x, y);
         if visit.battle {
             self.battle_hit(x, y, weapon).await;
@@ -302,12 +330,16 @@ impl Host {
             return;
         }
         self.owner_health = self.owner_health.saturating_sub(weapon.damage());
-        let name = self.visit.as_ref().map(|v| v.who.name.clone()).unwrap_or_default();
+        let name = self
+            .visit
+            .as_ref()
+            .map(|v| v.who.name.clone())
+            .unwrap_or_default();
         info!(health = self.owner_health, "{name} hit your pointer");
+        self.send_health().await;
         if self.owner_health == 0 {
             self.knock_owner_out((ox, oy), &name).await;
         }
-        self.send_health().await;
     }
 
     /// My pointer is out: it drops to the bottom of its screen, a skull
@@ -316,7 +348,10 @@ impl Host {
         info!("{by} knocked your pointer out");
         self.owner_down_until = Some(Instant::now() + KNOCKOUT);
         if let Some(visit) = &self.visit {
-            let _ = self.out.send((visit.from, Message::Down { owner: true })).await;
+            let _ = self
+                .out
+                .send((visit.from, Message::Down { owner: true }))
+                .await;
         }
         let native = matches!(self.emulator, Emulator::Native { .. });
         let floor = self
@@ -348,8 +383,9 @@ impl Host {
         }
     }
 
-    /// Tells the visitor both pointers' health.
+    /// Tells the visitor both pointers' health, and shows it here.
     async fn send_health(&mut self) {
+        self.draw_hud();
         let Some(visit) = self.visit.as_ref().filter(|v| v.battle) else {
             return;
         };
@@ -360,9 +396,159 @@ impl Host {
         let _ = self.out.send((visit.from, health)).await;
     }
 
+    /// Both health bars at the top of my screen while a visitor and I
+    /// battle; none otherwise.
+    fn draw_hud(&self) {
+        let Some(overlay) = &self.overlay else { return };
+        let Some(visit) = self.visit.as_ref().filter(|v| v.battle) else {
+            return overlay.hide_hud();
+        };
+        let me = self.settings.borrow().me;
+        let screen = self
+            .desktop
+            .cursor()
+            .ok()
+            .and_then(|(x, y)| visit.monitors.iter().find(|m| m.contains(x, y)))
+            .or(visit.monitors.first())
+            .copied()
+            .unwrap_or(visit.bounds);
+        overlay.show_hud(
+            screen,
+            super::overlay::hud_sprite((self.owner_health, me), (visit.health, visit.who.color)),
+        );
+    }
+
+    /// The gun key at home: pistol, AK, put away. Only in battle (with a
+    /// neighbor who has it on too), and only where there's a range.
+    async fn cycle_gun(&mut self) {
+        if self.my_gun.is_none() && self.settings.borrow().battle.is_empty() {
+            info!(
+                "the gun at home is for battle mode: turn it on, with a neighbor who has it on too"
+            );
+            return;
+        }
+        let next = Weapon::next(self.my_gun);
+        if next.is_some() && self.range.is_none() {
+            let triggers = self.triggers.0.clone();
+            match Range::start(move |pressed| {
+                let _ = triggers.send(pressed);
+            }) {
+                Ok(range) => self.range = Some(range),
+                Err(e) => {
+                    warn!("can't pull your gun: {e:#}");
+                    return;
+                }
+            }
+        }
+        self.set_my_gun(next);
+    }
+
+    /// Puts my gun in my hand (or away): it follows my pointer, and while
+    /// it's out my left button fires it.
+    fn set_my_gun(&mut self, gun: Option<Weapon>) {
+        self.my_gun = gun;
+        self.my_trigger = None;
+        self.my_gun_used = Instant::now();
+        if gun.is_none() {
+            self.range = None;
+        }
+        match gun {
+            Some(weapon) => info!("your gun: {} (click to fire)", weapon.name()),
+            None => info!("your gun is away"),
+        }
+        let Some(overlay) = &self.overlay else { return };
+        let me = self.settings.borrow().me;
+        match (gun, self.desktop.cursor()) {
+            (Some(weapon), Ok((x, y))) => {
+                overlay.show_my_gun(x, y, Some(super::fx::gun(weapon, me, 0.0, 0.0)))
+            }
+            _ => overlay.hide_my_gun(),
+        }
+    }
+
+    /// My left button, while my gun is out.
+    async fn on_trigger(&mut self, pressed: bool) {
+        let Some(weapon) = self.my_gun else { return };
+        if !pressed {
+            self.my_trigger = None;
+            return;
+        }
+        if self
+            .visitor_clicked
+            .is_some_and(|at| at.elapsed() < VISITOR_CLICK)
+        {
+            debug!("that was the visitor's click, not your trigger");
+            return;
+        }
+        self.my_gun_used = Instant::now();
+        if weapon == Weapon::Ak {
+            self.my_trigger = Some((Instant::now() + AK_INTERVAL, 1));
+        }
+        self.fire_my_gun(weapon, 0).await;
+    }
+
+    /// My AK's next round, while I hold its trigger.
+    async fn my_auto_fire(&mut self) {
+        let (Some((next, round)), Some(weapon)) = (self.my_trigger, self.my_gun) else {
+            return;
+        };
+        self.my_trigger =
+            (round + 1 < MAGAZINE).then(|| ((next + AK_INTERVAL).max(Instant::now()), round + 1));
+        self.my_gun_used = Instant::now();
+        self.fire_my_gun(weapon, round).await;
+    }
+
+    /// I fire at my own pointer: effects here, and in battle maybe a hit on
+    /// my visitor.
+    async fn fire_my_gun(&mut self, weapon: Weapon, round: u32) {
+        if self.owner_down() {
+            debug!("your pointer is knocked out: you can't shoot yet");
+            return;
+        }
+        let Ok((x, y)) = self.desktop.cursor() else {
+            return;
+        };
+        let (x, y) = aim(weapon, round, x, y);
+        let native = matches!(self.emulator, Emulator::Native { .. });
+        if self.settings.borrow().effects
+            && let Some(overlay) = &self.overlay
+        {
+            let monitor = self
+                .desktop
+                .monitors()
+                .ok()
+                .and_then(|ms| ms.into_iter().find(|m| m.contains(x, y)))
+                .filter(|_| native);
+            self.effects.shoot(overlay, x, y, weapon, round, monitor);
+            if native {
+                crate::sound::shot(weapon);
+            }
+        }
+        let hit = self
+            .visit
+            .as_ref()
+            .is_some_and(|v| v.battle && (v.pos.0 - x).hypot(v.pos.1 - y) <= HIT_RADIUS);
+        if hit {
+            self.hit_visitor(weapon.damage()).await;
+        }
+    }
+
+    /// My gun follows my pointer, and goes away after a while unused.
+    fn gun_follow(&mut self) {
+        if self.my_gun.is_none() {
+            return;
+        }
+        if self.my_trigger.is_none() && self.my_gun_used.elapsed() > GUN_IDLE {
+            info!("you didn't shoot for a while: gun away");
+            return self.set_my_gun(None);
+        }
+        if let (Some(overlay), Ok((x, y))) = (&self.overlay, self.desktop.cursor()) {
+            overlay.show_my_gun(x, y, None);
+        }
+    }
+
     /// In battle: I shot the visitor's pointer for `damage`; at zero they
     /// go home and can't come back for [`KNOCKOUT`].
-    #[allow(dead_code)]
     async fn hit_visitor(&mut self, damage: u8) {
         let Some(visit) = self.visit.as_mut().filter(|v| v.battle) else {
             return;
@@ -372,14 +558,20 @@ impl Host {
         if visit.health > 0 {
             return self.send_health().await;
         }
-        let (side, at, bounds, name) = (visit.from, visit.pos, visit.bounds, visit.who.name.clone());
+        let (side, at, bounds, name) =
+            (visit.from, visit.pos, visit.bounds, visit.who.name.clone());
         info!("you knocked {name} out");
         self.send_health().await;
         let _ = self.out.send((side, Message::Down { owner: false })).await;
         self.flicked_until.insert(side, Instant::now() + KNOCKOUT);
         let _ = self
             .out
-            .send((side, Message::SendHome { reason: HomeReason::KnockedOut }))
+            .send((
+                side,
+                Message::SendHome {
+                    reason: HomeReason::KnockedOut,
+                },
+            ))
             .await;
         self.finish_visit(false).await;
         if let Some(overlay) = self.overlay.clone() {
@@ -465,10 +657,16 @@ impl Host {
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut battle_tick = tokio::time::interval(BATTLE_TICK);
         battle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut gun_tick = tokio::time::interval(GUN_FOLLOW);
+        gun_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let next_round = self.visit.as_ref().and_then(|v| v.trigger).map(|t| t.next);
+            let my_next_round = self.my_trigger.map(|(next, _)| next);
             tokio::select! {
                 _ = fire_at(next_round) => self.auto_fire().await,
+                _ = fire_at(my_next_round) => self.my_auto_fire().await,
+                Some(pressed) = self.triggers.1.recv() => self.on_trigger(pressed).await,
+                _ = gun_tick.tick(), if self.my_gun.is_some() => self.gun_follow(),
                 event = events.recv() => match event {
                     None => break,
                     Some(HostEvent::Message(from, message)) => self.on_message(from, message).await,
@@ -479,15 +677,26 @@ impl Host {
                         self.relay_lost(from).await;
                     }
                     Some(HostEvent::Flick) => self.flick().await,
+                    Some(HostEvent::Gun) => self.cycle_gun().await,
+                    Some(HostEvent::Trigger(pressed)) => self.on_trigger(pressed).await,
+                    Some(HostEvent::GunAway) => {
+                        if self.my_gun.is_some() {
+                            self.set_my_gun(None);
+                        }
+                    }
                 },
                 changed = self.settings.changed() => {
                     if changed.is_err() {
                         break;
                     }
-                    let (door_open, blocked) = {
+                    let (door_open, blocked, battle) = {
                         let s = self.settings.borrow_and_update();
-                        (s.door_open, s.blocked.clone())
+                        (s.door_open, s.blocked.clone(), !s.battle.is_empty())
                     };
+                    if !battle && self.my_gun.is_some() {
+                        info!("battle mode is off");
+                        self.set_my_gun(None);
+                    }
                     let relay_from = self.relay.as_ref().map(|r| r.from);
                     if (!door_open || relay_from.is_some_and(|e| blocked.contains(&e)))
                         && let Some(relay) = self.end_relay(true).await
@@ -511,6 +720,7 @@ impl Host {
             }
         }
         self.end_visit().await;
+        self.set_my_gun(None);
     }
 
     async fn on_message(&mut self, from: Edge, message: Message) {
@@ -665,6 +875,7 @@ impl Host {
                     visitor: FULL_HEALTH,
                 },
             ));
+            self.draw_hud();
         }
         self.draw_pointer(true);
         self.visitor_here.send_replace(true);
@@ -887,6 +1098,7 @@ impl Host {
                     return Ok(());
                 }
                 if pressed {
+                    self.visitor_clicked = Some(Instant::now());
                     if visit.buttons.is_empty() {
                         visit.owner_pointer = self.desktop.cursor().ok();
                     }
@@ -1005,6 +1217,7 @@ impl Host {
         }
         if let Some(overlay) = &self.overlay {
             self.effects.hide_gun(overlay);
+            overlay.hide_hud();
             if hide_cursor {
                 overlay.hide_cursor();
             } else if visit.showing_gun.is_some() {
@@ -1140,6 +1353,19 @@ async fn fade_skull(overlay: &Overlay, at: (f64, f64), time: Duration) {
         overlay.show_skull(at.0, at.1, super::fx::skull(opacity));
     }
     overlay.hide_skull();
+}
+
+/// Where round `round` of a spray lands, fired at `x`,`y`: the AK climbs
+/// and spreads as it keeps firing.
+fn aim(weapon: Weapon, round: u32, x: f64, y: f64) -> (f64, f64) {
+    match weapon {
+        Weapon::Pistol => (x, y),
+        Weapon::Ak => {
+            let wobble = ((f64::from(round) * 12.9898).sin() * 43_758.545).fract();
+            let spread = (3.0 + f64::from(round) * 1.1).min(18.0);
+            (x + wobble * spread, y - (f64::from(round) * 5.0).min(60.0))
+        }
+    }
 }
 
 /// Waits until `at`, or forever without one.

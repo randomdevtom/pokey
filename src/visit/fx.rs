@@ -23,10 +23,10 @@ pub const BURST_W: i32 = 320;
 pub const BURST_H: i32 = 300;
 const BURST_CENTER: (f64, f64) = (160.0, 150.0);
 
-/// How much screen the jolt shakes around a hit.
 /// The skull marking a knocked-out pointer.
 pub const SKULL: i32 = 96;
 
+/// How much screen the jolt shakes around a hit.
 pub const JOLT_W: i32 = 420;
 pub const JOLT_H: i32 = 300;
 /// How far the jolt's edges fade into the real screen.
@@ -428,7 +428,6 @@ pub fn hole(seed: u64, scale: f64, opacity: f64) -> Vec<u8> {
     canvas.bgra()
 }
 
-/// How long a shot's burst lasts, in seconds.
 /// A cartoon skull over crossed bones, [`SKULL`] square, faded to `opacity`.
 pub fn skull(opacity: f64) -> Vec<u8> {
     let mut c = Canvas::new(SKULL, SKULL);
@@ -450,9 +449,17 @@ pub fn skull(opacity: f64) -> Vec<u8> {
     }
     // Head and jaw.
     c.disc(48.0, 38.0, 31.0, ink, a);
-    c.polygon(&[(29.0, 52.0), (67.0, 52.0), (65.0, 80.0), (31.0, 80.0)], ink, a);
+    c.polygon(
+        &[(29.0, 52.0), (67.0, 52.0), (65.0, 80.0), (31.0, 80.0)],
+        ink,
+        a,
+    );
     c.disc(48.0, 38.0, 28.0, bone, a);
-    c.polygon(&[(32.0, 54.0), (64.0, 54.0), (62.0, 77.0), (34.0, 77.0)], bone, a);
+    c.polygon(
+        &[(32.0, 54.0), (64.0, 54.0), (62.0, 77.0), (34.0, 77.0)],
+        bone,
+        a,
+    );
     // Eyes, nose and teeth.
     c.disc(37.5, 40.0, 8.5, ink, a);
     c.disc(58.5, 40.0, 8.5, ink, a);
@@ -464,6 +471,7 @@ pub fn skull(opacity: f64) -> Vec<u8> {
     c.bgra()
 }
 
+/// How long a shot's burst lasts, in seconds.
 pub fn burst_length(weapon: Weapon) -> f64 {
     match weapon {
         Weapon::Pistol => 1.45,

@@ -38,6 +38,8 @@ fn host(door_open: bool) -> Harness {
         )],
         open: vec![Edge::Right],
         blocked: Vec::new(),
+        battle: Vec::new(),
+        me: Color::DEFAULT,
     });
     let (out_tx, out) = mpsc::channel(64);
     let (here_tx, here) = watch::channel(false);
@@ -388,6 +390,7 @@ async fn a_visitor_walks_through_to_the_next_screen_and_back() {
         along: 0.5,
         cursor: (0.5, 0.5),
         jpeg: vec![1, 2, 3],
+        owner: None,
     };
     h.events
         .send(HostEvent::Message(Edge::Left, bubble.clone()))
@@ -449,4 +452,96 @@ async fn a_blocked_neighbor_is_turned_away_and_sent_home() {
     h.wait_here(false).await;
     h.send(Message::Enter { along: 0.5 }).await;
     assert_eq!(h.sent_home().await, HomeReason::DoorClosed);
+}
+
+/// The next message to the visitor that `pick` takes, skipping others.
+async fn next<T>(h: &mut Harness, pick: impl Fn(&Message) -> Option<T>) -> T {
+    loop {
+        match tokio::time::timeout(TIMEOUT, h.out.recv()).await {
+            Ok(Some((Edge::Right, message))) => {
+                if let Some(found) = pick(&message) {
+                    return found;
+                }
+            }
+            other => panic!("expected another message, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn in_battle_the_visitor_shoots_my_pointer_and_cannot_be_flicked() {
+    let mut h = host(true);
+    h.settings.send_modify(|s| s.battle = vec![Edge::Right]);
+    // My pointer, where the visitor will be.
+    h.desktop.warp(1420.0, 540.0).unwrap();
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    let start = next(&mut h, |m| match m {
+        Message::Health { owner, visitor } => Some((*owner, *visitor)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(start, (100, 100), "both start at full health");
+
+    h.motion(-500.0, 0.0).await;
+    h.send(Message::Gun {
+        weapon: Some(Weapon::Pistol),
+    })
+    .await;
+    // No flicking in battle.
+    h.events.send(HostEvent::Flick).await.unwrap();
+    for shot in 1..=5u8 {
+        h.button(true).await;
+        h.button(false).await;
+        let health = next(&mut h, |m| match m {
+            Message::Health { owner, .. } => Some(*owner),
+            Message::SendHome { reason } => panic!("sent home: {reason:?}"),
+            _ => None,
+        })
+        .await;
+        assert_eq!(health, 100 - 20 * shot, "a pistol round takes 20");
+    }
+    next(&mut h, |m| match m {
+        Message::Down { owner: true } => Some(()),
+        Message::Health { .. } | Message::Shot => None,
+        other => panic!("expected Down, got {other:?}"),
+    })
+    .await;
+    assert!(*h.here.borrow(), "the visitor stays");
+
+    // Knocked out: more shots don't count.
+    h.button(true).await;
+    h.button(false).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok((_, message)) = h.out.try_recv() {
+        assert!(
+            !matches!(message, Message::Health { .. }),
+            "no damage while knocked out: {message:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_miss_does_no_damage() {
+    let mut h = host(true);
+    h.settings.send_modify(|s| s.battle = vec![Edge::Right]);
+    h.desktop.warp(100.0, 100.0).unwrap();
+    h.send(Message::Enter { along: 0.5 }).await;
+    h.wait_here(true).await;
+    h.motion(-500.0, 0.0).await;
+    h.send(Message::Gun {
+        weapon: Some(Weapon::Pistol),
+    })
+    .await;
+    h.button(true).await;
+    h.button(false).await;
+    next(&mut h, |m| match m {
+        Message::Shot => Some(()),
+        Message::Health { owner, .. } => {
+            assert_eq!(*owner, 100, "missed");
+            None
+        }
+        _ => None,
+    })
+    .await;
 }

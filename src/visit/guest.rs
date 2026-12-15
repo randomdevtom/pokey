@@ -12,7 +12,11 @@ use input_event::{Event, KeyboardEvent, PointerEvent, scancode::Linux};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use super::{bubble, host::FLICK_COOLDOWN, overlay::Overlay};
+use super::{
+    bubble,
+    host::{FLICK_COOLDOWN, KNOCKOUT},
+    overlay::{BattleView, Overlay},
+};
 use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
@@ -78,9 +82,23 @@ pub enum GuestEvent {
         along: f64,
         cursor: (f32, f32),
         jpeg: Vec<u8>,
+        /// In battle: where the owner's pointer is in the frame.
+        owner: Option<(f32, f32)>,
     },
     /// My gun's shot landed over there.
     Shot,
+    /// In battle: both pointers' health (the owner's, mine).
+    Health {
+        owner: u8,
+        visitor: u8,
+    },
+    /// In battle: a pointer was knocked out, the owner's or mine.
+    Down {
+        owner: bool,
+    },
+    /// The gun key, caught by the system rather than by the capture: next
+    /// gun. The edge it comes with means nothing.
+    Gun,
     /// The eject key, caught by the system rather than by the capture (on
     /// Windows a capture can lose the keyboard): come home from wherever I
     /// am. The edge it comes with means nothing.
@@ -159,6 +177,7 @@ impl Guest {
         cursor: (f32, f32),
         jpeg: &[u8],
         crossed: f64,
+        battle: Option<&BattleView>,
     ) {
         let _ = self.out.send((edge, Message::BubbleAck)).await;
         let Some(overlay) = &self.overlay else { return };
@@ -175,14 +194,19 @@ impl Guest {
             let monitors = self.desktop.monitors().unwrap_or_else(|_| vec![bounds]);
             let monitor = monitor_on(&monitors, bounds, edge, crossed);
             let (w, h) = (monitor.w.round() as i32, monitor.h.round() as i32);
-            let pixels = super::overlay::screen_sprite(&frame, cursor, colors.me, w, h);
+            let pixels = super::overlay::screen_sprite(&frame, cursor, colors.me, w, h, battle);
             overlay.hide_bubble();
             overlay.show_screen(monitor.x, monitor.y, w, h, pixels);
             debug!(w, h, "showed your neighbor's whole screen");
         } else {
             let (x, y) = bubble_position(bounds, edge, along);
-            let pixels =
-                super::overlay::bubble_sprite(&frame, cursor, colors.neighbor(edge), colors.me);
+            let pixels = super::overlay::bubble_sprite(
+                &frame,
+                cursor,
+                colors.neighbor(edge),
+                colors.me,
+                battle,
+            );
             overlay.hide_screen();
             overlay.show_bubble(x, y, pixels);
             debug!("showed your neighbor's screen in the bubble");
@@ -231,6 +255,8 @@ pub async fn run(
     let mut gun: Option<Weapon> = None;
     // The gun key's G, whose release the friend never sees either.
     let mut swallowed: Option<u32> = None;
+    // In battle with the neighbor I'm visiting: what I see over their screen.
+    let mut battle: Option<BattleView> = None;
 
     loop {
         let mut wanted = permit.borrow_and_update().clone();
@@ -342,17 +368,60 @@ pub async fn run(
                     if visiting == Some(from) {
                         info!(?reason, "back home");
                         visiting = None;
+                        battle = None;
                         release(&mut capture, guest).await;
                     }
-                    if reason == HomeReason::Flicked {
-                        info!("flicked out: you can visit again in {} s", FLICK_COOLDOWN.as_secs());
-                        cooldown = Some((from, tokio::time::Instant::now() + FLICK_COOLDOWN));
+                    let wait = match reason {
+                        HomeReason::Flicked => Some(FLICK_COOLDOWN),
+                        HomeReason::KnockedOut => Some(KNOCKOUT),
+                        _ => None,
+                    };
+                    if let Some(wait) = wait {
+                        info!(?reason, "you can visit again in {} s", wait.as_secs());
+                        cooldown = Some((from, tokio::time::Instant::now() + wait));
                         guest.flicked.send_replace(true);
                     }
                 }
-                Some((from, GuestEvent::Bubble { along, cursor, jpeg })) => {
+                Some((from, GuestEvent::Bubble { along, cursor, jpeg, owner })) => {
                     if visiting == Some(from) {
-                        guest.show_bubble(from, along, cursor, &jpeg, crossed).await;
+                        if let Some(view) = battle.as_mut() {
+                            view.owner = owner;
+                            view.owner_color = guest.colors.borrow().neighbor(from);
+                        }
+                        guest
+                            .show_bubble(from, along, cursor, &jpeg, crossed, battle.as_ref())
+                            .await;
+                    }
+                }
+                Some((from, GuestEvent::Health { owner, visitor })) => {
+                    if visiting == Some(from) {
+                        let view = battle.get_or_insert_with(|| {
+                            info!("battle: your neighbor has battle mode on too");
+                            BattleView {
+                                owner: None,
+                                owner_color: guest.colors.borrow().neighbor(from),
+                                owner_health: owner,
+                                my_health: visitor,
+                            }
+                        });
+                        view.owner_health = owner;
+                        view.my_health = visitor;
+                        debug!(owner, visitor, "health");
+                    }
+                }
+                Some((from, GuestEvent::Down { owner })) => {
+                    if visiting == Some(from) {
+                        if owner {
+                            info!("you knocked your neighbor's pointer out");
+                        } else {
+                            info!("your pointer was knocked out");
+                        }
+                    }
+                }
+                Some((_, GuestEvent::Gun)) => {
+                    if let Some(to) = visiting {
+                        gun = Weapon::next(gun);
+                        let _ = guest.out.send((to, Message::Gun { weapon: gun })).await;
                     }
                 }
                 Some((from, GuestEvent::Shot)) => {
@@ -362,6 +431,7 @@ pub async fn run(
                     }
                 }
                 Some((_, GuestEvent::Eject)) => {
+                    battle = None;
                     if let Some(to) = visiting.take() {
                         info!("eject key: coming home");
                         let _ = guest.out.send((to, Message::Leave)).await;
@@ -408,6 +478,7 @@ pub async fn run(
                     };
                     info!(%edge, "crossing to your neighbor");
                     visiting = Some(edge);
+                    battle = None;
                     guest.set_visiting(true);
                     crossed = along;
                     let _ = guest.out.send((edge, Message::Enter { along })).await;

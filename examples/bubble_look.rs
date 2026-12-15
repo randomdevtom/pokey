@@ -31,6 +31,7 @@ fn main() -> anyhow::Result<()> {
             g: 0x63,
             b: 0xdd,
         },
+        None,
     );
     std::fs::write(out, sprite)?;
     println!("frame {}x{}", frame.width, frame.height);

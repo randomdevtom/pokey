@@ -25,12 +25,17 @@ use crate::{app::Command, config::Edge};
 /// Hyprland's bind list and used to find the bind again), and the `pokey`
 /// subcommand they run.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const KEYS: [((&str, &str), &str, &str); 2] = [
+const KEYS: [((&str, &str), &str, &str); 3] = [
     (("CTRL ALT", "Q"), "Pokey: flick your visitor out", "flick"),
     (
         ("CTRL ALT", "S"),
         "Pokey: lend this window to your friend",
         "lend",
+    ),
+    (
+        ("CTRL ALT", "G"),
+        "Pokey: pull your gun (battle mode)",
+        "gun",
     ),
 ];
 
@@ -111,6 +116,9 @@ fn handle_line(
         "door open" => Command::SetDoor(true),
         "door close" => Command::SetDoor(false),
         "bring-back" => Command::ReturnLent,
+        "gun" => Command::Gun,
+        "trigger down" => Command::Trigger(true),
+        "trigger up" => Command::Trigger(false),
         "logs" => Command::FetchLogs,
         "show" => {
             let _ = open_window.send(());
@@ -182,6 +190,8 @@ pub fn install(
 }
 
 pub use platform::Guard;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::shell_quote;
 
 #[cfg(unix)]
 mod platform {
@@ -352,7 +362,7 @@ mod platform {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn shell_quote(text: &str) -> String {
+    pub(crate) fn shell_quote(text: &str) -> String {
         if text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
@@ -481,12 +491,18 @@ mod platform {
                         MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                         'Q' as u32,
                     ) != 0;
-                    // Lending is optional: Ctrl+Alt+S may be taken.
+                    // Lending and the gun are optional: their keys may be taken.
                     RegisterHotKey(
                         std::ptr::null_mut(),
                         2,
                         MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                         'S' as u32,
+                    );
+                    RegisterHotKey(
+                        std::ptr::null_mut(),
+                        3,
+                        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                        'G' as u32,
                     );
                     let _ = ready_tx.send(ok);
                     if !ok {
@@ -495,10 +511,10 @@ mod platform {
                     let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                         if msg.message == WM_HOTKEY {
-                            let command = if msg.wParam == 2 {
-                                Command::Lend(None)
-                            } else {
-                                Command::Flick
+                            let command = match msg.wParam {
+                                2 => Command::Lend(None),
+                                3 => Command::Gun,
+                                _ => Command::Flick,
                             };
                             debug!(?command, "hotkey pressed");
                             let _ = commands.send(command);

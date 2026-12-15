@@ -91,6 +91,15 @@ The connection is peer-to-peer and end-to-end encrypted.
 - Press `Ctrl+Alt+G` a third time to put the gun away.
 - The owner can turn **Allow effects** off in the Pokey window; then shots do nothing on their screen.
 
+### Battle mode
+
+- Turn on **Battle mode** in Settings. It counts with a neighbor who has it on too.
+- Pointers have 100 health. A pistol round takes 20, an AK round 10; a shot hits a pointer within 30 px.
+- Visiting, you shoot at the owner's real pointer: your view marks it with a red ring, and both health bars show at the top.
+- At home, press `Ctrl+Alt+G` to pull your own gun (pistol, AK, away): your left button fires it instead of clicking. Hyprland and Windows for now. The gun goes away by itself after two minutes without a shot.
+- At zero, a visitor's pointer goes home and can't come back for 5 seconds; the owner's drops to the bottom of the screen and can't shoot for 5 seconds. A skull marks the spot.
+- No flicking in battle: `Ctrl+Alt+Q` only brings you home.
+
 ### Flick out intruders
 
 - The owner of a computer can press `Ctrl+Alt+Q` to **flick** the visitor out at any time.

@@ -481,8 +481,15 @@ mod tests {
                 along: 0.25,
                 cursor: (0.5, 0.4),
                 jpeg: vec![0xff, 0xd8, 0xff, 0xd9],
+                owner: Some((0.1, 0.9)),
             },
             Message::BubbleAck,
+            Message::Status(Status { battle: true }),
+            Message::Health {
+                owner: 40,
+                visitor: 100,
+            },
+            Message::Down { owner: false },
         ];
         for m in &messages {
             write_message(&mut a, m).await.unwrap();

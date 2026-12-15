@@ -6,6 +6,7 @@ pub mod fx;
 pub mod guest;
 pub mod host;
 pub mod overlay;
+pub mod range;
 pub mod screen;
 
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -71,6 +71,11 @@ enum SpriteKind {
     Burst(u8),
     /// Where a pointer was knocked out, in battle.
     Skull,
+    /// My own gun at home, in battle, in place of my pointer.
+    MyGun,
+    /// Both health bars, at the top of my screen, while a visitor and I
+    /// battle.
+    Hud,
 }
 
 impl SpriteKind {
@@ -96,6 +101,8 @@ impl SpriteKind {
             j += 1;
         }
         all[after + 4 + BURSTS as usize] = SpriteKind::Skull;
+        all[after + 5 + BURSTS as usize] = SpriteKind::MyGun;
+        all[after + 6 + BURSTS as usize] = SpriteKind::Hud;
         all
     };
 
@@ -111,6 +118,8 @@ impl SpriteKind {
             SpriteKind::Hole(_) => (HOLE, HOLE),
             SpriteKind::Burst(_) => (BURST_W, BURST_H),
             SpriteKind::Skull => (SKULL, SKULL),
+            SpriteKind::MyGun => (GUN_W, GUN_H),
+            SpriteKind::Hud => (HUD_W, HUD_H),
         }
     }
 
@@ -127,6 +136,8 @@ impl SpriteKind {
             SpriteKind::Hole(_) => (HOLE as f64 / 2.0, HOLE as f64 / 2.0),
             SpriteKind::Burst(_) => (BURST_W as f64 / 2.0, BURST_H as f64 / 2.0),
             SpriteKind::Skull => (SKULL as f64 / 2.0, SKULL as f64 / 2.0),
+            SpriteKind::MyGun => GUN_MUZZLE,
+            SpriteKind::Hud => (HUD_W as f64 / 2.0, HUD_H as f64 / 2.0),
         }
     }
 }
@@ -302,6 +313,40 @@ impl Overlay {
         });
     }
 
+    /// Shows my own gun (a [`fx::gun`] picture) with its muzzle at `x`,`y`;
+    /// without `pixels` it only moves.
+    pub fn show_my_gun(&self, x: f64, y: f64, pixels: Option<Vec<u8>>) {
+        self.send(Command::Show {
+            sprite: SpriteKind::MyGun,
+            x: x - GUN_MUZZLE.0,
+            y: y - GUN_MUZZLE.1,
+            pixels: pixels.map(Arc::new),
+        });
+    }
+
+    pub fn hide_my_gun(&self) {
+        self.send(Command::Hide {
+            sprite: SpriteKind::MyGun,
+        });
+    }
+
+    /// Shows the health bars (a [`hud_sprite`]) centered at the top of
+    /// `screen`.
+    pub fn show_hud(&self, screen: crate::desktop::Rect, pixels: Vec<u8>) {
+        self.send(Command::Show {
+            sprite: SpriteKind::Hud,
+            x: screen.x + (screen.w - HUD_W as f64) / 2.0,
+            y: screen.y + 12.0,
+            pixels: Some(Arc::new(pixels)),
+        });
+    }
+
+    pub fn hide_hud(&self) {
+        self.send(Command::Hide {
+            sprite: SpriteKind::Hud,
+        });
+    }
+
     /// Shows a neighbor's whole screen (from [`screen_sprite`], `w`×`h`)
     /// with its top-left corner at `x`,`y`.
     pub fn show_screen(&self, x: f64, y: f64, w: i32, h: i32, pixels: Vec<u8>) {
@@ -433,8 +478,12 @@ pub const HOLES: u8 = 24;
 /// How many shots' bursts can play at once.
 pub const BURSTS: u8 = 4;
 /// Every sprite: screen, jolt, cursor, bubble, finger, gun, the holes, the
-/// bursts and the skull.
-const SPRITES: usize = 7 + HOLES as usize + BURSTS as usize;
+/// bursts, the skull, my own gun and the health bars.
+const SPRITES: usize = 9 + HOLES as usize + BURSTS as usize;
+
+/// The health bars at the top of the owner's screen in battle.
+pub const HUD_W: i32 = 520;
+pub const HUD_H: i32 = 40;
 
 const ARROW: [(f64, f64); 7] = [
     (1.5, 1.5),
@@ -655,45 +704,31 @@ fn battle_marks(
     view: &BattleView,
 ) {
     let (fx, fy, fw, fh) = frame;
-    let ink = Color { r: 20, g: 20, b: 26 };
-    let red = Color { r: 235, g: 45, b: 45 };
-    let mut paint = |x: i32, y: i32, color: Color, alpha: f64| {
-        if x < fx.max(0) || y < fy.max(0) || x >= (fx + fw).min(w) || y >= (fy + fh).min(h) {
-            return;
-        }
-        let i = ((y * w + x) * 4) as usize;
-        let a = alpha.clamp(0.0, 1.0);
-        for (c, v) in [color.b, color.g, color.r].into_iter().enumerate() {
-            pixels[i + c] = (v as f64 * a + pixels[i + c] as f64 * (1.0 - a)).round() as u8;
-        }
-        pixels[i + 3] = (255.0 * a + pixels[i + 3] as f64 * (1.0 - a)).round() as u8;
+    let red = Color {
+        r: 235,
+        g: 45,
+        b: 45,
     };
-    let mut bar = |x: i32, y: i32, bw: i32, bh: i32, health: u8, color: Color| {
-        for py in y - 2..y + bh + 2 {
-            for px in x - 2..x + bw + 2 {
-                paint(px, py, ink, 0.85);
-            }
-        }
-        let filled = (bw as f64 * f64::from(health.min(FULL_HEALTH)) / f64::from(FULL_HEALTH))
-            .round() as i32;
-        for py in y..y + bh {
-            for px in x..x + filled {
-                paint(px, py, color, 1.0);
-            }
-        }
+    let mut canvas = Paint {
+        pixels,
+        w,
+        clip: (fx.max(0), fy.max(0), (fx + fw).min(w), (fy + fh).min(h)),
     };
     // The bars at the top: mine left of the middle, theirs right.
     let (bw, bh) = ((fw / 4).clamp(60, 240), 12);
     let top = fy + 14;
     let mid = fx + fw / 2;
-    bar(mid - 12 - bw, top, bw, bh, view.my_health, me);
-    bar(mid + 12, top, bw, bh, view.owner_health, view.owner_color);
+    canvas.bar(mid - 12 - bw, top, bw, bh, view.my_health, me);
+    canvas.bar(mid + 12, top, bw, bh, view.owner_health, view.owner_color);
     // The ring on the owner's pointer.
     if let Some((ox, oy)) = view.owner
         && (0.0..=1.0).contains(&ox)
         && (0.0..=1.0).contains(&oy)
     {
-        let (cx, cy) = (fx as f64 + ox as f64 * fw as f64, fy as f64 + oy as f64 * fh as f64);
+        let (cx, cy) = (
+            fx as f64 + ox as f64 * fw as f64,
+            fy as f64 + oy as f64 * fh as f64,
+        );
         let (r, width) = (22.0, 3.0);
         for py in (cy - r - 12.0) as i32..=(cy + r + 12.0) as i32 {
             for px in (cx - r - 12.0) as i32..=(cx + r + 12.0) as i32 {
@@ -710,12 +745,82 @@ fn battle_marks(
                 };
                 let a = f64::max(ring, tick);
                 if a > 0.0 {
-                    paint(px, py, red, a);
+                    canvas.dot(px, py, red, a);
                 }
             }
         }
-        bar(cx as i32 - 30, (cy + r + 14.0) as i32, 60, 7, view.owner_health, view.owner_color);
+        canvas.bar(
+            cx as i32 - 30,
+            (cy + r + 14.0) as i32,
+            60,
+            7,
+            view.owner_health,
+            view.owner_color,
+        );
     }
+}
+
+/// Premultiplied BGRA pixels to paint on, `w` wide, only inside `clip`
+/// (left, top, right, bottom).
+struct Paint<'a> {
+    pixels: &'a mut [u8],
+    w: i32,
+    clip: (i32, i32, i32, i32),
+}
+
+impl Paint<'_> {
+    fn dot(&mut self, x: i32, y: i32, color: Color, alpha: f64) {
+        let (l, t, r, b) = self.clip;
+        if x < l || y < t || x >= r || y >= b {
+            return;
+        }
+        let i = ((y * self.w + x) * 4) as usize;
+        let a = alpha.clamp(0.0, 1.0);
+        let px = &mut self.pixels[i..i + 4];
+        for (c, v) in [color.b, color.g, color.r].into_iter().enumerate() {
+            px[c] = (v as f64 * a + px[c] as f64 * (1.0 - a)).round() as u8;
+        }
+        px[3] = (255.0 * a + px[3] as f64 * (1.0 - a)).round() as u8;
+    }
+
+    /// A health bar: `health` of [`FULL_HEALTH`] filled in `color`, on a
+    /// dark frame.
+    fn bar(&mut self, x: i32, y: i32, bw: i32, bh: i32, health: u8, color: Color) {
+        let ink = Color {
+            r: 20,
+            g: 20,
+            b: 26,
+        };
+        for py in y - 2..y + bh + 2 {
+            for px in x - 2..x + bw + 2 {
+                self.dot(px, py, ink, 0.85);
+            }
+        }
+        let filled = (bw as f64 * f64::from(health.min(FULL_HEALTH)) / f64::from(FULL_HEALTH))
+            .round() as i32;
+        for py in y..y + bh {
+            for px in x..x + filled {
+                self.dot(px, py, color, 1.0);
+            }
+        }
+    }
+}
+
+/// The health bars for the top of the owner's screen in battle,
+/// [`HUD_W`]×[`HUD_H`]: `left` (mine) and `right` (the visitor's), each a
+/// health and a color.
+pub fn hud_sprite(left: (u8, Color), right: (u8, Color)) -> Vec<u8> {
+    let mut pixels = vec![0u8; (HUD_W * HUD_H * 4) as usize];
+    let mut canvas = Paint {
+        pixels: &mut pixels,
+        w: HUD_W,
+        clip: (0, 0, HUD_W, HUD_H),
+    };
+    let (bw, bh) = (HUD_W / 2 - 24, 14);
+    let y = (HUD_H - bh) / 2;
+    canvas.bar(8, y, bw, bh, left.0, left.1);
+    canvas.bar(HUD_W - 8 - bw, y, bw, bh, right.0, right.1);
+    pixels
 }
 
 /// How much of pixel `px`,`py` is inside a `w`×`h` rectangle with corners
@@ -1029,6 +1134,8 @@ mod linux {
                     SpriteKind::Hole(_) => "pokey-hole",
                     SpriteKind::Burst(_) => "pokey-burst",
                     SpriteKind::Skull => "pokey-skull",
+                    SpriteKind::MyGun => "pokey-my-gun",
+                    SpriteKind::Hud => "pokey-health",
                 };
                 let layer = self.layer_shell.create_layer_surface(
                     qh,
@@ -1689,7 +1796,7 @@ mod tests {
             g: 255,
             b: 255,
         };
-        let pixels = screen_sprite(&frame, (2.0, 2.0), white, 8, 8);
+        let pixels = screen_sprite(&frame, (2.0, 2.0), white, 8, 8, None);
         assert_eq!(pixels.len(), 8 * 8 * 4);
         let at = |x: usize, y: usize| &pixels[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4];
         assert_eq!(at(0, 0), &[0, 0, 0, 255], "bar above");
@@ -1707,7 +1814,7 @@ mod tests {
         };
         let red = Color { r: 255, g: 0, b: 0 };
         assert_eq!(
-            screen_sprite(&frame, (0.5, 0.5), red, 3, 2).len(),
+            screen_sprite(&frame, (0.5, 0.5), red, 3, 2, None).len(),
             3 * 2 * 4
         );
     }
@@ -1763,7 +1870,7 @@ mod tests {
             rgb: [10u8, 200, 30].repeat(480 * 300),
         };
         let border = Color { r: 250, g: 0, b: 0 };
-        let pixels = bubble_sprite(&frame, (0.9, 0.9), border, Color::DEFAULT);
+        let pixels = bubble_sprite(&frame, (0.9, 0.9), border, Color::DEFAULT, None);
         assert_eq!(pixel(&pixels, BUBBLE_W, 0, 0)[3], 0, "rounded corner");
         let edge = pixel(&pixels, BUBBLE_W, BUBBLE_W / 2, 1);
         assert_eq!(edge, [0, 0, 250, 255], "border in the friend's color");

@@ -245,7 +245,10 @@ fn frame(
         ),
         jpeg,
         owner: target.owner.map(|(ox, oy)| {
-            (((ox - rect.x) / rect.w) as f32, ((oy - rect.y) / rect.h) as f32)
+            (
+                ((ox - rect.x) / rect.w) as f32,
+                ((oy - rect.y) / rect.h) as f32,
+            )
         }),
     }))
 }
@@ -326,6 +329,7 @@ mod tests {
             y,
             along: 0.5,
             full: false,
+            owner: None,
         }
     }
 

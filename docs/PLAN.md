@@ -33,14 +33,17 @@ No new features until these work.
 
 ## Pass 3: play (asked 2026-12-14; design calls made by Claude when asked to stop the questions)
 
-1. **Battle mode.** A switch in Settings; it counts with a neighbor only when both have it on
+1. **Battle mode** (built 2026-12-15, on the `battle` branch until Pass 1 is tried). A switch in Settings; it counts with a neighbor only when both have it on
    (in a party, the host's switch sets everyone's).
    - Pointers have health, 100 each. The owner's Pokey keeps score for both during a visit.
      A pistol round does 20, an AK round 10. A shot hits a pointer within 30 px.
    - The visitor shoots at the owner's real pointer, which their view marks.
    - The owner pulls a gun at home with `Ctrl+Alt+G` (pistol, AK, put away). While it's out
      the owner's screen is a range: clicks shoot instead of reaching apps, the cursor is the
-     gun. Linux and Windows first; macOS later.
+     gun. Linux and Windows first; macOS later. (Hyprland: Pokey binds the left button to
+     `pokey trigger down|up` while the gun is out; Windows: a low-level mouse hook that lets
+     injected clicks through. The gun goes away after 2 minutes without a shot, so the button
+     is never lost.)
    - A pointer at zero: the visitor's goes home and can't come back for 5 s; the owner's
      drops to the bottom of the screen and can't shoot for 5 s. A skull marks the spot.
      Health comes back full after that.
