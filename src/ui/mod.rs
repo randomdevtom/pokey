@@ -410,9 +410,9 @@ impl Ui {
                             .state
                             .friends
                             .iter()
-                            .any(|old| old.name == f.name && old.edge == f.edge)
+                            .any(|old| old.id == f.id)
                     })
-                    .map(|f| f.edge);
+                    .and_then(|f| f.edge);
                 let paired = matches!(
                     self.state.pairing,
                     Pairing::ShowingCode(_) | Pairing::Joining | Pairing::Contacting
@@ -609,7 +609,7 @@ impl Ui {
                 self.send(Command::MoveFriend { from, to });
             }
             Message::GetCode => self.send(Command::StartPairing {
-                edge: self.adding_seat().unwrap_or(Edge::Right),
+                edge: self.adding_seat(),
             }),
             Message::CodeChanged(code) => self.code = code,
             Message::Join => {
@@ -842,7 +842,7 @@ impl Ui {
         let selected = if self.adding_seat().is_some() {
             None
         } else {
-            self.selected_friend().map(|f| f.edge)
+            self.selected_friend().and_then(|f| f.edge)
         };
         let seat = |edge| match self.state.friend_on(edge) {
             None => street::Seat::Empty {
@@ -965,19 +965,19 @@ impl Ui {
             .state
             .friends
             .iter()
-            .filter(|f| matches!(f.edge, Edge::Top | Edge::Bottom))
+            .filter(|f| matches!(f.edge, Some(Edge::Top | Edge::Bottom)))
         {
             body = body.push(
                 button(
                     row![
                         dot(to_iced(friend.color), 12.0),
-                        text(format!("{} (sits {})", friend.name, side_name(friend.edge))).size(14),
+                        text(format!("{} (sits {})", friend.name, side_name(friend.edge.unwrap_or_default()))).size(14),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
                 )
                 .style(secondary_button)
-                .on_press(Message::SelectSeat(friend.edge)),
+                .on_press(Message::SelectSeat(friend.edge.unwrap_or_default())),
             );
         }
         if self.state.friends.is_empty() {
@@ -1227,19 +1227,25 @@ impl Ui {
     /// pairing form shows straight away, for the right side.
     fn adding_seat(&self) -> Option<Edge> {
         self.adding
-            .or(self.state.friends.is_empty().then_some(Edge::Right))
+            .or(self
+                .state
+                .friends
+                .iter()
+                .all(|f| f.edge.is_none())
+                .then_some(Edge::Right))
     }
 
     /// The neighbor whose details show: the one picked, else the first.
     fn selected_friend(&self) -> Option<&FriendState> {
         self.selected
             .and_then(|edge| self.state.friend_on(edge))
-            .or_else(|| self.state.friends.first())
+            .or_else(|| self.state.friends.iter().find(|f| f.edge.is_some()))
     }
 
     fn neighbor_section<'a>(&'a self, friend: &'a FriendState) -> Element<'a, Message> {
+        let seat = friend.edge.unwrap_or_default();
         let (status, color) = friend_status(friend);
-        let side = side_name(friend.edge);
+        let side = side_name(seat);
         let detail = if let Some(theirs) = friend.mismatch {
             if theirs < crate::protocol::PROTOCOL_VERSION {
                 format!(
@@ -1299,10 +1305,10 @@ impl Ui {
                 button(text(format!("Send {} a file…", friend.name)).size(13))
                     .padding([7, 12])
                     .style(secondary_button)
-                    .on_press(Message::PickFileFor(friend.edge)),
+                    .on_press(Message::PickFileFor(seat)),
             );
         }
-        let other = match friend.edge {
+        let other = match seat {
             Edge::Left => Edge::Right,
             _ => Edge::Left,
         };
@@ -1312,14 +1318,14 @@ impl Ui {
                     .padding([7, 12])
                     .style(secondary_button)
                     .on_press(Message::MoveFriend {
-                        from: friend.edge,
+                        from: seat,
                         to: other,
                     }),
             );
         }
         body = body.push(actions);
 
-        let edge = friend.edge;
+        let edge = seat;
         body = body.push(setting(
             toggler(friend.blocked)
                 .style(switch_style)
@@ -1329,7 +1335,7 @@ impl Ui {
             "Your door stays closed to them alone; their door on the street is boarded up.",
         ));
 
-        let forget: Element<'_, Message> = if self.confirm_forget == Some(friend.edge) {
+        let forget: Element<'_, Message> = if self.confirm_forget == Some(seat) {
             column![
                 text(format!(
                     "Forget {}? You'll need a new code to pair again.",
@@ -1359,7 +1365,7 @@ impl Ui {
             )
             .padding(0)
             .style(button::text)
-            .on_press(Message::Forget(friend.edge))
+            .on_press(Message::Forget(seat))
             .into()
         };
         body.push(forget).into()

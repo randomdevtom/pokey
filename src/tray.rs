@@ -47,10 +47,11 @@ impl PokeyTray {
         }
         for f in &state.friends {
             let side = match f.edge {
-                crate::config::Edge::Left => "left",
-                crate::config::Edge::Right => "right",
-                crate::config::Edge::Top => "top",
-                crate::config::Edge::Bottom => "bottom",
+                Some(crate::config::Edge::Left) => "left",
+                Some(crate::config::Edge::Right) => "right",
+                Some(crate::config::Edge::Top) => "top",
+                Some(crate::config::Edge::Bottom) => "bottom",
+                None => "friend",
             };
             lines.push(if !f.connected {
                 format!("{} ({side}): offline", f.name)

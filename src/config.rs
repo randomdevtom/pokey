@@ -180,19 +180,134 @@ pub struct Friend {
     pub id: EndpointId,
     pub name: String,
     pub color: Color,
-    /// The edge of my desktop that leads to this friend.
-    pub edge: Edge,
+    /// The edge of my desktop that leads to this friend, when they sit
+    /// next to me (outside a party). `None`: on my friends list only.
+    #[serde(default)]
+    pub edge: Option<Edge>,
     /// Kept out: my door stays closed to them alone.
     #[serde(default)]
     pub blocked: bool,
+}
+
+/// Someone in a party.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Member {
+    #[serde(with = "endpoint_id_string")]
+    pub id: EndpointId,
+    pub name: String,
+    pub color: Color,
+}
+
+/// The party I'm in: kept across restarts, so an update doesn't break it up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Party {
+    /// Whose party it is: they keep the list and the code.
+    #[serde(with = "endpoint_id_string")]
+    pub host: EndpointId,
+    /// The secret in the party's code.
+    pub token: u64,
+    /// The host's battle mode switch, which counts for everyone.
+    #[serde(default)]
+    pub battle: bool,
+    /// Everyone, the host too, in their order around the circle.
+    pub members: Vec<Member>,
+}
+
+impl Party {
+    /// My two neighbors around the circle, by the edge of my desktop that
+    /// leads to them: the one before me on my left, the one after on my
+    /// right. Two people sit side by side (the first on the left), not in a
+    /// circle of two.
+    pub fn seats(&self, me: EndpointId) -> Vec<(EndpointId, Edge)> {
+        let n = self.members.len();
+        let Some(i) = self.members.iter().position(|m| m.id == me) else {
+            return Vec::new();
+        };
+        if n < 2 {
+            return Vec::new();
+        }
+        if n == 2 {
+            let other = self.members[1 - i].id;
+            return vec![(other, if i == 0 { Edge::Right } else { Edge::Left })];
+        }
+        vec![
+            (self.members[(i + n - 1) % n].id, Edge::Left),
+            (self.members[(i + 1) % n].id, Edge::Right),
+        ]
+    }
+
+    /// The code anyone can join with: the host's id and the secret.
+    pub fn code(&self) -> String {
+        party_code(self.host, self.token)
+    }
+}
+
+/// A party code: the host's id and the secret, in letters and digits.
+pub fn party_code(host: EndpointId, token: u64) -> String {
+    let mut bytes = host.as_bytes().to_vec();
+    bytes.extend_from_slice(&token.to_be_bytes());
+    base32(&bytes)
+}
+
+/// Reads a party code back: the host and the secret.
+pub fn parse_party_code(code: &str) -> Result<(EndpointId, u64)> {
+    let clean: String = code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let bytes = unbase32(&clean).context("that isn't a party code")?;
+    if bytes.len() != 40 {
+        bail!("that isn't a party code (wrong length)");
+    }
+    let host: [u8; 32] = bytes[..32].try_into().expect("length checked");
+    let host = EndpointId::from_bytes(&host).context("that party code is damaged")?;
+    let token = u64::from_be_bytes(bytes[32..].try_into().expect("length checked"));
+    Ok((host, token))
+}
+
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+fn base32(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let (mut buffer, mut bits) = (0u32, 0);
+    for &b in bytes {
+        buffer = (buffer << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(BASE32[((buffer >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(BASE32[((buffer << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+fn unbase32(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let (mut buffer, mut bits) = (0u32, 0);
+    for c in text.bytes() {
+        let v = BASE32.iter().position(|&b| b == c)? as u32;
+        buffer = (buffer << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub me: Profile,
-    /// Paired friends: my neighbors in the row, one per edge.
+    /// Paired friends: my friends list; those with an edge sit next to me.
     pub friends: Vec<Friend>,
+    /// The party I'm in, if any.
+    pub party: Option<Party>,
     /// When set, the door keeps its last state across launches.
     pub keep_door_open: bool,
     /// The door state when Pokey last ran. Only used with `keep_door_open`.
@@ -219,16 +334,21 @@ impl Config {
 
     /// The friend behind that edge of my desktop.
     pub fn friend_on(&self, edge: Edge) -> Option<&Friend> {
-        self.friends.iter().find(|f| f.edge == edge)
+        self.friends.iter().find(|f| f.edge == Some(edge))
     }
 
     /// Seats a newly paired friend: they replace whoever sat behind the same
     /// edge, and an earlier pairing with them.
     pub fn set_friend(&mut self, friend: Friend) {
-        self.friends
-            .retain(|f| f.id != friend.id && f.edge != friend.edge);
+        self.friends.retain(|f| f.id != friend.id);
+        if friend.edge.is_some() {
+            for f in &mut self.friends {
+                if f.edge == friend.edge {
+                    f.edge = None;
+                }
+            }
+        }
         self.friends.push(friend);
-        self.friends.sort_by_key(|f| f.edge);
     }
 
     pub fn forget_friend(&mut self, id: EndpointId) {
@@ -443,7 +563,7 @@ mod tests {
             id: friend_id,
             name: "Alex".into(),
             color: "#00ff88".parse().unwrap(),
-            edge: Edge::Left,
+            edge: Some(Edge::Left),
             blocked: false,
         });
         store.save_config(&config).unwrap();
