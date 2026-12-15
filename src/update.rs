@@ -229,6 +229,7 @@ fn resign_app(exe: &Path) {
             .args(["unlock-keychain", "-p", password])
             .arg(&keychain)
             .output();
+        search_keychain(&keychain);
     }
     // A keychain prompt nobody answers must not hold the update up.
     let sign = |identity: &str| {
@@ -268,6 +269,33 @@ fn resign_app(exe: &Path) {
     if !sign("-") {
         tracing::warn!("could not sign {} again", app.display());
     }
+}
+
+/// codesign finds an identity only in a keychain on the user's search list,
+/// even when given `--keychain` ("no identity found"): puts Pokey's keychain
+/// on it, after the ones already there.
+#[cfg(target_os = "macos")]
+fn search_keychain(keychain: &Path) {
+    let Ok(out) = Command::new("security")
+        .args(["list-keychains", "-d", "user"])
+        .output()
+    else {
+        return;
+    };
+    let mut list: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().trim_matches('"').to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let ours = keychain.to_string_lossy().into_owned();
+    if list.contains(&ours) {
+        return;
+    }
+    list.push(ours);
+    let _ = Command::new("security")
+        .args(["list-keychains", "-d", "user", "-s"])
+        .args(&list)
+        .output();
 }
 
 #[cfg(windows)]

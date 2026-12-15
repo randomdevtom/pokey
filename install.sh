@@ -149,10 +149,26 @@ trust_identity() {
     return 1
 }
 
+# codesign finds an identity only in a keychain on the user's search list,
+# even when told the keychain with --keychain ("no identity found"). Puts
+# Pokey's keychain on it, after the ones already there.
+search_keychain() {
+    current="$(security list-keychains -d user 2>/dev/null | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+    printf '%s\n' "$current" | grep -qxF "$SIGN_KEYCHAIN" && return 0
+    set --
+    while IFS= read -r k; do
+        [ -n "$k" ] && set -- "$@" "$k"
+    done <<EOF
+$current
+EOF
+    security list-keychains -d user -s "$@" "$SIGN_KEYCHAIN" >/dev/null 2>&1
+}
+
 # Signs the app with that certificate, giving up after a minute rather than
 # hanging the install. By name first, then by its SHA-1 hash.
 sign_app() {
     security unlock-keychain -p "$(cat "$SIGN_PASS")" "$SIGN_KEYCHAIN" >/dev/null 2>&1 || return 1
+    search_keychain || true
     hash="$(security find-identity -p codesigning "$SIGN_KEYCHAIN" 2>/dev/null |
         awk -v name="\"$SIGN_NAME\"" 'index($0, name) { print $2; exit }')"
     for identity in "$SIGN_NAME" $hash; do
