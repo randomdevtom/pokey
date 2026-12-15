@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use super::fx::{BURST_H, BURST_W, GUN_H, GUN_MUZZLE, GUN_W, HOLE, JOLT_H, JOLT_W, SKULL};
+use super::fx::{BURST_H, BURST_W, GUN_H, GUN_HOTSPOT, GUN_W, HOLE, JOLT_H, JOLT_W, SKULL};
 use crate::{
     config::{Color, Edge},
     protocol::FULL_HEALTH,
@@ -135,11 +135,11 @@ impl SpriteKind {
             SpriteKind::Bubble => (BUBBLE_W as f64 / 2.0, BUBBLE_H as f64 / 2.0),
             SpriteKind::Finger => (FINGER as f64 / 2.0, FINGER as f64 / 2.0),
             SpriteKind::Jolt => (JOLT_W as f64 / 2.0, JOLT_H as f64 / 2.0),
-            SpriteKind::Gun => GUN_MUZZLE,
+            SpriteKind::Gun => GUN_HOTSPOT,
             SpriteKind::Hole(_) => (HOLE as f64 / 2.0, HOLE as f64 / 2.0),
             SpriteKind::Burst(_) => (BURST_W as f64 / 2.0, BURST_H as f64 / 2.0),
             SpriteKind::Skull => (SKULL as f64 / 2.0, SKULL as f64 / 2.0),
-            SpriteKind::MyGun => GUN_MUZZLE,
+            SpriteKind::MyGun => GUN_HOTSPOT,
             SpriteKind::Hud => (HUD_W as f64 / 2.0, HUD_H as f64 / 2.0),
         }
     }
@@ -237,8 +237,8 @@ impl Overlay {
     pub fn show_gun(&self, x: f64, y: f64, pixels: Option<Vec<u8>>) {
         self.send(Command::Show {
             sprite: SpriteKind::Gun,
-            x: x - GUN_MUZZLE.0,
-            y: y - GUN_MUZZLE.1,
+            x: x - GUN_HOTSPOT.0,
+            y: y - GUN_HOTSPOT.1,
             pixels: pixels.map(Arc::new),
         });
     }
@@ -324,8 +324,8 @@ impl Overlay {
     pub fn show_my_gun(&self, x: f64, y: f64, pixels: Option<Vec<u8>>) {
         self.send(Command::Show {
             sprite: SpriteKind::MyGun,
-            x: x - GUN_MUZZLE.0,
-            y: y - GUN_MUZZLE.1,
+            x: x - GUN_HOTSPOT.0,
+            y: y - GUN_HOTSPOT.1,
             pixels: pixels.map(Arc::new),
         });
     }
@@ -501,6 +501,11 @@ const ARROW: [(f64, f64); 7] = [
     (11.0, 17.0),
     (18.5, 17.0),
 ];
+
+/// The cursor sprite's size.
+pub fn cursor_size() -> (i32, i32) {
+    (SPRITE_W, SPRITE_H)
+}
 
 /// Renders the cursor sprite as premultiplied ARGB8888, little-endian.
 pub fn cursor_sprite(color: Color) -> Vec<u8> {

@@ -185,6 +185,9 @@ pub struct Host {
     my_trigger: Option<(Instant, u32)>,
     /// My last shot (or when the gun came out).
     my_gun_used: Instant,
+    /// My gun: where my pointer was, which way the gun points, and which way
+    /// it was drawn pointing.
+    my_aim: (f64, f64, f64, f64),
     /// When the visitor's gun and mine last fired: the shotgun and the
     /// sniper rifle need a moment between shots.
     visitor_fired: Instant,
@@ -251,6 +254,7 @@ impl Host {
             range: None,
             my_trigger: None,
             my_gun_used: Instant::now(),
+            my_aim: (0.0, 0.0, super::fx::AIM_LEFT, super::fx::AIM_LEFT),
             visitor_fired: Instant::now() - Duration::from_secs(5),
             my_fired: Instant::now() - Duration::from_secs(5),
             visitor_clicked: None,
@@ -302,6 +306,7 @@ impl Host {
         }
         self.visitor_fired = Instant::now();
         let (from, (x, y)) = (visit.from, visit.pos);
+        let (x, y) = self.effects.muzzle_at(x, y);
         let (x, y) = aim(weapon, round, x, y);
         let (x, y) = visit.bounds.clamp(x, y);
         if visit.battle {
@@ -472,7 +477,12 @@ impl Host {
         let me = self.settings.borrow().me;
         match (gun, self.desktop.cursor()) {
             (Some(weapon), Ok((x, y))) => {
-                overlay.show_my_gun(x, y, Some(super::fx::gun(weapon, me, 0.0, 0.0)))
+                self.my_aim = (x, y, self.my_aim.2, self.my_aim.2);
+                overlay.show_my_gun(
+                    x,
+                    y,
+                    Some(super::fx::gun(weapon, me, self.my_aim.2, 0.0, 0.0, false)),
+                )
             }
             _ => overlay.hide_my_gun(),
         }
@@ -524,7 +534,8 @@ impl Host {
         let Ok((x, y)) = self.desktop.cursor() else {
             return;
         };
-        let (x, y) = aim(weapon, round, x, y);
+        let (dx, dy) = super::fx::muzzle(weapon, self.my_aim.2);
+        let (x, y) = aim(weapon, round, x + dx, y + dy);
         let native = matches!(self.emulator, Emulator::Native { .. });
         if self.settings.borrow().effects
             && let Some(overlay) = &self.overlay
@@ -565,8 +576,19 @@ impl Host {
             info!("you didn't shoot for a while: gun away");
             return self.set_my_gun(None);
         }
-        if let (Some(overlay), Ok((x, y))) = (&self.overlay, self.desktop.cursor()) {
-            overlay.show_my_gun(x, y, None);
+        if let (Some(overlay), Ok((x, y)), Some(weapon)) =
+            (&self.overlay, self.desktop.cursor(), self.my_gun)
+        {
+            let (px, py, aim, drawn) = self.my_aim;
+            let aim = super::fx::turn(aim, x - px, y - py);
+            let redraw = super::effects::angle_between(aim, drawn) > super::effects::TURN_STEP;
+            let me = self.settings.borrow().me;
+            overlay.show_my_gun(
+                x,
+                y,
+                redraw.then(|| super::fx::gun(weapon, me, aim, 0.0, 0.0, false)),
+            );
+            self.my_aim = (x, y, aim, if redraw { aim } else { drawn });
         }
     }
 
@@ -1393,7 +1415,22 @@ async fn fade_skull(overlay: &Overlay, at: (f64, f64), time: Duration) {
 /// and spreads as it keeps firing.
 fn aim(weapon: Weapon, round: u32, x: f64, y: f64) -> (f64, f64) {
     match weapon {
-        Weapon::Pistol | Weapon::Shotgun | Weapon::Sniper => (x, y),
+        // A hand isn't steady: a few pixels off, never quite the same.
+        Weapon::Pistol | Weapon::Shotgun => {
+            let t = f64::from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos(),
+            ) / 1e6;
+            let r = (round as f64 * 7.13 + t).sin() * 43_758.545;
+            let (a, d) = (
+                r.fract() * std::f64::consts::TAU,
+                (r * 3.7).fract().abs() * 7.0,
+            );
+            (x + a.cos() * d, y + a.sin() * d)
+        }
+        Weapon::Sniper => (x, y),
         Weapon::Ak => {
             let wobble = ((f64::from(round) * 12.9898).sin() * 43_758.545).fract();
             let spread = (3.0 + f64::from(round) * 1.1).min(18.0);

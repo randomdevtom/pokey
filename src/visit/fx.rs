@@ -9,11 +9,16 @@ use crate::{config::Color, protocol::Weapon};
 
 use super::screen::Image;
 
-/// Size of the gun sprite: room for the AK, its kick and its climb.
-pub const GUN_W: i32 = 200;
-pub const GUN_H: i32 = 80;
-/// Where the muzzle sits in the gun sprite: the gun's hotspot.
-pub const GUN_MUZZLE: (f64, f64) = (20.0, 30.0);
+/// Size of the gun sprite: a pointer holding a gun, with room for the
+/// longest gun turned any way, its kick and its climb.
+pub const GUN_W: i32 = 400;
+pub const GUN_H: i32 = 400;
+/// Where the pointer is in the gun sprite: its middle.
+pub const GUN_HOTSPOT: (f64, f64) = (GUN_W as f64 / 2.0, GUN_H as f64 / 2.0);
+/// Where the pointer's hand holds the gun's grip, from the pointer's tip.
+const HAND: (f64, f64) = (11.0, 19.0);
+/// Which way a gun points at first: left, like the pictures.
+pub const AIM_LEFT: f64 = std::f64::consts::PI;
 
 /// Size of a bullet hole sprite.
 pub const HOLE: i32 = 112;
@@ -292,20 +297,54 @@ impl Dice {
     }
 }
 
-/// The visitor's gun, outlined in their color so it's clear whose it is,
-/// turned up by `angle` degrees (the kick and the climb) and pushed back by
-/// `back` pixels. The muzzle at rest is at [`GUN_MUZZLE`].
-pub fn gun(weapon: Weapon, color: Color, angle: f64, back: f64) -> Vec<u8> {
+/// The gun turns toward where the pointer goes: `aim` (radians, 0 right,
+/// [`AIM_LEFT`] left) eased toward the way it just moved by `dx`,`dy`.
+pub fn turn(aim: f64, dx: f64, dy: f64) -> f64 {
+    if dx.hypot(dy) < 2.0 {
+        return aim;
+    }
+    let target = dy.atan2(dx);
+    let diff = (target - aim + 3.0 * std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
+    (aim + diff * 0.35).rem_euclid(TAU)
+}
+
+/// The art's point `q` (relative to its grip), placed in the sprite for a
+/// gun aimed at `aim`, kicked up `kick` degrees and pushed back `back`.
+fn place(q: (f64, f64), aim: f64, kick: f64, back: f64) -> (f64, f64) {
+    let rotate = |(x, y): (f64, f64), a: f64| {
+        let (sin, cos) = a.sin_cos();
+        (x * cos - y * sin, x * sin + y * cos)
+    };
+    // Kick in the picture's own frame (clockwise raises its left muzzle).
+    let q = rotate((q.0 + back, q.1), kick.to_radians());
+    // Aimed right, the picture is flipped so the gun isn't upside down.
+    let q = if aim.cos() > 0.0 { (q.0, -q.1) } else { q };
+    let (x, y) = rotate(q, aim - AIM_LEFT);
+    (GUN_HOTSPOT.0 + HAND.0 + x, GUN_HOTSPOT.1 + HAND.1 + y)
+}
+
+/// Where a gun aimed at `aim` puts its round: its muzzle, from the pointer.
+pub fn muzzle(weapon: Weapon, aim: f64) -> (f64, f64) {
+    let picture = weapon.picture();
+    let q = (
+        picture.muzzle.0 - picture.pivot.0,
+        picture.muzzle.1 - picture.pivot.1,
+    );
+    let (x, y) = place(q, aim, 0.0, 0.0);
+    (x - GUN_HOTSPOT.0, y - GUN_HOTSPOT.1)
+}
+
+/// The gun sprite: `weapon` held at the pointer and aimed at `aim`, outlined
+/// in `color`, kicked up by `kick` degrees and pushed back by `back` pixels.
+/// With `arrow` the pointer itself is drawn too (a visitor's: mine is the
+/// real one). The pointer's tip is at [`GUN_HOTSPOT`].
+pub fn gun(weapon: Weapon, color: Color, aim: f64, kick: f64, back: f64, arrow: bool) -> Vec<u8> {
     let picture = weapon.picture();
     let (w, h) = (GUN_W, GUN_H);
-    // Where the picture's origin sits in the sprite, at rest.
-    let origin = (
-        GUN_MUZZLE.0 - picture.muzzle.0,
-        GUN_MUZZLE.1 - picture.muzzle.1,
-    );
-    let pivot = (origin.0 + picture.pivot.0, origin.1 + picture.pivot.1);
-    // Clockwise turns a left-pointing muzzle up.
-    let (sin, cos) = (angle.to_radians()).sin_cos();
+    let flip = aim.cos() > 0.0;
+    let (ksin, kcos) = kick.to_radians().sin_cos();
+    let (asin, acos) = (aim - AIM_LEFT).sin_cos();
+    let anchor = (GUN_HOTSPOT.0 + HAND.0, GUN_HOTSPOT.1 + HAND.1);
     let sample = |sx: f64, sy: f64| -> [f64; 4] {
         // Bilinear, straight RGBA.
         let (fx, fy) = (sx - 0.5, sy - 0.5);
@@ -331,15 +370,27 @@ pub fn gun(weapon: Weapon, color: Color, angle: f64, back: f64) -> Vec<u8> {
         }
         out
     };
+    // Only the square the gun can reach is worth sampling.
+    let reach = f64::from(picture.w.max(picture.h)) + 40.0;
+    let (x0, x1) = (
+        ((anchor.0 - reach).floor() as i32).max(0),
+        ((anchor.0 + reach).ceil() as i32).min(w),
+    );
+    let (y0, y1) = (
+        ((anchor.1 - reach).floor() as i32).max(0),
+        ((anchor.1 + reach).ceil() as i32).min(h),
+    );
     // The gun itself, premultiplied, in sprite space.
     let mut body = vec![[0.0f64; 4]; (w * h) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            // Undo the push back and the turn about the pivot.
-            let (px, py) = (x as f64 + 0.5 - back, y as f64 + 0.5);
-            let (rx, ry) = (px - pivot.0, py - pivot.1);
-            let (ux, uy) = (rx * cos + ry * sin, -rx * sin + ry * cos);
-            body[(y * w + x) as usize] = sample(ux + pivot.0 - origin.0, uy + pivot.1 - origin.1);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            // Undo the aim, the flip, the kick and the push back.
+            let (rx, ry) = (x as f64 + 0.5 - anchor.0, y as f64 + 0.5 - anchor.1);
+            let (ux, uy) = (rx * acos + ry * asin, -rx * asin + ry * acos);
+            let uy = if flip { -uy } else { uy };
+            let (vx, vy) = (ux * kcos + uy * ksin, -ux * ksin + uy * kcos);
+            let (qx, qy) = (vx - back, vy);
+            body[(y * w + x) as usize] = sample(qx + picture.pivot.0, qy + picture.pivot.1);
         }
     }
     let alpha = |x: i32, y: i32| -> f64 {
@@ -372,6 +423,29 @@ pub fn gun(weapon: Weapon, color: Color, angle: f64, back: f64) -> Vec<u8> {
                 byte(p[0] + ring[0] * under),
                 byte((a + under) * 255.0),
             ]);
+        }
+    }
+    if arrow {
+        // The pointer, on top, its tip at the hotspot.
+        let sprite = super::overlay::cursor_sprite(color);
+        let (sw, sh) = super::overlay::cursor_size();
+        let (ox, oy) = (GUN_HOTSPOT.0 as i32 - 1, GUN_HOTSPOT.1 as i32 - 1);
+        for sy in 0..sh {
+            for sx in 0..sw {
+                let (x, y) = (ox + sx, oy + sy);
+                if x < 0 || y < 0 || x >= w || y >= h {
+                    continue;
+                }
+                let s = ((sy * sw + sx) * 4) as usize;
+                let d = ((y * w + x) * 4) as usize;
+                let a = f32::from(sprite[s + 3]) / 255.0;
+                for c in 0..4 {
+                    pixels[d + c] = (f32::from(sprite[s + c])
+                        + f32::from(pixels[d + c]) * (1.0 - a))
+                        .round()
+                        .min(255.0) as u8;
+                }
+            }
         }
     }
     pixels
@@ -741,11 +815,11 @@ mod tests {
     fn sprites_have_their_sizes() {
         for weapon in Weapon::ALL {
             assert_eq!(
-                gun(weapon, RED, 0.0, 0.0).len(),
+                gun(weapon, RED, AIM_LEFT, 0.0, 0.0, true).len(),
                 (GUN_W * GUN_H * 4) as usize
             );
             assert_eq!(
-                gun(weapon, RED, 26.0, 12.0).len(),
+                gun(weapon, RED, 0.3, 26.0, 12.0, false).len(),
                 (GUN_W * GUN_H * 4) as usize
             );
             assert_eq!(
@@ -758,18 +832,42 @@ mod tests {
     }
 
     #[test]
-    fn the_muzzle_is_at_the_hotspot() {
+    fn the_muzzle_is_where_the_round_goes() {
         for weapon in Weapon::ALL {
-            let pixels = gun(weapon, RED, 0.0, 0.0);
-            let (x, y) = (GUN_MUZZLE.0 as i32 + 1, GUN_MUZZLE.1 as i32);
-            assert!(pixels[((y * GUN_W + x) * 4 + 3) as usize] > 0, "{weapon:?}");
+            for aim in [AIM_LEFT, 0.0, 1.2, -2.0] {
+                let pixels = gun(weapon, RED, aim, 0.0, 0.0, false);
+                let (dx, dy) = muzzle(weapon, aim);
+                let (x, y) = (
+                    (GUN_HOTSPOT.0 + dx).round() as i32,
+                    (GUN_HOTSPOT.1 + dy).round() as i32,
+                );
+                let near = (-3..=3).any(|oy| {
+                    (-3..=3).any(|ox| pixels[(((y + oy) * GUN_W + x + ox) * 4 + 3) as usize] > 0)
+                });
+                assert!(near, "{weapon:?} aimed at {aim}");
+            }
         }
     }
 
     #[test]
+    fn the_gun_turns_toward_where_the_pointer_goes() {
+        let mut aim = AIM_LEFT;
+        for _ in 0..30 {
+            aim = turn(aim, 0.0, -10.0);
+        }
+        // Up is -π/2, the same as 3π/2.
+        assert!((aim - 1.5 * std::f64::consts::PI).abs() < 0.05, "{aim}");
+        // Standing still changes nothing.
+        assert_eq!(turn(aim, 0.5, 0.5), aim);
+        // Aimed right, the muzzle is right of the pointer.
+        assert!(muzzle(Weapon::Ak, 0.0).0 > 40.0);
+        assert!(muzzle(Weapon::Ak, AIM_LEFT).0 < -40.0);
+    }
+
+    #[test]
     fn the_kick_turns_the_muzzle_up() {
-        let rest = gun(Weapon::Pistol, RED, 0.0, 0.0);
-        let kicked = gun(Weapon::Pistol, RED, 26.0, 12.0);
+        let rest = gun(Weapon::Pistol, RED, AIM_LEFT, 0.0, 0.0, false);
+        let kicked = gun(Weapon::Pistol, RED, AIM_LEFT, 26.0, 12.0, false);
         let top = |pixels: &[u8]| {
             (0..GUN_H)
                 .find(|y| (0..GUN_W).any(|x| pixels[((y * GUN_W + x) * 4 + 3) as usize] > 0))

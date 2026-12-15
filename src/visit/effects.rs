@@ -37,6 +37,9 @@ struct GunLook {
     /// How far the AK has climbed while firing, in degrees.
     climb: f64,
     shown: bool,
+    /// Which way it points (radians), and which way it was drawn pointing.
+    aim: f64,
+    drawn: f64,
 }
 
 /// A request to shake the screen around a hit.
@@ -78,22 +81,51 @@ impl Default for Effects {
 impl Effects {
     /// Shows the visitor's gun with its muzzle at `x`,`y`.
     pub fn show_gun(&self, overlay: &Overlay, x: f64, y: f64, weapon: Weapon, color: Color) {
+        let aim = self
+            .gun
+            .lock()
+            .unwrap()
+            .map_or(fx::AIM_LEFT, |look| look.aim);
         *self.gun.lock().unwrap() = Some(GunLook {
             weapon,
             color,
             pos: (x, y),
             climb: 0.0,
             shown: true,
+            aim,
+            drawn: aim,
         });
         self.kick.fetch_add(1, Ordering::SeqCst);
-        overlay.show_gun(x, y, Some(fx::gun(weapon, color, 0.0, 0.0)));
+        overlay.show_gun(x, y, Some(fx::gun(weapon, color, aim, 0.0, 0.0, true)));
     }
 
+    /// The gun follows the pointer and turns toward where it goes.
     pub fn move_gun(&self, overlay: &Overlay, x: f64, y: f64) {
+        let mut redraw = None;
         if let Some(look) = self.gun.lock().unwrap().as_mut() {
+            look.aim = fx::turn(look.aim, x - look.pos.0, y - look.pos.1);
             look.pos = (x, y);
+            if angle_between(look.aim, look.drawn) > TURN_STEP && look.climb == 0.0 {
+                look.drawn = look.aim;
+                redraw = Some((look.weapon, look.color, look.aim));
+            }
         }
-        overlay.show_gun(x, y, None);
+        overlay.show_gun(
+            x,
+            y,
+            redraw.map(|(weapon, color, aim)| fx::gun(weapon, color, aim, 0.0, 0.0, true)),
+        );
+    }
+
+    /// Where a shot from the visitor's gun at `x`,`y` lands: at its muzzle.
+    pub fn muzzle_at(&self, x: f64, y: f64) -> (f64, f64) {
+        match *self.gun.lock().unwrap() {
+            Some(look) if look.shown => {
+                let (dx, dy) = fx::muzzle(look.weapon, look.aim);
+                (x + dx, y + dy)
+            }
+            _ => (x, y),
+        }
     }
 
     pub fn hide_gun(&self, overlay: &Overlay) {
@@ -119,7 +151,7 @@ impl Effects {
             overlay.show_gun(
                 look.pos.0,
                 look.pos.1,
-                Some(fx::gun(look.weapon, look.color, 0.0, 0.0)),
+                Some(fx::gun(look.weapon, look.color, look.aim, 0.0, 0.0, true)),
             );
         }
     }
@@ -217,7 +249,14 @@ impl Effects {
                 overlay.show_gun(
                     look.pos.0,
                     look.pos.1,
-                    Some(fx::gun(look.weapon, look.color, angle + look.climb, back)),
+                    Some(fx::gun(
+                        look.weapon,
+                        look.color,
+                        look.aim,
+                        angle + look.climb,
+                        back,
+                        true,
+                    )),
                 );
                 tokio::time::sleep(frame).await;
             }
@@ -359,4 +398,13 @@ pub fn pellets(weapon: Weapon, x: f64, y: f64) -> Vec<(f64, f64)> {
             (x + angle.cos() * reach, y + angle.sin() * reach)
         })
         .collect()
+}
+
+/// How far the gun turns before it's drawn again.
+pub const TURN_STEP: f64 = 0.06;
+
+/// The smaller angle between two directions, in radians.
+pub fn angle_between(a: f64, b: f64) -> f64 {
+    let d = (a - b).rem_euclid(std::f64::consts::TAU);
+    d.min(std::f64::consts::TAU - d)
 }

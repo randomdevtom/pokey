@@ -17,10 +17,11 @@ fn main() -> anyhow::Result<()> {
         b: 0x4d,
     };
     let guns = [
-        fx::gun(Weapon::Pistol, red, 0.0, 0.0),
-        fx::gun(Weapon::Pistol, red, 26.0, 12.0),
-        fx::gun(Weapon::Ak, red, 0.0, 0.0),
-        fx::gun(Weapon::Ak, red, 14.0, 9.0),
+        fx::gun(Weapon::Pistol, red, fx::AIM_LEFT, 0.0, 0.0, true),
+        fx::gun(Weapon::Pistol, red, fx::AIM_LEFT, 26.0, 12.0, true),
+        fx::gun(Weapon::Ak, red, -0.6, 0.0, 0.0, true),
+        fx::gun(Weapon::Shotgun, red, 0.0, 0.0, 0.0, true),
+        fx::gun(Weapon::Sniper, red, 1.9, 0.0, 0.0, true),
     ];
     let holes = [
         fx::hole(1, 1.0, 1.0),

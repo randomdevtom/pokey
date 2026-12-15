@@ -88,9 +88,10 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 ### Pull a gun
 
-- While you visit, press `Ctrl+Alt+G` and your cursor becomes a pistol. Clicks shoot instead of clicking: the gun kicks, a muzzle flash and shockwave, sparks, debris, smoke and a spent casing fly, the whole screen shakes, a cracked-glass hole stays in your friend's screen, and both computers go bang. Holes fade after 10 seconds.
+- While you visit, press `Ctrl+Alt+G` and your pointer pulls a pistol. The gun turns toward wherever you move, and rounds land at its muzzle, a few pixels off each time. Clicks shoot instead of clicking: the gun kicks, a muzzle flash and shockwave, sparks, debris, smoke and a spent casing fly, the whole screen shakes, a cracked-glass hole stays in your friend's screen, and both computers go bang. Holes fade after 10 seconds.
 - Press `Ctrl+Alt+G` again for an AK-47: it fires ten rounds a second while you hold the button, climbing and spreading as it goes (30 to a magazine: let go and pull again).
-- Press `Ctrl+Alt+G` a third time to put the gun away.
+- Again for a pump shotgun (six pellets, spread wide), again for a sniper rifle (one heavy round, then a second to work the bolt), then once more to put the gun away.
+- The **Gun shop** in Settings picks which guns `Ctrl+Alt+G` goes through.
 - The owner can turn **Allow effects** off in the Pokey window; then shots do nothing on their screen.
 
 ### Battle mode
