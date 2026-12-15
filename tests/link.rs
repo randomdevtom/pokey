@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use pokey::{
-    app::{self, AppState, Command, GuestKind, Visiting},
+    app::{self, AppState, Command, FileTo, GuestKind, Visiting},
     config::{Color, Config, Edge, Friend, Profile, Store},
     files::Outcome,
     link::{self, Doorman, FriendTarget, LinkEvent, Local, bind_local_endpoint},
-    protocol::{ALPN, HomeReason, Input, Message},
+    protocol::{ALPN, HomeReason, Input, Message, Peer},
     visit::guest::GuestEvent,
 };
 use tokio::sync::{mpsc, watch};
@@ -140,10 +140,19 @@ async fn friends_connect_and_share_changes() {
     );
 
     // Visit messages go through as they are.
-    a_out.send(Message::Enter { along: 0.5 }).await.unwrap();
+    a_out
+        .send(Message::Enter {
+            along: 0.5,
+            side: Edge::Left,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         next(&mut b_events).await,
-        LinkEvent::Visit(Message::Enter { along: 0.5 })
+        LinkEvent::Visit(Message::Enter {
+            along: 0.5,
+            side: Edge::Left
+        })
     );
 }
 
@@ -186,6 +195,7 @@ fn paired_store(dir: &std::path::Path, me: &str, friend: &Endpoint, config: Conf
                 name: "someone".into(),
                 color: Color::DEFAULT,
                 edge: Some(Edge::Right),
+                place: 0,
                 blocked: false,
             }],
             ..config
@@ -268,12 +278,6 @@ async fn apps_see_each_others_door_and_remember_it_when_asked() {
             to: Edge::Left,
         })
         .unwrap();
-    wait_for(&mut b_state, "B to get the mirrored edge", |s| {
-        s.friends
-            .first()
-            .is_some_and(|f| f.edge == Some(Edge::Right))
-    })
-    .await;
     wait_for(&mut a_state, "A to see B moved", |s| {
         s.friends
             .first()
@@ -322,11 +326,14 @@ fn row_store(dir: &std::path::Path, me: &str, neighbors: &[(&Endpoint, Edge)]) -
             me: profile(me),
             friends: neighbors
                 .iter()
-                .map(|(endpoint, edge)| Friend {
+                .enumerate()
+                .map(|(i, (endpoint, edge))| Friend {
                     id: endpoint.id(),
                     name: "someone".into(),
                     color: Color::DEFAULT,
                     edge: Some(*edge),
+                    // Further out than everyone before them on that side.
+                    place: neighbors[..i].iter().filter(|(_, e)| e == edge).count() as u32,
                     blocked: false,
                 })
                 .collect(),
@@ -408,14 +415,16 @@ struct RowApp {
     state: watch::Receiver<AppState>,
 }
 
-/// Three apps in a row, A | B | C, all doors open. A's visits are driven by
-/// the test.
+/// Three apps in a row, A | B | C, all doors open: A's street has B next
+/// door on the right and C past B. A's visits are driven by the test, which
+/// gets B's and C's peers too.
 async fn three_in_a_row(
     dir: &std::path::Path,
 ) -> (
     [RowApp; 3],
-    mpsc::Sender<(Edge, Message)>,
-    mpsc::Receiver<(Edge, GuestEvent)>,
+    mpsc::Sender<(Peer, Message)>,
+    mpsc::Receiver<(Peer, GuestEvent)>,
+    [Peer; 2],
 ) {
     let dirs: Vec<_> = ["a", "b", "c"].iter().map(|n| dir.join(n)).collect();
     let mut endpoints = Vec::new();
@@ -427,10 +436,11 @@ async fn three_in_a_row(
         );
     }
     let [(a, a_addr), (b, b_addr), (c, c_addr)] = <[_; 3]>::try_from(endpoints).unwrap();
+    let peers = [Peer::of(&b.id()), Peer::of(&c.id())];
     let stores = [
-        row_store(&dirs[0], "A", &[(&b, Edge::Right)]),
+        row_store(&dirs[0], "A", &[(&b, Edge::Right), (&c, Edge::Right)]),
         row_store(&dirs[1], "B", &[(&a, Edge::Left), (&c, Edge::Right)]),
-        row_store(&dirs[2], "C", &[(&b, Edge::Left)]),
+        row_store(&dirs[2], "C", &[(&b, Edge::Left), (&a, Edge::Left)]),
     ];
     let addrs = vec![a_addr, b_addr, c_addr];
     let (to_friends_tx, to_friends) = mpsc::channel(64);
@@ -460,44 +470,49 @@ async fn three_in_a_row(
         apps.push(RowApp { command, state });
     }
     let mut apps = <[RowApp; 3]>::try_from(apps).ok().unwrap();
-    wait_for(&mut apps[1].state, "B to see both doors open", |s| {
-        s.friends.len() == 2 && s.friends.iter().all(|f| f.connected && f.door_open)
-    })
-    .await;
-    wait_for(&mut apps[0].state, "A to see B's door open", |s| {
-        s.friends
-            .first()
-            .is_some_and(|f| f.connected && f.door_open)
-    })
-    .await;
-    (apps, to_friends_tx, from_friends_rx)
+    for (app, what) in apps.iter_mut().zip(["A", "B", "C"]) {
+        wait_for(
+            &mut app.state,
+            &format!("{what} to see both doors open"),
+            |s| s.friends.len() == 2 && s.friends.iter().all(|f| f.connected && f.door_open),
+        )
+        .await;
+    }
+    (apps, to_friends_tx, from_friends_rx, peers)
 }
 
-async fn next_home(events: &mut mpsc::Receiver<(Edge, GuestEvent)>) -> HomeReason {
+async fn next_home(events: &mut mpsc::Receiver<(Peer, GuestEvent)>, from: Peer) -> HomeReason {
     loop {
         match tokio::time::timeout(TIMEOUT, events.recv())
             .await
             .expect("sent home in time")
         {
-            Some((Edge::Right, GuestEvent::Home(reason))) => return reason,
+            Some((peer, GuestEvent::Home(reason))) if peer == from => return reason,
             Some(_) => {}
             None => panic!("guest events closed"),
         }
     }
 }
 
-fn walk(dx: f64) -> (Edge, Message) {
-    (Edge::Right, Message::Input(Input::Motion { dx, dy: 0.0 }))
+fn walk(to: Peer, dx: f64) -> (Peer, Message) {
+    (to, Message::Input(Input::Motion { dx, dy: 0.0 }))
 }
 
 #[tokio::test]
-async fn a_cursor_walks_down_the_row_and_back() {
+async fn a_cursor_walks_down_my_street_and_back() {
     let dir = tempfile::tempdir().unwrap();
-    let ([_a, mut b, mut c], to_friends, mut from_friends) = three_in_a_row(dir.path()).await;
+    let ([_a, mut b, mut c], to_friends, mut from_friends, [to_b, to_c]) =
+        three_in_a_row(dir.path()).await;
 
-    // A crosses onto B's screen…
+    // A crosses onto B's screen, coming in at B's left…
     to_friends
-        .send((Edge::Right, Message::Enter { along: 0.5 }))
+        .send((
+            to_b,
+            Message::Enter {
+                along: 0.5,
+                side: Edge::Left,
+            },
+        ))
         .await
         .unwrap();
     wait_for(&mut b.state, "A on B's screen", |s| s.visitor_here).await;
@@ -506,51 +521,80 @@ async fn a_cursor_walks_down_the_row_and_back() {
         s.friends.iter().any(|f| f.guest.is_some())
     })
     .await;
-    // …and walks straight through to C's.
-    to_friends.send(walk(5000.0)).await.unwrap();
+    // …and walks out B's far side: B tells A to walk on.
+    to_friends.send(walk(to_b, 5000.0)).await.unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if let Some((peer, GuestEvent::Onward { .. })) = from_friends.recv().await
+                && peer == to_b
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("B says walk on");
+    // A's Pokey goes on to C, the next on its street.
+    to_friends.send((to_b, Message::Leave)).await.unwrap();
+    to_friends
+        .send((
+            to_c,
+            Message::Enter {
+                along: 0.5,
+                side: Edge::Left,
+            },
+        ))
+        .await
+        .unwrap();
     wait_for(&mut c.state, "A on C's screen", |s| s.visitor_here).await;
     wait_for(&mut b.state, "A gone from B's screen", |s| !s.visitor_here).await;
 
-    // C's bubble reaches A through B.
+    // C's bubble comes straight to A.
     let bubble = tokio::time::timeout(TIMEOUT, async {
         loop {
-            if let Some((edge, GuestEvent::Bubble { .. })) = from_friends.recv().await {
-                return edge;
+            if let Some((peer, GuestEvent::Bubble { .. })) = from_friends.recv().await {
+                return peer;
             }
         }
     })
     .await
     .expect("a bubble from C");
-    assert_eq!(bubble, Edge::Right);
+    assert_eq!(bubble, to_c);
 
-    // Back onto B's screen, then home.
-    to_friends.send(walk(-5000.0)).await.unwrap();
-    wait_for(&mut b.state, "A back on B's screen", |s| s.visitor_here).await;
+    // Back out C's left side: home (A's Pokey decides where next).
+    to_friends.send(walk(to_c, -5000.0)).await.unwrap();
+    assert_eq!(
+        next_home(&mut from_friends, to_c).await,
+        HomeReason::CrossedBack
+    );
     wait_for(&mut c.state, "A gone from C's screen", |s| !s.visitor_here).await;
-    to_friends.send(walk(-5000.0)).await.unwrap();
-    assert_eq!(next_home(&mut from_friends).await, HomeReason::CrossedBack);
-    wait_for(&mut b.state, "A gone from B's screen", |s| !s.visitor_here).await;
 }
 
 #[tokio::test]
-async fn flicked_two_screens_away_lands_home() {
+async fn a_door_far_down_the_street_takes_me_straight_in() {
     let dir = tempfile::tempdir().unwrap();
-    let ([_a, mut b, mut c], to_friends, mut from_friends) = three_in_a_row(dir.path()).await;
+    let ([_a, b, mut c], to_friends, mut from_friends, [_, to_c]) =
+        three_in_a_row(dir.path()).await;
+    // Straight to C, past B.
     to_friends
-        .send((Edge::Right, Message::Enter { along: 0.5 }))
+        .send((
+            to_c,
+            Message::Enter {
+                along: 0.5,
+                side: Edge::Left,
+            },
+        ))
         .await
         .unwrap();
-    wait_for(&mut b.state, "A on B's screen", |s| s.visitor_here).await;
-    to_friends.send(walk(5000.0)).await.unwrap();
     wait_for(&mut c.state, "A on C's screen", |s| s.visitor_here).await;
+    assert!(!b.state.borrow().visitor_here, "A doesn't pass through B");
 
     c.command.send(Command::Flick).unwrap();
-    assert_eq!(next_home(&mut from_friends).await, HomeReason::Flicked);
-    wait_for(&mut c.state, "A gone from C's screen", |s| !s.visitor_here).await;
-    assert!(
-        !b.state.borrow().visitor_here,
-        "A doesn't land on B's screen"
+    assert_eq!(
+        next_home(&mut from_friends, to_c).await,
+        HomeReason::Flicked
     );
+    wait_for(&mut c.state, "A gone from C's screen", |s| !s.visitor_here).await;
 }
 
 /// A | B | C, doors open, keeping borrowed windows unseen; each saves
@@ -764,7 +808,7 @@ async fn a_file_is_passed_down_the_row_and_comes_back_when_refused() {
     a.command
         .send(Command::SendFile {
             path: path.clone(),
-            to: Some(Edge::Right),
+            to: Some(FileTo::Side(Edge::Right)),
         })
         .unwrap();
     wait_for(&mut b.state, "B to get the offer", |s| {
@@ -789,7 +833,9 @@ async fn a_file_is_passed_down_the_row_and_comes_back_when_refused() {
     assert_eq!(offer.via.as_deref(), Some("B"));
     c.command.send(Command::DeclineFile(offer.id)).unwrap();
     wait_for(&mut b.state, "the offer back at B", |s| {
-        s.files.offers.len() == 1 && s.files.offers[0].declined_by == Some(Edge::Right)
+        s.files.offers.len() == 1
+            && s.files.offers[0].declined_by.is_some()
+            && s.files.offers[0].declined_by == s.friend_on(Edge::Right).map(|f| f.peer)
     })
     .await;
 
@@ -838,7 +884,7 @@ async fn a_file_offer_from_a_neighbor_who_leaves_goes_away() {
     a.command
         .send(Command::SendFile {
             path,
-            to: Some(Edge::Right),
+            to: Some(FileTo::Side(Edge::Right)),
         })
         .unwrap();
     wait_for(&mut b.state, "B to get the offer", |s| {
@@ -881,7 +927,7 @@ async fn a_blocked_neighbor_is_kept_out_but_the_other_is_not() {
     a.command
         .send(Command::SendFile {
             path,
-            to: Some(Edge::Right),
+            to: Some(FileTo::Side(Edge::Right)),
         })
         .unwrap();
     wait_for(&mut a.state, "A's offer declined", |s| {
@@ -926,7 +972,7 @@ async fn an_empty_file_makes_it_through_the_row() {
     a.command
         .send(Command::SendFile {
             path,
-            to: Some(Edge::Right),
+            to: Some(FileTo::Side(Edge::Right)),
         })
         .unwrap();
     wait_for(&mut b.state, "B to get the offer", |s| {

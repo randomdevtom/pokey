@@ -71,9 +71,6 @@ pub async fn host(
         &offer(me, my_id, friend_edge.map(Edge::mirror), seated),
     )
     .await?;
-    if let Some(edge) = friend_edge {
-        check_seats(edge, seated, &theirs, my_id)?;
-    }
     friend_from(theirs, my_id, friend_edge)
 }
 
@@ -96,10 +93,8 @@ pub async fn join(
         .context("pairing failed (wrong code?)")?;
     let theirs = exchange(wormhole, &offer(me, my_id, None, seated)).await?;
     // No edge from the host: friends list only.
-    let edge = theirs.edge;
-    if let Some(edge) = edge {
-        check_seats(edge, seated, &theirs, my_id)?;
-    }
+    // The street has room for everyone: they go next door on that side.
+    let edge = theirs.edge.map(crate::config::street_side);
     friend_from(theirs, my_id, edge)
 }
 
@@ -170,37 +165,6 @@ fn offer(me: &Profile, my_id: EndpointId, edge: Option<Edge>, seated: &[Seated])
     }
 }
 
-/// Both sides run this on the same facts and reach the same answer, so
-/// either both save the pairing or neither does: the friend would sit at
-/// `edge` on my side and I at its mirror on theirs, and neither seat may
-/// hold someone else.
-fn check_seats(edge: Edge, seated: &[Seated], theirs: &Offer, my_id: EndpointId) -> Result<()> {
-    let their_id = theirs.endpoint_id.as_str();
-    if let Some(taken) = seated
-        .iter()
-        .find(|s| s.edge == edge && s.id.to_string() != their_id)
-    {
-        bail!(
-            "{} would sit on your {edge} side, where {} already is. Move {} to your other side or forget them first, then pair again.",
-            theirs.name,
-            taken.name,
-            taken.name
-        );
-    }
-    let their_seat = edge.mirror();
-    let mine = my_id.to_string();
-    if let Some(list) = &theirs.seated
-        && list.iter().any(|(e, id)| *e == their_seat && *id != mine)
-    {
-        bail!(
-            "You would sit on {}'s {their_seat} side, but someone already sits there. Pair from your other side, or ask {} to make room first.",
-            theirs.name,
-            theirs.name
-        );
-    }
-    Ok(())
-}
-
 async fn exchange(mut wormhole: Wormhole, mine: &Offer) -> Result<Offer> {
     wormhole.send_json(mine).await?;
     let theirs: Offer = wormhole
@@ -230,6 +194,7 @@ fn friend_from(theirs: Offer, my_id: EndpointId, edge: Option<Edge>) -> Result<F
         name: crate::config::tidy_name(&theirs.name),
         color: theirs.color,
         edge,
+        place: 0,
         blocked: false,
     })
 }
@@ -273,58 +238,5 @@ mod tests {
         assert_eq!(joined.id, host_id);
         assert_eq!(joined.name, "Host");
         assert_eq!(joined.edge, Some(Edge::Left));
-    }
-
-    fn offer_from(id: EndpointId, name: &str, seated: Option<Vec<(Edge, String)>>) -> Offer {
-        Offer {
-            version: PAIRING_VERSION,
-            endpoint_id: id.to_string(),
-            name: name.into(),
-            color: Color::DEFAULT,
-            edge: None,
-            seated,
-        }
-    }
-
-    #[test]
-    fn nobody_is_pushed_out_of_their_seat() {
-        let me = SecretKey::generate().public();
-        let sam = SecretKey::generate().public();
-        let kim = SecretKey::generate().public();
-        let kims_seat = |edge| Seated {
-            edge,
-            id: kim,
-            name: "Kim".into(),
-        };
-        // Sam would sit on my right, where Kim is.
-        let err = check_seats(
-            Edge::Right,
-            &[kims_seat(Edge::Right)],
-            &offer_from(sam, "Sam", None),
-            me,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("where Kim already is"), "{err}");
-        // My left is free: fine.
-        check_seats(
-            Edge::Left,
-            &[kims_seat(Edge::Right)],
-            &offer_from(sam, "Sam", None),
-            me,
-        )
-        .unwrap();
-        // Sam re-pairing in the seat they already have: fine.
-        let sams_seat = Seated {
-            edge: Edge::Right,
-            id: sam,
-            name: "Sam".into(),
-        };
-        check_seats(Edge::Right, &[sams_seat], &offer_from(sam, "Sam", None), me).unwrap();
-        // I'd sit on Sam's left, where someone else already is.
-        let theirs = offer_from(sam, "Sam", Some(vec![(Edge::Left, kim.to_string())]));
-        let err = check_seats(Edge::Right, &[], &theirs, me).unwrap_err();
-        assert!(err.to_string().contains("Sam's left side"), "{err}");
-        // Older Pokeys don't say who sits where: allowed.
-        check_seats(Edge::Right, &[], &offer_from(sam, "Sam", None), me).unwrap();
     }
 }

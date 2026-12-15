@@ -18,7 +18,7 @@ use crate::{
     app::{self, AppState, Command, GuestKind, Visiting},
     config::{Color, Config, Edge, Friend, Profile, Store},
     link::{AbortOnDrop, bind_local_endpoint},
-    protocol::{Input, Message, Outbox, Weapon},
+    protocol::{Input, Message, Outbox, Peer, Weapon},
     visit::guest::GuestEvent,
 };
 
@@ -77,6 +77,7 @@ pub async fn start() -> Result<FakeFriend> {
             name: FAKE_NAME.into(),
             color: FAKE_COLOR,
             edge: Some(Edge::Right),
+            place: 0,
             blocked: false,
         }],
         ..Config::default()
@@ -92,6 +93,7 @@ pub async fn start() -> Result<FakeFriend> {
                 name: Profile::default().name,
                 color: Color::DEFAULT,
                 edge: Some(Edge::Left),
+                place: 0,
                 blocked: false,
             },
             Friend {
@@ -99,6 +101,7 @@ pub async fn start() -> Result<FakeFriend> {
                 name: NEIGHBOR_NAME.into(),
                 color: NEIGHBOR_COLOR,
                 edge: Some(Edge::Right),
+                place: 0,
                 blocked: false,
             },
         ],
@@ -114,6 +117,7 @@ pub async fn start() -> Result<FakeFriend> {
             name: FAKE_NAME.into(),
             color: FAKE_COLOR,
             edge: Some(Edge::Left),
+            place: 0,
             blocked: false,
         }],
         door_open: true,
@@ -223,7 +227,7 @@ async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Rece
                         info!("fake friend offers you a file");
                         let _ = commands.send(Command::SendFile {
                             path: note,
-                            to: Some(Edge::Left),
+                            to: Some(crate::app::FileTo::Side(Edge::Left)),
                         });
                     }
                 }
@@ -255,10 +259,10 @@ async fn script(commands: mpsc::UnboundedSender<Command>, mut state: watch::Rece
 /// [`VISIT_EVERY`] they cross onto your screen, draw a circle and walk back
 /// out over the edge. They never click or type.
 pub async fn visit_script(
-    mut permit: watch::Receiver<Vec<Edge>>,
-    mut events: mpsc::Receiver<(Edge, GuestEvent)>,
+    mut permit: watch::Receiver<crate::visit::guest::Way>,
+    mut events: mpsc::Receiver<(Peer, GuestEvent)>,
     out: Outbox,
-    visiting: watch::Sender<Option<Edge>>,
+    visiting: watch::Sender<Option<Peer>>,
 ) {
     let mut every = tokio::time::interval(VISIT_EVERY);
     every.tick().await;
@@ -276,17 +280,18 @@ pub async fn visit_script(
             }
             _ = every.tick() => {
                 // Their visits are to you (on their left).
-                let Some(edge) = permit.borrow().iter().copied().find(|e| *e == Edge::Left) else {
+                let Some(peer) = permit.borrow().left.first().filter(|(_, open)| *open).map(|(p, _)| *p) else {
                     continue;
                 };
+                let edge = Edge::Left;
                 info!("fake friend visits your screen");
-                visiting.send_replace(Some(Edge::Right));
-                let _ = out.send((edge, Message::Enter { along: 0.4 })).await;
-                let _ = out.send((edge, Message::View { full: true })).await;
-                let (sent_home, frames, shots) = walk(edge, &mut events, &out).await;
+                visiting.send_replace(Some(peer));
+                let _ = out.send((peer, Message::Enter { along: 0.4, side: Edge::Right })).await;
+                let _ = out.send((peer, Message::View { full: true })).await;
+                let (sent_home, frames, shots) = walk(peer, edge, &mut events, &out).await;
                 info!(frames, shots, "fake friend saw your screen in their bubble");
                 if !sent_home {
-                    let _ = out.send((edge, Message::Leave)).await;
+                    let _ = out.send((peer, Message::Leave)).await;
                 }
                 visiting.send_replace(None);
                 info!("fake friend went home");
@@ -299,11 +304,12 @@ pub async fn visit_script(
 /// shots; returns whether the owner sent us home on the way, how many bubble
 /// frames came and how many shots landed.
 async fn walk(
+    peer: Peer,
     edge: Edge,
-    events: &mut mpsc::Receiver<(Edge, GuestEvent)>,
+    events: &mut mpsc::Receiver<(Peer, GuestEvent)>,
     out: &Outbox,
 ) -> (bool, u32, u32) {
-    let send = |message| out.send((edge, message));
+    let send = |message| out.send((peer, message));
     const BTN_LEFT: u32 = 0x110;
     let (mut frames, mut shots) = (0, 0);
     // Moving toward `edge` (on my side) goes deeper into your screen.
@@ -330,7 +336,7 @@ async fn walk(
                     shots += 1;
                     continue;
                 }
-                Some((_, GuestEvent::Eject | GuestEvent::Gun | GuestEvent::Alive | GuestEvent::Health { .. } | GuestEvent::Down { .. })) => continue,
+                Some((_, GuestEvent::Eject | GuestEvent::Gun | GuestEvent::Alive | GuestEvent::Health { .. } | GuestEvent::Down { .. } | GuestEvent::Onward { .. } | GuestEvent::Jump { .. })) => continue,
                 Some((_, GuestEvent::Home(_))) | None => return (true, frames, shots),
             },
         }

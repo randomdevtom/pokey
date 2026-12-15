@@ -13,7 +13,7 @@ use crate::{
     app::Command,
     config::{Color, Edge},
     keys,
-    protocol::Input,
+    protocol::{Input, Peer},
     visit::bubble,
 };
 
@@ -33,8 +33,8 @@ pub struct Proxy {
     title: String,
     owner: String,
     color: Color,
-    /// The edge leading to whoever lent it to me.
-    from: Edge,
+    /// Whoever lent it to me.
+    from: Peer,
     /// The latest picture and its size in pixels.
     frame: Option<(image::Handle, u32, u32)>,
     /// The window's size.
@@ -54,7 +54,7 @@ impl Proxy {
         owner: String,
         color: Color,
         size: (u32, u32),
-        from: Edge,
+        from: Peer,
     ) -> Self {
         Proxy {
             id,
@@ -113,13 +113,13 @@ impl Proxy {
     /// give it back, over the picture.
     pub fn view<'a>(
         &'a self,
-        left: Option<&'a str>,
-        right: Option<&'a str>,
+        left: Option<(Peer, &'a str)>,
+        right: Option<(Peer, &'a str)>,
     ) -> Element<'a, Message> {
-        let side = |edge: Edge, name: Option<&'a str>| -> Element<'a, Message> {
-            let label = if edge == self.from {
+        let side = |edge: Edge, next: Option<(Peer, &'a str)>| -> Element<'a, Message> {
+            let label = if next.is_some_and(|(peer, _)| peer == self.from) {
                 "Give back".to_string()
-            } else if let Some(name) = name {
+            } else if let Some((_, name)) = next {
                 format!("Pass to {name}")
             } else {
                 return space().into();
@@ -389,7 +389,7 @@ mod tests {
             "Sam".into(),
             Color::DEFAULT,
             frame,
-            Edge::Right,
+            Peer(2),
         );
         proxy.size = window;
         proxy.frame = Some((

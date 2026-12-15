@@ -19,9 +19,9 @@ use tokio::{
 use tracing::{Instrument, debug, info, warn};
 
 use crate::{
-    config::{Edge, Profile},
+    config::Profile,
     link::AbortOnDrop,
-    protocol::{Message, Outbox},
+    protocol::{Message, Outbox, Peer},
 };
 
 /// Bytes per chunk: small enough that a chunk never holds up input long.
@@ -36,7 +36,7 @@ const RECENT: usize = 5;
 pub struct Offer {
     pub id: u32,
     /// The edge leading to whoever offered it.
-    pub from: Edge,
+    pub from: Peer,
     pub name: String,
     pub size: u64,
     /// Whose file it is.
@@ -44,7 +44,7 @@ pub struct Offer {
     /// The neighbor passing it on, when it isn't the owner.
     pub via: Option<String>,
     /// Someone further down the row turned it down.
-    pub declined_by: Option<Edge>,
+    pub declined_by: Option<Peer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,18 +96,18 @@ pub struct FilesState {
 pub enum FilesEvent {
     Send {
         path: PathBuf,
-        to: Edge,
+        to: Peer,
     },
     Accept(u32),
     Decline(u32),
     PassOn {
         id: u32,
-        to: Edge,
+        to: Peer,
     },
     Cancel(u32),
-    FromFriend(Edge, Message),
+    FromFriend(Peer, Message),
     /// That neighbor went away (or closed their door).
-    Gone(Edge),
+    Gone(Peer),
 }
 
 /// What my own tasks tell the files loop.
@@ -130,7 +130,7 @@ enum Incoming {
         _task: AbortOnDrop<()>,
     },
     /// Being passed on to `to`, as `id` there.
-    Passing { to: Edge, id: u32 },
+    Passing { to: Peer, id: u32 },
 }
 
 enum Chunk {
@@ -142,7 +142,7 @@ enum Chunk {
 enum Outgoing {
     /// One of mine. `acked` lets its task run ahead.
     Own {
-        to: Edge,
+        to: Peer,
         path: PathBuf,
         /// The size offered: exactly this much is sent.
         size: u64,
@@ -150,7 +150,7 @@ enum Outgoing {
         task: Option<AbortOnDrop<()>>,
     },
     /// Passed on: `from` offered it to me as `remote`.
-    Relay { to: Edge, from: Edge, remote: u32 },
+    Relay { to: Peer, from: Peer, remote: u32 },
 }
 
 pub struct Files {
@@ -158,7 +158,7 @@ pub struct Files {
     /// Where accepted files go.
     dir: PathBuf,
     state: watch::Sender<FilesState>,
-    incoming: HashMap<(Edge, u32), Incoming>,
+    incoming: HashMap<(Peer, u32), Incoming>,
     outgoing: HashMap<u32, Outgoing>,
     /// Offers I'm considering, with who's behind them.
     offers: Vec<Offer>,
@@ -169,7 +169,7 @@ pub struct Files {
     progress_tx: mpsc::UnboundedSender<Progress>,
     progress: mpsc::UnboundedReceiver<Progress>,
     /// Who sits where, for names in the window.
-    neighbors: watch::Receiver<Vec<(Edge, Profile)>>,
+    neighbors: watch::Receiver<Vec<(Peer, Profile)>>,
 }
 
 impl Files {
@@ -177,7 +177,7 @@ impl Files {
         out: Outbox,
         dir: PathBuf,
         state: watch::Sender<FilesState>,
-        neighbors: watch::Receiver<Vec<(Edge, Profile)>>,
+        neighbors: watch::Receiver<Vec<(Peer, Profile)>>,
     ) -> Self {
         let (progress_tx, progress) = mpsc::unbounded_channel();
         Files {
@@ -206,8 +206,9 @@ impl Files {
             }
         }
         // Quitting: tell everyone involved.
-        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-            self.gone(edge, true).await;
+        let peers: Vec<Peer> = self.neighbors.borrow().iter().map(|(p, _)| *p).collect();
+        for peer in peers {
+            self.gone(peer, true).await;
         }
     }
 
@@ -217,7 +218,7 @@ impl Files {
         id
     }
 
-    fn neighbor(&self, edge: Edge) -> Profile {
+    fn neighbor(&self, edge: Peer) -> Profile {
         self.neighbors
             .borrow()
             .iter()
@@ -229,7 +230,7 @@ impl Files {
             })
     }
 
-    async fn send(&self, to: Edge, message: Message) {
+    async fn send(&self, to: Peer, message: Message) {
         let _ = self.out.send((to, message)).await;
     }
 
@@ -288,7 +289,7 @@ impl Files {
     }
 
     /// Offers one of my files to the neighbor behind `to`.
-    async fn offer(&mut self, path: &Path, to: Edge) -> Result<()> {
+    async fn offer(&mut self, path: &Path, to: Peer) -> Result<()> {
         let meta = tokio::fs::metadata(path)
             .await
             .with_context(|| format!("cannot read {}", path.display()))?;
@@ -408,7 +409,7 @@ impl Files {
     }
 
     /// Hands an offer on to the neighbor behind `to`.
-    async fn pass_on(&mut self, local: u32, to: Edge) {
+    async fn pass_on(&mut self, local: u32, to: Peer) {
         let Some(index) = self.offers.iter().position(|o| o.id == local) else {
             return;
         };
@@ -486,7 +487,7 @@ impl Files {
         }
     }
 
-    async fn on_message(&mut self, from: Edge, message: Message) {
+    async fn on_message(&mut self, from: Peer, message: Message) {
         match message {
             // As the receiver (or the one passing it on).
             Message::FileOffer { id, name, size, by } => {
@@ -613,7 +614,7 @@ impl Files {
         }
     }
 
-    async fn on_answer(&mut self, from: Edge, id: u32, accept: bool) {
+    async fn on_answer(&mut self, from: Peer, id: u32, accept: bool) {
         match self.outgoing.get_mut(&id) {
             Some(Outgoing::Own {
                 to,
@@ -741,8 +742,8 @@ impl Files {
 
     /// A neighbor went away: everything with them stops. `quitting`: I'm
     /// the one going, so I tell everyone.
-    async fn gone(&mut self, edge: Edge, quitting: bool) {
-        let keys: Vec<(Edge, u32)> = self
+    async fn gone(&mut self, edge: Peer, quitting: bool) {
+        let keys: Vec<(Peer, u32)> = self
             .incoming
             .keys()
             .filter(|(from, _)| *from == edge)
@@ -812,7 +813,7 @@ impl Files {
 /// the receiver acknowledged.
 async fn send_file(
     id: u32,
-    to: Edge,
+    to: Peer,
     (path, size): (PathBuf, u64),
     mut acked: watch::Receiver<u64>,
     out: Outbox,
@@ -880,7 +881,7 @@ async fn write_file(
     dir: PathBuf,
     (name, size): (String, u64),
     local: u32,
-    (from, remote): (Edge, u32),
+    (from, remote): (Peer, u32),
     mut chunks: mpsc::Receiver<Chunk>,
     out: Outbox,
     progress: mpsc::UnboundedSender<Progress>,
@@ -1078,7 +1079,7 @@ mod tests {
         let (_neighbors, neighbors_rx) = watch::channel(Vec::new());
         let (events, events_rx) = mpsc::channel(64);
         tokio::spawn(Files::new(out, dir.path().into(), state, neighbors_rx).run(events_rx));
-        let from = |m| FilesEvent::FromFriend(Edge::Left, m);
+        let from = |m| FilesEvent::FromFriend(Peer(1), m);
         events
             .send(from(Message::FileOffer {
                 id: 9,
@@ -1104,7 +1105,7 @@ mod tests {
             .unwrap();
         let stopped = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                if let Some((Edge::Left, Message::FileStop { id: 9 })) = sent.recv().await {
+                if let Some((Peer(1), Message::FileStop { id: 9 })) = sent.recv().await {
                     return;
                 }
             }

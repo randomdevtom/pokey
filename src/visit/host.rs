@@ -26,7 +26,7 @@ use super::{
 use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
-    protocol::{FULL_HEALTH, HomeReason, Input, Message, Outbox, Weapon},
+    protocol::{FULL_HEALTH, HomeReason, Input, Message, Outbox, Peer, Weapon},
 };
 
 /// A visitor holding a button this long without sending anything gets their
@@ -68,22 +68,18 @@ pub struct HostSettings {
     pub effects: bool,
     /// Visitors can take my windows (Ctrl+Alt+S on my screen).
     pub steal: bool,
-    /// My neighbors, by the edge of my desktop that leads to each (where
-    /// they enter).
-    pub neighbors: Vec<(Edge, Visitor)>,
-    /// Neighbors who are connected with their door open: a visitor walking
-    /// past that edge goes on to them.
-    pub open: Vec<Edge>,
-    /// Neighbors I keep out, door open or not.
-    pub blocked: Vec<Edge>,
-    /// Neighbors I'm in battle with (both of us have battle mode on).
-    pub battle: Vec<Edge>,
+    /// My friends: how each one's pointer looks here.
+    pub neighbors: Vec<(Peer, Visitor)>,
+    /// Friends I keep out, door open or not.
+    pub blocked: Vec<Peer>,
+    /// Friends I'm in battle with (both of us have battle mode on).
+    pub battle: Vec<Peer>,
     /// My own color: my gun and my health bar.
     pub me: Color,
     /// The neighbor I'm out visiting: they can't visit me at the same time
     /// (each would see the other seeing them, a picture in a picture
     /// forever).
-    pub away_at: Option<Edge>,
+    pub away_at: Option<Peer>,
 }
 
 /// How a neighbor's cursor looks on my screen.
@@ -94,10 +90,10 @@ pub struct Visitor {
 }
 
 impl HostSettings {
-    fn visitor(&self, edge: Edge) -> Visitor {
+    fn visitor(&self, peer: Peer) -> Visitor {
         self.neighbors
             .iter()
-            .find(|(e, _)| *e == edge)
+            .find(|(p, _)| *p == peer)
             .map(|(_, v)| v.clone())
             .unwrap_or_default()
     }
@@ -105,9 +101,9 @@ impl HostSettings {
 
 #[derive(Debug)]
 pub enum HostEvent {
-    /// `Enter`, `Input` or `Leave` from the neighbor behind that edge.
-    Message(Edge, Message),
-    Disconnected(Edge),
+    /// `Enter`, `Input` or `Leave` from that friend.
+    Message(Peer, Message),
+    Disconnected(Peer),
     /// The owner pressed the eject key.
     Flick,
     /// The owner pressed the gun key at home: next gun (battle mode).
@@ -119,9 +115,10 @@ pub enum HostEvent {
 }
 
 struct Visit {
-    /// The edge leading to the visitor's own computer (or to the relay
-    /// passing them on): where replies go.
-    from: Edge,
+    /// The visitor: where replies go.
+    from: Peer,
+    /// The edge of my desktop they came in by.
+    side: Edge,
     /// Who they are.
     who: Visitor,
     bounds: Rect,
@@ -169,12 +166,8 @@ pub struct Host {
     bubble: Option<Streamer>,
     visit: Option<Visit>,
     /// Flicked visitors, by where they come from, and when they may return.
-    flicked_until: HashMap<Edge, Instant>,
-    /// A visitor I passed on to the next neighbor.
-    relay: Option<Relay>,
-    /// Where I'm relaying a visitor to, for the app's message routing.
-    relaying: watch::Sender<Option<Edge>>,
-    steals: mpsc::UnboundedSender<(Edge, (f64, f64))>,
+    flicked_until: HashMap<Peer, Instant>,
+    steals: mpsc::UnboundedSender<(Peer, (f64, f64))>,
     effects: Effects,
     /// My own pointer's health, in battle.
     owner_health: u8,
@@ -201,30 +194,13 @@ pub struct Host {
     triggers: (mpsc::UnboundedSender<bool>, mpsc::UnboundedReceiver<bool>),
 }
 
-/// A visitor who walked through my screen to the next neighbor: their
-/// input goes on there, the replies come back through me.
-struct Relay {
-    /// Where the visitor came from.
-    from: Edge,
-    /// Where they went on to.
-    to: Edge,
-    who: Visitor,
-    gun: Option<Weapon>,
-    full: bool,
-    /// Where along `to` they crossed (where to put them if they are turned
-    /// back), updated by `Returning`.
-    along: f64,
-}
-
 /// What the host tells the rest of the app.
 pub struct HostWatches {
     /// Whether a visitor is on my screen.
     pub visitor_here: watch::Sender<Option<Visitor>>,
-    /// Where I'm passing a visitor on to.
-    pub relaying: watch::Sender<Option<Edge>>,
     /// A visitor wants the window under their pointer, at that point: lend
     /// it to them.
-    pub steals: mpsc::UnboundedSender<(Edge, (f64, f64))>,
+    pub steals: mpsc::UnboundedSender<(Peer, (f64, f64))>,
 }
 
 impl Host {
@@ -239,7 +215,6 @@ impl Host {
     ) -> Self {
         let HostWatches {
             visitor_here,
-            relaying,
             steals,
         } = watches;
         Host {
@@ -253,8 +228,6 @@ impl Host {
             visit: None,
             flicked_until: HashMap::new(),
             effects: Effects::default(),
-            relay: None,
-            relaying,
             steals,
             owner_health: FULL_HEALTH,
             owner_down_until: None,
@@ -699,7 +672,7 @@ impl Host {
                     .unwrap_or(visit.bounds),
                 x: visit.pos.0,
                 y: visit.pos.1,
-                along: visit.bounds.along(visit.from, visit.pos.0, visit.pos.1),
+                along: visit.bounds.along(visit.side, visit.pos.0, visit.pos.1),
                 full: visit.full,
                 owner: visit.owner_seen.filter(|_| visit.battle),
             }
@@ -727,7 +700,6 @@ impl Host {
                         if self.visit.as_ref().is_some_and(|v| v.from == from) {
                             self.end_visit().await;
                         }
-                        self.relay_lost(from).await;
                     }
                     Some(HostEvent::Flick) => self.flick().await,
                     Some(HostEvent::Gun) => self.cycle_gun().await,
@@ -746,16 +718,7 @@ impl Host {
                         let s = self.settings.borrow_and_update();
                         (s.door_open, s.blocked.clone(), !s.battle.is_empty())
                     };
-            let _ = battle;
-                    let relay_from = self.relay.as_ref().map(|r| r.from);
-                    if (!door_open || relay_from.is_some_and(|e| blocked.contains(&e)))
-                        && let Some(relay) = self.end_relay(true).await
-                    {
-                        let _ = self
-                            .out
-                            .send((relay.from, Message::SendHome { reason: HomeReason::DoorClosed }))
-                            .await;
-                    }
+                    let _ = battle;
                     let visitor_blocked =
                         self.visit.as_ref().is_some_and(|v| blocked.contains(&v.from));
                     if (!door_open || visitor_blocked) && self.visit.is_some() {
@@ -766,13 +729,8 @@ impl Host {
                     }
                 }
                 _ = tick.tick() => {
-                    // The visitor (or the one I pass on) knows I'm here.
-                    let to = self
-                        .visit
-                        .as_ref()
-                        .map(|v| v.from)
-                        .or(self.relay.as_ref().map(|r| r.from));
-                    if let Some(to) = to {
+                    // The visitor knows I'm here.
+                    if let Some(to) = self.visit.as_ref().map(|v| v.from) {
                         let _ = self.out.try_send((to, Message::Ping));
                     }
                     self.release_stuck_buttons().await;
@@ -784,12 +742,9 @@ impl Host {
         self.set_my_gun(None);
     }
 
-    async fn on_message(&mut self, from: Edge, message: Message) {
-        if self.relay.is_some() {
-            return self.on_relay_message(from, message).await;
-        }
-        if let Message::Enter { along } = message {
-            return self.on_enter(from, along).await;
+    async fn on_message(&mut self, from: Peer, message: Message) {
+        if let Message::Enter { along, side } = message {
+            return self.on_enter(from, side, along).await;
         }
         if self.visit.as_ref().is_none_or(|v| v.from != from) {
             return debug!(?from, "not visiting from there: ignored {message:?}");
@@ -835,13 +790,6 @@ impl Host {
                     bubble.want_keyframe();
                 }
             }
-            Message::Relayed { name, color } => {
-                if let Some(visit) = self.visit.as_mut() {
-                    info!("{name} is passing through from further down the row");
-                    visit.who = Visitor { name, color };
-                    self.draw_pointer(true);
-                }
-            }
             Message::Gun { weapon } => {
                 if let Some(visit) = self.visit.as_mut() {
                     debug!(?weapon, "visitor's gun");
@@ -862,7 +810,7 @@ impl Host {
         }
     }
 
-    async fn on_enter(&mut self, from: Edge, along: f64) {
+    async fn on_enter(&mut self, from: Peer, side: Edge, along: f64) {
         let refuse = |reason| (from, Message::SendHome { reason });
         if self
             .flicked_until
@@ -907,7 +855,7 @@ impl Host {
         };
         let who = settings.visitor(from);
         info!("{} is visiting", who.name);
-        self.begin_visit(from, from, along, who, None, false, bounds);
+        self.begin_visit(from, side, along, who, None, false, bounds);
     }
 
     /// Puts a visitor on my screen: replies go to `from`, and they appear
@@ -915,7 +863,7 @@ impl Host {
     #[allow(clippy::too_many_arguments)]
     fn begin_visit(
         &mut self,
-        from: Edge,
+        from: Peer,
         entered: Edge,
         along: f64,
         who: Visitor,
@@ -928,6 +876,7 @@ impl Host {
         let monitors = self.desktop.monitors().unwrap_or_else(|_| vec![bounds]);
         self.visit = Some(Visit {
             from,
+            side: entered,
             who,
             bounds,
             monitors,
@@ -969,169 +918,12 @@ impl Host {
         self.follow();
     }
 
-    /// While a visitor is passing through: their messages go on, the next
-    /// owner's come back.
-    async fn on_relay_message(&mut self, from: Edge, message: Message) {
-        let relay = self.relay.as_mut().expect("relaying");
-        if from == relay.from {
-            match message {
-                Message::Enter { along } => {
-                    // They came back in from home after a hiccup.
-                    self.end_relay(true).await;
-                    self.on_enter(from, along).await;
-                }
-                Message::Leave => {
-                    let to = relay.to;
-                    let _ = self.out.send((to, Message::Leave)).await;
-                    self.end_relay(false).await;
-                }
-                Message::Gun { weapon } => {
-                    relay.gun = weapon;
-                    let to = relay.to;
-                    let _ = self.out.send((to, message)).await;
-                }
-                Message::View { full } => {
-                    relay.full = full;
-                    let to = relay.to;
-                    let _ = self.out.send((to, message)).await;
-                }
-                Message::Input(_) | Message::BubbleAck | Message::Keyframe => {
-                    let to = relay.to;
-                    let _ = self.out.send((to, message)).await;
-                }
-                other => debug!("relay ignores {other:?} from the visitor"),
-            }
-        } else if from == relay.to {
-            match message {
-                Message::Returning { along } => relay.along = along,
-                // Turned back (crossed back, busy, door closed): they come
-                // back onto my screen where they left it.
-                Message::SendHome {
-                    reason: HomeReason::CrossedBack | HomeReason::Busy | HomeReason::DoorClosed,
-                } => self.relay_comes_back().await,
-                Message::SendHome { .. }
-                | Message::Bubble { .. }
-                | Message::Video { .. }
-                | Message::Shot
-                | Message::Health { .. }
-                | Message::Down { .. } => {
-                    let back = relay.from;
-                    let ends = matches!(message, Message::SendHome { .. });
-                    let _ = self.out.send((back, message)).await;
-                    if ends {
-                        self.end_relay(false).await;
-                    }
-                }
-                other => debug!("relay ignores {other:?} from the next owner"),
-            }
-        } else if let Message::Enter { .. } = message {
-            // My screen is free, but the visitor passing through would come
-            // back onto it: one at a time.
-            let _ = self
-                .out
-                .send((
-                    from,
-                    Message::SendHome {
-                        reason: HomeReason::Busy,
-                    },
-                ))
-                .await;
-        }
-    }
-
-    /// Passes the visitor on to the neighbor behind `to`.
-    async fn start_relay(&mut self, to: Edge, along: f64) {
-        let Some(visit) = self.visit.as_ref() else {
-            return;
-        };
-        let (from, who, gun, full) = (visit.from, visit.who.clone(), visit.gun, visit.full);
-        info!(%to, "{} walks on to the next screen", who.name);
-        self.finish_visit(true).await;
-        let _ = self.out.send((to, Message::Enter { along })).await;
-        let _ = self
-            .out
-            .send((
-                to,
-                Message::Relayed {
-                    name: who.name.clone(),
-                    color: who.color,
-                },
-            ))
-            .await;
-        if gun.is_some() {
-            let _ = self.out.send((to, Message::Gun { weapon: gun })).await;
-        }
-        if full {
-            let _ = self.out.send((to, Message::View { full: true })).await;
-        }
-        self.relay = Some(Relay {
-            from,
-            to,
-            who,
-            gun,
-            full,
-            along,
-        });
-        self.relaying.send_replace(Some(to));
-    }
-
-    /// Stops relaying; with `tell_next`, the next owner hears the visitor
-    /// left.
-    async fn end_relay(&mut self, tell_next: bool) -> Option<Relay> {
-        let relay = self.relay.take()?;
-        if tell_next {
-            let _ = self.out.send((relay.to, Message::Leave)).await;
-        }
-        self.relaying.send_replace(None);
-        Some(relay)
-    }
-
-    /// The visitor passing through is back on my screen.
-    async fn relay_comes_back(&mut self) {
-        let Some(relay) = self.end_relay(false).await else {
-            return;
-        };
-        let Ok(bounds) = self.desktop.bounds() else {
-            let _ = self
-                .out
-                .send((
-                    relay.from,
-                    Message::SendHome {
-                        reason: HomeReason::DoorClosed,
-                    },
-                ))
-                .await;
-            return;
-        };
-        debug!("{} is back from the next screen", relay.who.name);
-        self.begin_visit(
-            relay.from,
-            relay.to,
-            relay.along,
-            relay.who,
-            relay.gun,
-            relay.full,
-            bounds,
-        );
-    }
-
-    /// A neighbor went away: if a visitor was passing through to or from
-    /// them, sort it out.
-    async fn relay_lost(&mut self, edge: Edge) {
-        match self.relay.as_ref() {
-            Some(relay) if relay.from == edge => {
-                self.end_relay(true).await;
-            }
-            Some(relay) if relay.to == edge => self.relay_comes_back().await,
-            _ => {}
-        }
-    }
-
     async fn on_input(&mut self, input: Input) -> Result<()> {
         let Some(visit) = self.visit.as_mut() else {
             return Ok(());
         };
-        let edge = visit.from;
+        let edge = visit.side;
+        let from = visit.from;
         visit.last_input = Instant::now();
         match input {
             Input::Motion { dx, dy } => {
@@ -1141,17 +933,17 @@ impl Host {
                         .into_iter()
                         .find(|e| visit.bounds.is_past(*e, x, y));
                     if past == Some(edge) {
-                        let along = visit.bounds.along(edge, x, y);
-                        let _ = self.out.send((edge, Message::Returning { along })).await;
                         self.send_home(HomeReason::CrossedBack).await;
                         return Ok(());
                     }
-                    if let Some(next) = past
-                        && self.settings.borrow().open.contains(&next)
+                    // The far side: the visitor's own Pokey decides whether
+                    // they walk on (to the next friend on their street).
+                    if let Some(far) = past
+                        && far == edge.mirror()
+                        && !visit.bounds.is_past(far, visit.pos.0, visit.pos.1)
                     {
-                        let along = visit.bounds.along(next, x, y);
-                        self.start_relay(next, along).await;
-                        return Ok(());
+                        let along = visit.bounds.along(far, x, y);
+                        let _ = self.out.try_send((from, Message::Onward { along }));
                     }
                 }
                 visit.pos = visit.bounds.clamp(x, y);
@@ -1243,14 +1035,14 @@ impl Host {
             info!("battle mode: no flicking, shoot {} instead", visit.who.name);
             return;
         }
-        let (side, from, bounds) = (visit.from, visit.pos, visit.bounds);
+        let (peer, side, from, bounds) = (visit.from, visit.side, visit.pos, visit.bounds);
         info!("flicking {} out", visit.who.name);
         self.flicked_until
-            .insert(side, Instant::now() + FLICK_COOLDOWN);
+            .insert(peer, Instant::now() + FLICK_COOLDOWN);
         let _ = self
             .out
             .send((
-                side,
+                peer,
                 Message::SendHome {
                     reason: HomeReason::Flicked,
                 },

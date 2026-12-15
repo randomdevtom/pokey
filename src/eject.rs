@@ -149,8 +149,8 @@ fn parse_send(line: &str) -> Option<Command> {
     let rest = line.strip_prefix("send ")?;
     let (side, path) = rest.split_once(' ')?;
     let to = match side {
-        "left" => Some(Edge::Left),
-        "right" => Some(Edge::Right),
+        "left" => Some(crate::app::FileTo::Side(Edge::Left)),
+        "right" => Some(crate::app::FileTo::Side(Edge::Right)),
         "any" => None,
         _ => return None,
     };

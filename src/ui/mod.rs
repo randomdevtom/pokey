@@ -26,7 +26,7 @@ use iced::{
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    app::{AppState, Command, FriendState, Pairing, ProxyEvent},
+    app::{AppState, Command, FileTo, FriendState, Pairing, ProxyEvent},
     config::{Color, Edge, Profile},
     files::{Direction, Outcome, size_text},
     permissions::{self, Permission},
@@ -522,7 +522,10 @@ impl Ui {
             Message::PassBorrowed { id, to } => self.send(Command::PassBorrowed { id, to }),
             Message::SendDropped(to) => {
                 if let Some(path) = self.dropped.take() {
-                    self.send(Command::SendFile { path, to: Some(to) });
+                    self.send(Command::SendFile {
+                        path,
+                        to: Some(FileTo::Side(to)),
+                    });
                 }
             }
             Message::ForgetDropped => self.dropped = None,
@@ -563,7 +566,7 @@ impl Ui {
             Message::PickedFor(edge, Some(path)) => {
                 self.send(Command::SendFile {
                     path,
-                    to: Some(edge),
+                    to: Some(FileTo::Side(edge)),
                 });
             }
             Message::PickedFor(_, None) => {}
@@ -787,7 +790,7 @@ impl Ui {
                 self.state
                     .friend_on(edge)
                     .filter(|f| f.connected && f.door_open)
-                    .map(|f| f.name.as_str())
+                    .map(|f| (f.peer, f.name.as_str()))
             };
             return proxy.view(open(Edge::Left), open(Edge::Right));
         }
@@ -1193,8 +1196,15 @@ impl Ui {
                     .on_press(Message::DeclineFile(offer.id)),
             ]
             .spacing(8);
-            let onward = offer.from.mirror();
-            if let Some(next) = connected(onward) {
+            let from_side = self
+                .state
+                .friends
+                .iter()
+                .find(|f| f.peer == offer.from)
+                .and_then(|f| f.edge);
+            if let Some(onward) = from_side.map(Edge::mirror)
+                && let Some(next) = connected(onward)
+            {
                 buttons = buttons.push(
                     button(text(format!("Pass to {}", next.name)).size(14))
                         .padding([8, 14])
@@ -1217,8 +1227,8 @@ impl Ui {
                     .font(BOLD),
             ]
             .spacing(6);
-            if let Some(edge) = offer.declined_by
-                && let Some(friend) = self.state.friend_on(edge)
+            if let Some(peer) = offer.declined_by
+                && let Some(friend) = self.state.friends.iter().find(|f| f.peer == peer)
             {
                 item = item.push(
                     text(format!("{} said no thanks.", friend.name))
@@ -2609,6 +2619,8 @@ mod tests {
             blocked: false,
             beyond: beyond.iter().map(|&id| person(id)).collect(),
             battle: false,
+            place: 0,
+            peer: crate::protocol::Peer(u64::from(id)),
         }
     }
 

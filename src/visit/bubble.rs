@@ -25,7 +25,6 @@ use super::{
     video::{self, VideoEncoder},
 };
 use crate::{
-    config::Edge,
     desktop::Rect,
     protocol::{Message, Outbox},
 };
@@ -55,8 +54,8 @@ pub const STALL: Duration = Duration::from_secs(1);
 /// it is (0..1), on the owner's desktop.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Target {
-    /// The neighbor the visitor came from: where frames go.
-    pub to: Edge,
+    /// The visitor: where frames go.
+    pub to: crate::protocol::Peer,
     pub bounds: Rect,
     /// The monitor the visitor is on: what the bubble shows.
     pub screen: Rect,
@@ -461,7 +460,7 @@ mod tests {
 
     fn target(x: f64, y: f64) -> Target {
         Target {
-            to: Edge::Right,
+            to: crate::protocol::Peer(2),
             bounds: Rect {
                 w: 3840.0,
                 ..SCREEN

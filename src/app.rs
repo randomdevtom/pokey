@@ -18,7 +18,7 @@ use crate::{
     lend::{self, Lender, LenderEvent},
     link::{self, AbortOnDrop, Doorman, FriendTarget, LinkEvent, Local},
     pairing,
-    protocol::{Input, Message, Outbox, PROTOCOL_VERSION, PartyAd, Person, Status},
+    protocol::{Input, Message, Outbox, PROTOCOL_VERSION, PartyAd, Peer, Person, Status},
     visit::{
         Emulator,
         bubble::Streamer,
@@ -142,7 +142,7 @@ pub enum ProxyEvent {
         owner: String,
         color: Color,
         /// The edge leading to whoever lent it to me.
-        from: Edge,
+        from: Peer,
     },
     Frame {
         id: u32,
@@ -172,8 +172,8 @@ pub enum GuestKind {
     /// Visits driven from outside (tests): messages to send to neighbors
     /// go in, what they send the visitor comes out.
     Driven {
-        to_friends: mpsc::Receiver<(Edge, Message)>,
-        from_friends: mpsc::Sender<(Edge, GuestEvent)>,
+        to_friends: mpsc::Receiver<(Peer, Message)>,
+        from_friends: mpsc::Sender<(Peer, GuestEvent)>,
     },
 }
 
@@ -248,6 +248,10 @@ pub struct FriendState {
     pub blocked: bool,
     /// Who sits past them in the row, nearest first.
     pub beyond: Vec<Person>,
+    /// How many doors from me on their side of my street (0: next door).
+    pub place: u32,
+    /// Who they are to the visiting code.
+    pub peer: Peer,
     /// Their battle mode switch.
     pub battle: bool,
 }
@@ -294,6 +298,16 @@ pub enum Command {
     /// Takes my pointer across that edge to the neighbor there, as if I'd
     /// slid it over.
     GoIn(Edge),
+    /// Takes my pointer straight onto that friend's screen, wherever they
+    /// are on my street (a door was clicked).
+    Visit([u8; 32]),
+    /// Puts a friend on my street, `index` doors out on `side` (`None`:
+    /// takes them off it).
+    Place {
+        id: [u8; 32],
+        side: Option<Edge>,
+        index: usize,
+    },
     SetKeepDoorOpen(bool),
     SetProfile(Profile),
     /// Moves the neighbor behind `from` to the `to` edge (mirrored on their
@@ -410,10 +424,10 @@ pub enum Command {
         edge: Edge,
         blocked: bool,
     },
-    /// Offer a file to the neighbor behind `to` (or the only one).
+    /// Offer a file to that friend (or, with `None`, the only one).
     SendFile {
         path: PathBuf,
-        to: Option<Edge>,
+        to: Option<FileTo>,
     },
     AcceptFile(u32),
     DeclineFile(u32),
@@ -424,6 +438,14 @@ pub enum Command {
     },
     CancelFile(u32),
     Quit,
+}
+
+/// Who a file goes to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FileTo {
+    /// The friend next door on that side.
+    Side(Edge),
+    Friend([u8; 32]),
 }
 
 /// How a short party invite is going.
@@ -445,6 +467,8 @@ enum PairingEvent {
 /// them.
 struct Neighbor {
     id: EndpointId,
+    /// Its peer, as the visiting code knows it.
+    peer: Peer,
     /// Which link this is: events from an older one are ignored.
     generation: u64,
     state: FriendState,
@@ -453,6 +477,12 @@ struct Neighbor {
     /// Messages to them.
     out: mpsc::Sender<Message>,
     _link: AbortOnDrop<()>,
+}
+
+impl Neighbor {
+    fn peer(&self) -> Peer {
+        self.peer
+    }
 }
 
 /// Starts links to neighbors; their events arrive tagged with the friend's
@@ -513,6 +543,7 @@ impl Links {
         );
         Neighbor {
             id: friend.id,
+            peer: Peer::of(&friend.id),
             generation,
             state: friend_state(friend),
             local,
@@ -531,7 +562,7 @@ struct Parts {
 }
 
 impl Parts {
-    async fn neighbor_gone(&self, edge: Edge, borrowed: &mut Borrowed) {
+    async fn neighbor_gone(&self, edge: Peer, borrowed: &mut Borrowed) {
         let _ = self.host.send(HostEvent::Disconnected(edge)).await;
         let _ = self.lender.send(LenderEvent::ReturnFrom(edge)).await;
         let _ = self.files.send(FilesEvent::Gone(edge)).await;
@@ -591,16 +622,16 @@ pub async fn run(
 
     // Visiting: the host shows a visitor on my screen, the guest takes my
     // cursor to a neighbor's. Both talk to neighbors through `out`.
-    let (out_tx, mut out_rx) = mpsc::channel::<(Edge, Message)>(1024);
+    let (out_tx, mut out_rx) = mpsc::channel::<(Peer, Message)>(1024);
     let (host_tx, host_rx) = mpsc::channel::<HostEvent>(1024);
-    let (guest_tx, guest_rx) = mpsc::channel::<(Edge, GuestEvent)>(64);
+    let (guest_tx, guest_rx) = mpsc::channel::<(Peer, GuestEvent)>(64);
     let (colors, colors_rx) = watch::channel(colors_for(&config, &neighbors));
     let (host_settings, host_settings_rx) =
         watch::channel(host_settings_for(&config, &neighbors, door_open));
-    let (permit, permit_rx) = watch::channel::<Vec<Edge>>(Vec::new());
+    let (permit, permit_rx) = watch::channel::<crate::visit::guest::Way>(Default::default());
     let (visitor_here_tx, mut visitor_here) =
         watch::channel::<Option<crate::visit::host::Visitor>>(None);
-    let (visiting_tx, mut visiting_now) = watch::channel::<Option<Edge>>(None);
+    let (visiting_tx, mut visiting_now) = watch::channel::<Option<Peer>>(None);
     let (flicked_tx, mut flicked) = watch::channel(false);
     let (whole_screen_tx, whole_screen_rx) = watch::channel(!config.whole_screen_off);
     let mut problems = crate::problems::subscribe();
@@ -625,8 +656,7 @@ pub async fn run(
         )),
         ScreenKind::Off => None,
     };
-    let (relaying_tx, mut relaying) = watch::channel::<Option<Edge>>(None);
-    let (steals_tx, mut steals) = mpsc::unbounded_channel::<(Edge, (f64, f64))>();
+    let (steals_tx, mut steals) = mpsc::unbounded_channel::<(Peer, (f64, f64))>();
     // "Go in": my pointer is pushed across the edge for me.
     let go_in_desktop = visiting.desktop.clone();
     let go_in_native = matches!(visiting.emulator, Emulator::Native { .. });
@@ -638,7 +668,6 @@ pub async fn run(
         out_tx.clone(),
         HostWatches {
             visitor_here: visitor_here_tx,
-            relaying: relaying_tx,
             steals: steals_tx,
         },
         streamer,
@@ -679,7 +708,7 @@ pub async fn run(
     // Files: offered, accepted, passed on.
     let (files_tx, files_rx) = mpsc::channel::<FilesEvent>(256);
     let (files_state_tx, mut files_state) = watch::channel(FilesState::default());
-    let (file_neighbors, file_neighbors_rx) = watch::channel(Vec::<(Edge, Profile)>::new());
+    let (file_neighbors, file_neighbors_rx) = watch::channel(Vec::<(Peer, Profile)>::new());
     let files_task = tokio::spawn(
         Files::new(
             out_tx.clone(),
@@ -790,32 +819,28 @@ pub async fn run(
 
     info!(door_open, friends = neighbors.len(), "pokey is running");
     // The open edges the lender last heard of.
-    let mut lend_open: Vec<Edge> = Vec::new();
+    let mut lend_open: Vec<(Edge, Peer)> = Vec::new();
 
     loop {
-        neighbors.sort_by_key(|n| n.state.edge);
-        // A neighbor takes one cursor at a time: not mine while I pass a
-        // visitor on to them, and no passing on while I'm out visiting.
-        let passing_to = *relaying.borrow();
-        let open_edges: Vec<Edge> = neighbors
-            .iter()
-            .filter(|n| n.state.connected && n.state.door_open)
-            .filter_map(|n| n.state.edge)
-            .collect();
-        let crossable: Vec<Edge> = open_edges
-            .iter()
-            .copied()
-            .filter(|edge| passing_to != Some(*edge))
-            .collect();
-        permit.send_if_modified(|p| replace(p, crossable));
+        neighbors.sort_by_key(|n| (n.state.edge.map(|e| e == Edge::Right), n.state.place));
+        let street = way_for(&neighbors);
+        // The friends next door, connected with their door open: a window
+        // dragged against that edge goes to them.
+        let open_edges: Vec<(Edge, Peer)> =
+            [(Edge::Left, &street.left), (Edge::Right, &street.right)]
+                .into_iter()
+                .filter_map(|(edge, side)| {
+                    side.first()
+                        .filter(|(_, open)| *open)
+                        .map(|(p, _)| (edge, *p))
+                })
+                .collect();
+        permit.send_if_modified(|p| replace(p, street));
         if replace(&mut lend_open, open_edges.clone()) && lender_task.is_some() {
             let _ = lender_tx.try_send(LenderEvent::Open(open_edges.clone()));
         }
         let mut settings = host_settings_for(&config, &neighbors, door_open);
         settings.away_at = *visiting_now.borrow();
-        if visiting_now.borrow().is_some() {
-            settings.open.clear();
-        }
         host_settings.send_if_modified(|s| replace(s, settings));
         colors.send_if_modified(|c| replace(c, colors_for(&config, &neighbors)));
         whole_screen_tx.send_if_modified(|w| replace(w, !config.whole_screen_off));
@@ -849,7 +874,7 @@ pub async fn run(
             flicked: *flicked.borrow(),
             lending: *lending_now.borrow(),
             borrowed: borrowed.count(),
-            passing: borrowed.passed.len() + usize::from(relaying.borrow().is_some()),
+            passing: borrowed.passed.len(),
             files: files_state.borrow().clone(),
             problems: problems.borrow_and_update().clone(),
         });
@@ -885,14 +910,14 @@ pub async fn run(
                 n,
                 neighbors
                     .iter()
-                    .filter_map(|n| {
-                        Some((
-                            n.state.edge?,
+                    .map(|n| {
+                        (
+                            n.peer(),
                             Profile {
                                 name: n.state.name.clone(),
                                 color: n.state.color,
                             },
-                        ))
+                        )
                     })
                     .collect(),
             )
@@ -993,17 +1018,19 @@ pub async fn run(
                     info!("in a party, the host decides who sits where");
                 }
                 Some(Command::MoveFriend { from, to }) => {
-                    if from == to || neighbors.iter().any(|n| n.state.edge == Some(to)) {
-                        info!(%to, "someone already sits there");
-                    } else if let Some(n) = neighbors.iter_mut().find(|n| n.state.edge == Some(from)) {
-                        parts.neighbor_gone(from, &mut borrowed).await;
-                        n.state.edge = Some(to);
-                        n.local.send_modify(|l| {
-                            l.edge = to;
-                            l.edge_moves += 1;
-                        });
-                        let id = n.id;
-                        save(&store, &mut config, |c| set_friend_edge(c, id, Some(to)));
+                    let to = crate::config::street_side(to);
+                    if let Some(id) = neighbors.iter().find(|n| n.state.edge == Some(from)).map(|n| n.id) {
+                        save(&store, &mut config, |c| c.place(id, Some(to), 0));
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
+                    }
+                }
+                Some(Command::Place { .. }) if in_party(&config) => {
+                    info!("in a party, the host decides who sits where");
+                }
+                Some(Command::Place { id, side, index }) => {
+                    if let Some(id) = neighbors.iter().find(|n| *n.id.as_bytes() == id).map(|n| n.id) {
+                        save(&store, &mut config, |c| c.place(id, side, index));
+                        sync_neighbors(&mut neighbors, &config, &mut links, door_open, &parts, &mut borrowed).await;
                     }
                 }
                 Some(Command::StartPairing { edge }) => {
@@ -1022,14 +1049,14 @@ pub async fn run(
                 // usually catches it first; this is when it didn't), else
                 // flick my visitor out.
                 Some(Command::Flick) if visiting_now.borrow().is_some() => {
-                    let _ = guest_tx.send((Edge::Right, GuestEvent::Eject)).await;
+                    let _ = guest_tx.send((Peer::default(), GuestEvent::Eject)).await;
                 }
                 Some(Command::Flick) => {
                     let _ = host_tx.send(HostEvent::Flick).await;
                 }
                 // The gun key, caught by the system: next gun where I am.
                 Some(Command::Gun) if visiting_now.borrow().is_some() => {
-                    let _ = guest_tx.send((Edge::Right, GuestEvent::Gun)).await;
+                    let _ = guest_tx.send((Peer::default(), GuestEvent::Gun)).await;
                 }
                 Some(Command::Gun) => {
                     let _ = host_tx.send(HostEvent::Gun).await;
@@ -1039,8 +1066,8 @@ pub async fn run(
                 }
                 Some(Command::Lend(to)) if borrowed.pass_focused(to, &open_edges).await => {}
                 Some(Command::Lend(to)) => {
-                    let candidates: Vec<Edge> = match to {
-                        Some(edge) => open_edges.iter().copied().filter(|e| *e == edge).collect(),
+                    let candidates: Vec<(Edge, Peer)> = match to {
+                        Some(edge) => open_edges.iter().copied().filter(|(e, _)| *e == edge).collect(),
                         None => open_edges.clone(),
                     };
                     if candidates.is_empty() {
@@ -1071,17 +1098,17 @@ pub async fn run(
                 }
                 Some(Command::BorrowedClosed { id }) => borrowed.give_back(id).await,
                 Some(Command::PassBorrowed { id, to }) => {
-                    borrowed.pass_on(id, to, &open_edges).await;
+                    if let Some((_, peer)) = open_edges.iter().find(|(e, _)| *e == to) {
+                        let open: Vec<Peer> = open_edges.iter().map(|(_, p)| *p).collect();
+                        borrowed.pass_on(id, *peer, &open).await;
+                    }
                 }
                 Some(Command::SendFile { path, to }) => {
-                    let connected: Vec<Edge> = neighbors
-                        .iter()
-                        .filter(|n| n.state.connected)
-                        .filter_map(|n| n.state.edge)
-                        .collect();
+                    let connected: Vec<&Neighbor> = neighbors.iter().filter(|n| n.state.connected).collect();
                     let to = match to {
-                        Some(edge) => connected.contains(&edge).then_some(edge),
-                        None if connected.len() == 1 => Some(connected[0]),
+                        Some(FileTo::Side(edge)) => connected.iter().find(|n| n.state.edge == Some(edge)).map(|n| n.peer()),
+                        Some(FileTo::Friend(id)) => connected.iter().find(|n| *n.id.as_bytes() == id).map(|n| n.peer()),
+                        None if connected.len() == 1 => Some(connected[0].peer()),
                         None => None,
                     };
                     match to {
@@ -1091,16 +1118,27 @@ pub async fn run(
                         None => info!("send a file to whom? Say which side (nobody connected there, or more than one neighbor)"),
                     }
                 }
-                Some(Command::GoIn(edge)) => {
+                Some(command @ (Command::GoIn(_) | Command::Visit(_))) => {
+                    let target = match command {
+                        Command::GoIn(edge) => neighbors.iter().find(|n| n.state.edge == Some(edge)),
+                        Command::Visit(id) => neighbors.iter().find(|n| *n.id.as_bytes() == id),
+                        _ => None,
+                    };
+                    // Off the street: they're reached through my right edge.
+                    let edge = target.and_then(|n| n.state.edge).unwrap_or(Edge::Right);
                     if visiting_now.borrow().is_some() {
                         info!("you're visiting already");
-                    } else if !neighbors.iter().any(|n| n.state.edge == Some(edge) && n.state.connected) {
+                    } else if !target.is_some_and(|n| n.state.connected) {
                         info!(%edge, "nobody to visit there right now");
                         crate::problems::set(crate::problems::Area::Crossing, "They aren't connected right now.");
-                    } else if !neighbors.iter().any(|n| n.state.edge == Some(edge) && n.state.door_open) {
+                    } else if !target.is_some_and(|n| n.state.door_open) {
                         info!(%edge, "their door is closed");
                         crate::problems::set(crate::problems::Area::Crossing, "Their door is closed: they open it to let you in.");
+                    } else if target.is_some_and(|n| n.state.mismatch.is_some()) {
+                        crate::problems::set(crate::problems::Area::Crossing, "One of you needs to update Pokey first.");
                     } else if go_in_native {
+                        let peer = target.map(Neighbor::peer).unwrap_or_default();
+                        let _ = guest_tx.send((peer, GuestEvent::Jump { side: edge })).await;
                         let desktop = go_in_desktop.clone();
                         let crossed = visiting_now.clone();
                         tokio::spawn(async move {
@@ -1134,7 +1172,9 @@ pub async fn run(
                     let _ = files_tx.send(FilesEvent::Decline(id)).await;
                 }
                 Some(Command::PassFile { id, to }) => {
-                    let _ = files_tx.send(FilesEvent::PassOn { id, to }).await;
+                    if let Some(to) = neighbors.iter().find(|n| n.state.edge == Some(to)).map(Neighbor::peer) {
+                        let _ = files_tx.send(FilesEvent::PassOn { id, to }).await;
+                    }
                 }
                 Some(Command::CancelFile(id)) => {
                     let _ = files_tx.send(FilesEvent::Cancel(id)).await;
@@ -1307,7 +1347,7 @@ pub async fn run(
                     if let Some(n) = neighbors.iter().find(|n| n.state.edge == Some(edge)) {
                         info!(friend = %n.state.name, "forgetting friend");
                         let id = n.id;
-                        parts.neighbor_gone(edge, &mut borrowed).await;
+                        parts.neighbor_gone(n.peer(), &mut borrowed).await;
                         neighbors.retain(|n| n.id != id);
                         save(&store, &mut config, |c| c.forget_friend(id));
                     }
@@ -1332,9 +1372,9 @@ pub async fn run(
                     pairing = Pairing::Failed(format!("{e:#}"));
                 }
             },
-            Some((edge, message)) = out_rx.recv() => {
+            Some((to, message)) = out_rx.recv() => {
                 // Dropped when disconnected or congested: input is live, not queued.
-                if let Some(n) = neighbors.iter().find(|n| n.state.edge == Some(edge)) {
+                if let Some(n) = neighbors.iter().find(|n| n.peer() == to) {
                     let _ = n.out.try_send(message);
                 }
             }
@@ -1344,7 +1384,6 @@ pub async fn run(
                     let _ = host_tx.send(HostEvent::GunAway).await;
                 }
             }
-            Ok(()) = relaying.changed() => {}
             Some((to, at)) = steals.recv() => {
                 if lender_task.is_none() {
                     info!("a visitor wants one of your windows, but lending windows doesn't work here yet");
@@ -1534,25 +1573,11 @@ pub async fn run(
                 else {
                     continue;
                 };
-                let seat = n.state.edge;
-                if let Some(edge) = seat {
-                // A visitor I'm passing on to them: their replies are the
-                // host's to send back down the row.
-                let relayed = *relaying.borrow() == Some(edge)
-                    && matches!(
-                        event,
-                        LinkEvent::Visit(
-                            Message::SendHome { .. }
-                                | Message::Bubble { .. }
-                                | Message::Video { .. }
-                                | Message::Shot
-                                | Message::Health { .. }
-                                | Message::Down { .. }
-                        )
-                    );
+                {
+                let edge = n.peer();
                 match &event {
-                    LinkEvent::Visit(message) if relayed => {
-                        let _ = host_tx.send(HostEvent::Message(edge, message.clone())).await;
+                    LinkEvent::Visit(Message::Onward { along }) => {
+                        let _ = guest_tx.try_send((edge, GuestEvent::Onward { along: *along }));
                     }
                     LinkEvent::Visit(Message::SendHome { reason }) => {
                         let _ = guest_tx.send((edge, GuestEvent::Home(*reason))).await;
@@ -1714,24 +1739,9 @@ pub async fn run(
                     LinkEvent::FriendProfile { name, color } => {
                         save_friend_profile(&store, &mut config, id, live, name, color);
                     }
-                    LinkEvent::FriendEdge { .. } if in_party(&config) || !live.friend => {}
-                    LinkEvent::FriendEdge { edge: theirs } => {
-                        let mine = theirs.mirror();
-                        let taken = Some(mine) != seat
-                            && neighbors.iter().any(|other| other.id != id && other.state.edge == Some(mine));
-                        if taken {
-                            warn!(%mine, "a neighbor wants to sit where someone already is: ignored");
-                        } else if Some(mine) != seat {
-                            if let Some(edge) = seat {
-                                parts.neighbor_gone(edge, &mut borrowed).await;
-                            }
-                            let n = neighbors.iter_mut().find(|n| n.id == id).expect("found above");
-                            info!("{} now sits on your {mine} side", n.state.name);
-                            n.state.edge = Some(mine);
-                            n.local.send_modify(|l| l.edge = mine);
-                            save(&store, &mut config, |c| set_friend_edge(c, id, Some(mine)));
-                        }
-                    }
+                    // Where I sit on their street is theirs to decide; mine
+                    // stays as I set it.
+                    LinkEvent::FriendEdge { .. } => {}
                     LinkEvent::Disconnected => {
                         live.connected = false;
                         live.door_open = false;
@@ -1788,8 +1798,8 @@ pub async fn run(
     }
     // What they said on the way out goes to the neighbors; then each link
     // says goodbye.
-    while let Ok((edge, message)) = out_rx.try_recv() {
-        if let Some(n) = neighbors.iter().find(|n| n.state.edge == Some(edge)) {
+    while let Ok((to, message)) = out_rx.try_recv() {
+        if let Some(n) = neighbors.iter().find(|n| n.peer() == to) {
             let _ = n.out.try_send(message);
         }
     }
@@ -1814,8 +1824,11 @@ fn peers(config: &Config, me: EndpointId) -> Vec<(Friend, bool)> {
         .as_ref()
         .filter(|p| p.members.len() >= 2)
         .map(|p| p.seats(me));
-    let seat = |id: EndpointId, own: Option<Edge>| match &party_seats {
-        Some(seats) => seats.iter().find(|(s, _)| *s == id).map(|(_, e)| *e),
+    let seat = |id: EndpointId, own: (Option<Edge>, u32)| match &party_seats {
+        Some(seats) => seats
+            .iter()
+            .find(|(s, _, _)| *s == id)
+            .map_or((None, 0), |(_, e, p)| (Some(*e), *p)),
         None => own,
     };
     let mut peers: Vec<(Friend, bool)> = config
@@ -1824,7 +1837,8 @@ fn peers(config: &Config, me: EndpointId) -> Vec<(Friend, bool)> {
         .map(|f| {
             (
                 Friend {
-                    edge: seat(f.id, f.edge),
+                    edge: seat(f.id, (f.edge, f.place)).0,
+                    place: seat(f.id, (f.edge, f.place)).1,
                     ..f.clone()
                 },
                 true,
@@ -1841,7 +1855,8 @@ fn peers(config: &Config, me: EndpointId) -> Vec<(Friend, bool)> {
                     id: m.id,
                     name: m.name.clone(),
                     color: m.color,
-                    edge: seat(m.id, None),
+                    edge: seat(m.id, (None, 0)).0,
+                    place: seat(m.id, (None, 0)).1,
                     blocked: false,
                 },
                 false,
@@ -1867,18 +1882,20 @@ async fn sync_neighbors(
     neighbors.retain(|n| {
         let keep = peers.iter().any(|(f, _)| f.id == n.id);
         if !keep {
-            gone.extend(n.state.edge);
+            gone.push(n.peer());
         }
         keep
     });
     for (peer, friend) in &peers {
         match neighbors.iter_mut().find(|n| n.id == peer.id) {
             Some(n) => {
+                n.state.place = peer.place;
                 if n.state.edge != peer.edge {
-                    gone.extend(n.state.edge);
                     n.state.edge = peer.edge;
-                    n.local
-                        .send_modify(|l| l.edge = peer.edge.unwrap_or_default());
+                    n.local.send_modify(|l| {
+                        l.edge = peer.edge.unwrap_or_default();
+                        l.edge_moves += 1;
+                    });
                 }
                 n.state.friend = *friend;
                 n.state.name = peer.name.clone();
@@ -1887,10 +1904,8 @@ async fn sync_neighbors(
                     n.state.blocked = peer.blocked;
                     n.local
                         .send_modify(|l| l.door_open = door_open && !peer.blocked);
-                    if peer.blocked
-                        && let Some(edge) = n.state.edge
-                    {
-                        borrowed.give_back_from(edge).await;
+                    if peer.blocked {
+                        borrowed.give_back_from(n.peer).await;
                     }
                 }
             }
@@ -2037,11 +2052,10 @@ fn colors_for(config: &Config, neighbors: &[Neighbor]) -> Colors {
         me: config.me.color,
         ..Colors::default()
     };
-    for n in neighbors {
-        if let Some(edge) = n.state.edge {
-            colors.set_neighbor(edge, n.state.color);
-        }
-    }
+    colors.neighbors = neighbors
+        .iter()
+        .map(|n| (n.peer(), n.state.color))
+        .collect();
     colors
 }
 
@@ -2049,8 +2063,8 @@ fn colors_for(config: &Config, neighbors: &[Neighbor]) -> Colors {
 struct BorrowedWindow {
     /// The id the Pokey window knows it by.
     local: u32,
-    /// Who lent it: the edge leading to them.
-    from: Edge,
+    /// Who lent it.
+    from: Peer,
     /// Its id on their side.
     remote: u32,
     title: String,
@@ -2066,7 +2080,7 @@ struct BorrowedWindow {
 struct PassedWindow {
     window: BorrowedWindow,
     /// Who has it now.
-    to: Edge,
+    to: Peer,
     /// Its id between me and them.
     id: u32,
 }
@@ -2104,14 +2118,14 @@ impl Borrowed {
 
     /// Who lent the window the Pokey window knows as `local`, and its id
     /// there.
-    fn remote(&self, local: u32) -> Option<(Edge, u32)> {
+    fn remote(&self, local: u32) -> Option<(Peer, u32)> {
         self.windows
             .iter()
             .find(|w| w.local == local)
             .map(|w| (w.from, w.remote))
     }
 
-    fn local(&self, from: Edge, remote: u32) -> Option<u32> {
+    fn local(&self, from: Peer, remote: u32) -> Option<u32> {
         self.windows
             .iter()
             .find(|w| w.from == from && w.remote == remote)
@@ -2142,7 +2156,7 @@ impl Borrowed {
 
     /// Hands the window on to the neighbor behind `to`: back to whoever
     /// lent it, or on down the row.
-    async fn pass_on(&mut self, local: u32, to: Edge, open: &[Edge]) {
+    async fn pass_on(&mut self, local: u32, to: Peer, open: &[Peer]) {
         let Some(window) = self.windows.iter().find(|w| w.local == local) else {
             return;
         };
@@ -2173,7 +2187,7 @@ impl Borrowed {
     /// Ctrl+Alt+S on one of my proxies: pass it on, away from whoever lent
     /// it (or toward `edge`), or give it back at the end of the row. False
     /// when no proxy has focus.
-    async fn pass_focused(&mut self, edge: Option<Edge>, open: &[Edge]) -> bool {
+    async fn pass_focused(&mut self, edge: Option<Edge>, open: &[(Edge, Peer)]) -> bool {
         let Some(local) = self.focused else {
             return false;
         };
@@ -2183,13 +2197,19 @@ impl Borrowed {
         };
         // On down the row, away from whoever lent it; with nobody there,
         // back.
-        let away = window.from.mirror();
-        let to = edge.unwrap_or(if open.contains(&away) {
-            away
-        } else {
-            window.from
-        });
-        self.pass_on(local, to, open).await;
+        let to = match edge {
+            Some(edge) => match open.iter().find(|(e, _)| *e == edge) {
+                Some((_, peer)) => *peer,
+                None => return true,
+            },
+            None => open
+                .iter()
+                .map(|(_, p)| *p)
+                .find(|p| *p != window.from)
+                .unwrap_or(window.from),
+        };
+        let open: Vec<Peer> = open.iter().map(|(_, p)| *p).collect();
+        self.pass_on(local, to, &open).await;
         true
     }
 
@@ -2215,7 +2235,7 @@ impl Borrowed {
     }
 
     /// Gives back everything the neighbor behind `from` lent me.
-    async fn give_back_from(&mut self, from: Edge) {
+    async fn give_back_from(&mut self, from: Peer) {
         let ids: Vec<u32> = self
             .windows
             .iter()
@@ -2252,7 +2272,7 @@ impl Borrowed {
 
     /// A neighbor went away (or all did): their windows went home on their
     /// own, and windows passed to them come back.
-    async fn clear(&mut self, from: Option<Edge>) {
+    async fn clear(&mut self, from: Option<Peer>) {
         let ids: Vec<u32> = self
             .windows
             .iter()
@@ -2291,7 +2311,7 @@ impl Borrowed {
 
     /// From the neighbor holding a window I passed on: input, resizes and
     /// acks go back toward its owner; a return puts it back on my screen.
-    async fn on_reply(&mut self, from: Edge, message: Message) {
+    async fn on_reply(&mut self, from: Peer, message: Message) {
         let id = match &message {
             Message::LendInput { id, .. }
             | Message::LendResize { id, .. }
@@ -2335,7 +2355,7 @@ impl Borrowed {
 
     async fn on_message(
         &mut self,
-        from: Edge,
+        from: Peer,
         message: Message,
         door_open: bool,
         (neighbor, color): (String, Color),
@@ -2490,31 +2510,48 @@ fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -
         battle: neighbors
             .iter()
             .filter(|n| effective_battle(config) && n.state.connected && n.state.battle)
-            .filter_map(|n| n.state.edge)
+            .map(Neighbor::peer)
             .collect(),
         blocked: neighbors
             .iter()
             .filter(|n| n.state.blocked)
-            .filter_map(|n| n.state.edge)
-            .collect(),
-        open: neighbors
-            .iter()
-            .filter(|n| n.state.connected && n.state.door_open)
-            .filter_map(|n| n.state.edge)
+            .map(Neighbor::peer)
             .collect(),
         neighbors: neighbors
             .iter()
-            .filter_map(|n| {
-                Some((
-                    n.state.edge?,
+            .map(|n| {
+                (
+                    n.peer(),
                     Visitor {
                         name: n.state.name.clone(),
                         color: n.state.color,
                     },
-                ))
+                )
             })
             .collect(),
     }
+}
+
+/// My street for the visiting side: who is on each side in order, and
+/// whether I may go in to each now.
+fn way_for(neighbors: &[Neighbor]) -> crate::visit::guest::Way {
+    let side = |edge: Edge| {
+        let mut row: Vec<&Neighbor> = neighbors
+            .iter()
+            .filter(|n| n.state.edge == Some(edge))
+            .collect();
+        row.sort_by_key(|n| n.state.place);
+        row.iter().map(|n| (n.peer(), can_visit(n))).collect()
+    };
+    crate::visit::guest::Way {
+        left: side(Edge::Left),
+        right: side(Edge::Right),
+    }
+}
+
+/// I may go in to them: connected, door open, on the same protocol.
+fn can_visit(n: &Neighbor) -> bool {
+    n.state.connected && n.state.door_open && n.state.mismatch.is_none()
 }
 
 enum PairWith {
@@ -2616,5 +2653,7 @@ fn friend_state(friend: &Friend) -> FriendState {
         blocked: friend.blocked,
         beyond: Vec::new(),
         battle: false,
+        place: friend.place,
+        peer: Peer::of(&friend.id),
     }
 }

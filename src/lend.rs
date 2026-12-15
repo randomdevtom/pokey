@@ -24,7 +24,7 @@ use crate::{
     config::Edge,
     desktop::{Desktop, Rect},
     keys::modifier_name,
-    protocol::{Input, Message, Outbox},
+    protocol::{Input, Message, Outbox, Peer},
     visit::{
         Emulator,
         bubble::{STALL, encode},
@@ -94,25 +94,25 @@ pub trait Parking: Send {
 pub enum LenderEvent {
     /// The owner pressed Ctrl+Alt+S: lend the focused window to the
     /// neighbor behind one of these edges (the nearest to the window).
-    LendFocused(Vec<Edge>),
+    LendFocused(Vec<(Edge, Peer)>),
     /// A visitor from that edge took the window under their pointer.
-    LendAt { at: (f64, f64), to: Edge },
+    LendAt { at: (f64, f64), to: Peer },
     /// The edges whose neighbors' doors are open now: a window dragged
     /// against one of them is lent there.
-    Open(Vec<Edge>),
+    Open(Vec<(Edge, Peer)>),
     /// Bring every lent window home.
     ReturnAll,
     /// Bring home the windows lent to that neighbor (they went away or
     /// closed their door).
-    ReturnFrom(Edge),
+    ReturnFrom(Peer),
     /// `LendInput`, `LendResize`, `LendReturn` or `LendFrameAck` from the
     /// neighbor behind that edge.
-    FromFriend(Edge, Message),
+    FromFriend(Peer, Message),
 }
 
 struct Lent {
-    /// Who has it: the edge leading to them.
-    to: Edge,
+    /// Who has it.
+    to: Peer,
     window: WindowInfo,
     rect: Rect,
     streamer: Streamer,
@@ -131,7 +131,7 @@ pub struct Lender {
     next_id: u32,
     lending: watch::Sender<usize>,
     /// Where a window dragged against them goes.
-    open: Vec<Edge>,
+    open: Vec<(Edge, Peer)>,
     /// The window in use, where it was, where the pointer held it, and
     /// when it last moved with the pointer.
     drag: Option<DragSeen>,
@@ -200,7 +200,7 @@ impl Lender {
         self.parking.close();
     }
 
-    async fn lend_focused(&mut self, candidates: &[Edge]) -> Result<()> {
+    async fn lend_focused(&mut self, candidates: &[(Edge, Peer)]) -> Result<()> {
         let Some(window) = self.parking.focused()? else {
             bail!("no window is focused");
         };
@@ -220,7 +220,7 @@ impl Lender {
     }
 
     /// Lends `window` to the neighbor behind `to`.
-    async fn lend(&mut self, window: WindowInfo, to: Edge) -> Result<()> {
+    async fn lend(&mut self, window: WindowInfo, to: Peer) -> Result<()> {
         if window.class.starts_with("pokey") {
             bail!(
                 "that's one of Pokey's windows ({}), not yours to lend",
@@ -269,7 +269,7 @@ impl Lender {
         Ok(())
     }
 
-    async fn on_message(&mut self, from: Edge, message: Message) {
+    async fn on_message(&mut self, from: Peer, message: Message) {
         let id = match &message {
             Message::LendFrameAck { id }
             | Message::LendReturn { id }
@@ -414,12 +414,12 @@ impl Lender {
         let Ok(bounds) = self.desktop.bounds() else {
             return;
         };
-        let Some(edge) = against(&self.open, bounds, cursor, window.rect) else {
+        let Some((edge, to)) = against(&self.open, bounds, cursor, window.rect) else {
             return;
         };
         info!(title = %window.title, %edge, "a window dragged off the screen");
         self.drag = None;
-        if let Err(e) = self.lend(window, edge).await {
+        if let Err(e) = self.lend(window, to).await {
             warn!("could not lend the dragged window: {e:#}");
             return;
         }
@@ -493,7 +493,7 @@ impl Lender {
     }
 
     /// Brings home every lent window, or those lent to `from`.
-    async fn return_all(&mut self, from: Option<Edge>, tell_friend: bool) {
+    async fn return_all(&mut self, from: Option<Peer>, tell_friend: bool) {
         let ids: Vec<u32> = self
             .lent
             .iter()
@@ -520,7 +520,12 @@ const DRAG_REACH: f64 = 3.0;
 
 /// The open edge a window is being dragged against: the pointer at that
 /// edge of the desktop, with the window under it.
-fn against(open: &[Edge], bounds: Rect, (x, y): (f64, f64), window: Rect) -> Option<Edge> {
+fn against<T: Copy>(
+    open: &[(Edge, T)],
+    bounds: Rect,
+    (x, y): (f64, f64),
+    window: Rect,
+) -> Option<(Edge, T)> {
     let grown = Rect {
         x: window.x - 8.0,
         y: window.y - 8.0,
@@ -530,7 +535,7 @@ fn against(open: &[Edge], bounds: Rect, (x, y): (f64, f64), window: Rect) -> Opt
     if !grown.contains(x, y) {
         return None;
     }
-    open.iter().copied().find(|edge| match edge {
+    open.iter().copied().find(|(edge, _)| match edge {
         Edge::Left => x <= bounds.x + DRAG_REACH,
         Edge::Right => x >= bounds.right() - 1.0 - DRAG_REACH,
         Edge::Top => y <= bounds.y + DRAG_REACH,
@@ -538,7 +543,11 @@ fn against(open: &[Edge], bounds: Rect, (x, y): (f64, f64), window: Rect) -> Opt
     })
 }
 
-fn nearest_edge(candidates: &[Edge], window: Rect, bounds: Option<Rect>) -> Option<Edge> {
+fn nearest_edge<T: Copy>(
+    candidates: &[(Edge, T)],
+    window: Rect,
+    bounds: Option<Rect>,
+) -> Option<T> {
     let (cx, cy) = (window.x + window.w / 2.0, window.y + window.h / 2.0);
     let distance = |edge: &Edge| match bounds {
         None => 0.0,
@@ -552,7 +561,8 @@ fn nearest_edge(candidates: &[Edge], window: Rect, bounds: Option<Rect>) -> Opti
     candidates
         .iter()
         .copied()
-        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        .min_by(|(a, _), (b, _)| distance(a).total_cmp(&distance(b)))
+        .map(|(_, to)| to)
 }
 
 /// Streams one lent window's pixels while it has a place.
@@ -562,7 +572,7 @@ struct Streamer {
 }
 
 impl Streamer {
-    fn spawn(id: u32, to: Edge, screen: fn() -> Result<Box<dyn Screen>>, out: Outbox) -> Self {
+    fn spawn(id: u32, to: Peer, screen: fn() -> Result<Box<dyn Screen>>, out: Outbox) -> Self {
         let (target, rx) = watch::channel(None);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let counter = in_flight.clone();
@@ -589,7 +599,7 @@ impl Streamer {
 
 fn stream(
     id: u32,
-    to: Edge,
+    to: Peer,
     screen: fn() -> Result<Box<dyn Screen>>,
     target: watch::Receiver<Option<Rect>>,
     in_flight: Arc<AtomicUsize>,
@@ -1142,20 +1152,20 @@ mod drag_tests {
             h: 400.0,
         };
         assert_eq!(
-            against(&[Edge::Right], SCREEN, (1919.0, 400.0), window),
-            Some(Edge::Right)
+            against(&[(Edge::Right, ())], SCREEN, (1919.0, 400.0), window),
+            Some((Edge::Right, ()))
         );
         // Not to a closed door, not away from the edge, not without the window.
         assert_eq!(
-            against(&[Edge::Left], SCREEN, (1919.0, 400.0), window),
+            against(&[(Edge::Left, ())], SCREEN, (1919.0, 400.0), window),
             None
         );
         assert_eq!(
-            against(&[Edge::Right], SCREEN, (1800.0, 400.0), window),
+            against(&[(Edge::Right, ())], SCREEN, (1800.0, 400.0), window),
             None
         );
         assert_eq!(
-            against(&[Edge::Right], SCREEN, (1919.0, 1000.0), window),
+            against(&[(Edge::Right, ())], SCREEN, (1919.0, 1000.0), window),
             None
         );
     }

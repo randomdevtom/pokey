@@ -22,7 +22,7 @@ use super::{
 use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
-    protocol::{HomeReason, Input, Message, Outbox, Weapon},
+    protocol::{HomeReason, Input, Message, Outbox, Peer, Weapon},
 };
 
 /// Gap between the bubble and the edge of the screen.
@@ -114,26 +114,81 @@ pub enum GuestEvent {
     Gun,
     /// The eject key, caught by the system rather than by the capture (on
     /// Windows a capture can lose the keyboard): come home from wherever I
-    /// am. The edge it comes with means nothing.
+    /// am. The peer it comes with means nothing.
     Eject,
+    /// The friend I'm visiting says my pointer went past their far side.
+    Onward {
+        along: f64,
+    },
+    /// Go straight to that friend (their door was clicked): the next
+    /// crossing at `side` goes to them.
+    Jump {
+        side: Edge,
+    },
 }
 
 /// The colors the bubble is drawn in.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Colors {
     pub me: Color,
-    /// Each neighbor's color, by the edge that leads to them.
-    pub neighbors: [Color; 4],
+    /// Each friend's color.
+    pub neighbors: Vec<(Peer, Color)>,
 }
 
 impl Colors {
-    pub fn neighbor(&self, edge: Edge) -> Color {
-        self.neighbors[capture_id(edge) as usize]
+    pub fn neighbor(&self, peer: Peer) -> Color {
+        self.neighbors
+            .iter()
+            .find(|(p, _)| *p == peer)
+            .map(|(_, c)| *c)
+            .unwrap_or_default()
+    }
+}
+
+/// My street as the visiting side sees it: the friends to my left and to
+/// my right, nearest first, each with whether I may go in now (connected,
+/// door open).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Way {
+    pub left: Vec<(Peer, bool)>,
+    pub right: Vec<(Peer, bool)>,
+}
+
+impl Way {
+    fn side(&self, edge: Edge) -> &[(Peer, bool)] {
+        match edge {
+            Edge::Left => &self.left,
+            Edge::Right => &self.right,
+            Edge::Top | Edge::Bottom => &[],
+        }
     }
 
-    pub fn set_neighbor(&mut self, edge: Edge, color: Color) {
-        self.neighbors[capture_id(edge) as usize] = color;
+    /// May I go in to them now?
+    fn open(&self, peer: Peer) -> bool {
+        self.left
+            .iter()
+            .chain(&self.right)
+            .any(|(p, open)| *p == peer && *open)
     }
+
+    /// Where they are: which side, and how many doors away (0: next door).
+    fn find(&self, peer: Peer) -> Option<(Edge, usize)> {
+        [Edge::Left, Edge::Right].into_iter().find_map(|edge| {
+            self.side(edge)
+                .iter()
+                .position(|(p, _)| *p == peer)
+                .map(|i| (edge, i))
+        })
+    }
+}
+
+/// Who I'm visiting, and which side of my desktop leads that way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct To {
+    pub peer: Peer,
+    pub side: Edge,
+    /// How many doors away on my street, if they're on it.
+    pub index: Option<usize>,
 }
 
 pub struct Guest {
@@ -141,8 +196,8 @@ pub struct Guest {
     pub overlay: Option<Overlay>,
     pub colors: watch::Receiver<Colors>,
     pub out: Outbox,
-    /// Which neighbor I'm visiting, if any.
-    pub visiting: watch::Sender<Option<Edge>>,
+    /// Which friend I'm visiting, if any.
+    pub visiting: watch::Sender<Option<Peer>>,
     /// True for a while after the friend flicked me out.
     pub flicked: watch::Sender<bool>,
     /// Show the neighbor's whole screen over mine while visiting.
@@ -174,7 +229,7 @@ pub fn bubble_position(bounds: Rect, edge: Edge, along: f64) -> (f64, f64) {
 }
 
 impl Guest {
-    pub(crate) fn set_visiting(&self, visiting: Option<Edge>) {
+    pub(crate) fn set_visiting(&self, visiting: Option<Peer>) {
         self.visiting.send_replace(visiting);
         if visiting.is_none()
             && let Some(overlay) = &self.overlay
@@ -188,14 +243,14 @@ impl Guest {
     /// crossed (`crossed` along `edge`), or in the bubble.
     async fn show_bubble(
         &self,
-        edge: Edge,
+        to: To,
         along: f64,
         cursor: (f32, f32),
         jpeg: &[u8],
         crossed: f64,
         battle: Option<&BattleView>,
     ) {
-        let _ = self.out.try_send((edge, Message::BubbleAck));
+        let _ = self.out.try_send((to.peer, Message::BubbleAck));
         if self.overlay.is_none() {
             return;
         }
@@ -203,7 +258,7 @@ impl Guest {
             Ok(frame) => frame,
             Err(e) => return warn!("bad frame of your neighbor's screen: {e:#}"),
         };
-        self.show_frame(edge, along, cursor, &frame, crossed, battle);
+        self.show_frame(to, along, cursor, &frame, crossed, battle);
     }
 
     /// Shows a frame of the neighbor's screen video over my monitor.
@@ -211,14 +266,14 @@ impl Guest {
     async fn show_video(
         &self,
         decoder: &mut Option<VideoDecoder>,
-        edge: Edge,
+        to: To,
         along: f64,
         cursor: (f32, f32),
         data: &[u8],
         crossed: f64,
         battle: Option<&BattleView>,
     ) {
-        let _ = self.out.try_send((edge, Message::BubbleAck));
+        let _ = self.out.try_send((to.peer, Message::BubbleAck));
         if decoder.is_none() {
             match VideoDecoder::new() {
                 Ok(made) => *decoder = Some(made),
@@ -227,19 +282,20 @@ impl Guest {
         }
         let decoded = decoder.as_mut().expect("just made").decode(data);
         match decoded {
-            Ok(Some(frame)) => self.show_frame(edge, along, cursor, frame, crossed, battle),
+            Ok(Some(frame)) => self.show_frame(to, along, cursor, frame, crossed, battle),
             Ok(None) => {}
             Err(e) => {
                 debug!("video broke, asking for a fresh picture: {e:#}");
                 *decoder = None;
-                let _ = self.out.try_send((edge, Message::Keyframe));
+                let _ = self.out.try_send((to.peer, Message::Keyframe));
             }
         }
     }
 
     /// The crossing animation: a door in the neighbor's color at the edge
     /// where I crossed, my arrow going in (or `coming_home`, out).
-    fn portal(&self, edge: Edge, along: f64, coming_home: bool) {
+    fn portal(&self, to: To, along: f64, coming_home: bool) {
+        let edge = to.side;
         use super::fx::{PORTAL_H, PORTAL_W, portal};
         let Some(overlay) = self.overlay.clone() else {
             return;
@@ -259,8 +315,8 @@ impl Guest {
             x.clamp(bounds.x, (bounds.right() - w).max(bounds.x)),
             y.clamp(bounds.y, (bounds.bottom() - h).max(bounds.y)),
         );
-        let colors = *self.colors.borrow();
-        let (door, me) = (colors.neighbor(edge), colors.me);
+        let colors = self.colors.borrow().clone();
+        let (door, me) = (colors.neighbor(to.peer), colors.me);
         let _ = std::thread::Builder::new()
             .name("pokey-portal".into())
             .spawn(move || {
@@ -280,7 +336,7 @@ impl Guest {
     /// monitor where I crossed, or in the bubble.
     fn show_frame(
         &self,
-        edge: Edge,
+        to: To,
         along: f64,
         cursor: (f32, f32),
         frame: &Image,
@@ -292,7 +348,8 @@ impl Guest {
             Ok(bounds) => bounds,
             Err(e) => return warn!("cannot show your neighbor's screen: {e:#}"),
         };
-        let colors = *self.colors.borrow();
+        let colors = self.colors.borrow().clone();
+        let edge = to.side;
         if *self.whole_screen.borrow() {
             let monitors = self.desktop.monitors().unwrap_or_else(|_| vec![bounds]);
             let monitor = monitor_on(&monitors, bounds, edge, crossed);
@@ -306,7 +363,7 @@ impl Guest {
             let pixels = super::overlay::bubble_sprite(
                 frame,
                 cursor,
-                colors.neighbor(edge),
+                colors.neighbor(to.peer),
                 colors.me,
                 battle,
             );
@@ -334,50 +391,67 @@ pub fn monitor_on(monitors: &[Rect], bounds: Rect, edge: Edge, along: f64) -> Re
         .unwrap_or(bounds)
 }
 
-/// Runs the capture side until `permit` is dropped.
+/// Runs the capture side until `way` is dropped.
 ///
-/// `permit` lists the edges of my desktop I may cross: each leads to a
-/// neighbor who is connected with their door open.
+/// `way` is my street: my left and right edges lead to the first friend on
+/// each side (when I may go in), and walking past a friend's far side
+/// goes on to the next one.
 pub async fn run(
     guest: &Guest,
-    permit: &mut watch::Receiver<Vec<Edge>>,
-    events: &mut mpsc::Receiver<(Edge, GuestEvent)>,
+    way: &mut watch::Receiver<Way>,
+    events: &mut mpsc::Receiver<(Peer, GuestEvent)>,
 ) {
     let mut capture: Option<InputCapture> = None;
     let mut armed: Vec<Edge> = Vec::new();
     let mut armed_at = std::time::Instant::now();
     // Capture broke or couldn't start: try again then.
     let mut retry_at: Option<tokio::time::Instant> = None;
-    // Where my cursor is visiting now.
-    let mut visiting: Option<Edge> = None;
-    // After a flick, that edge stays closed until then.
-    let mut cooldown: Option<(Edge, tokio::time::Instant)> = None;
+    // Who my cursor is visiting now.
+    let mut visiting: Option<To> = None;
+    // After a flick, that friend stays closed to me until then.
+    let mut cooldown: Option<(Peer, tokio::time::Instant)> = None;
+    // A door was clicked: the next crossing at that side goes to them.
+    let mut jump: Option<(Peer, Edge, tokio::time::Instant)> = None;
     // Where along my edge I crossed: the monitor the full view covers.
     let mut crossed = 0.5;
     // The gun stays out across visits until switched off.
     let mut gun: Option<Weapon> = None;
     // The gun key's G, whose release the friend never sees either.
     let mut swallowed: Option<u32> = None;
-    // In battle with the neighbor I'm visiting: what I see over their screen.
+    // In battle with the friend I'm visiting: what I see over their screen.
     let mut battle: Option<BattleView> = None;
     // Their screen's video, for this visit.
     let mut decoder: Option<VideoDecoder> = None;
     // Frames shown, for the log.
     let mut shown = (std::time::Instant::now(), 0u32);
-    // Last word from the neighbor I'm visiting.
+    // Last word from the friend I'm visiting.
     let mut heard = tokio::time::Instant::now();
     // Recent Escape presses while visiting.
     let mut escapes: Vec<std::time::Instant> = Vec::new();
 
     loop {
-        let mut wanted = permit.borrow_and_update().clone();
-        if let Some((closed, _)) = cooldown {
-            wanted.retain(|e| *e != closed);
+        let street = way.borrow_and_update().clone();
+        if jump.is_some_and(|(_, _, until)| tokio::time::Instant::now() >= until) {
+            jump = None;
         }
+        let cooled = cooldown.map(|(peer, _)| peer);
+        let mut wanted: Vec<Edge> = [Edge::Left, Edge::Right]
+            .into_iter()
+            .filter(|edge| {
+                street
+                    .side(*edge)
+                    .first()
+                    .is_some_and(|(peer, open)| *open && Some(*peer) != cooled)
+                    || jump.is_some_and(|(_, side, _)| side == *edge)
+            })
+            .collect();
         wanted.sort();
-        wanted.dedup();
         if wanted != armed {
-            if visiting.is_some_and(|e| !wanted.contains(&e)) {
+            if let Some(to) = visiting
+                && !street.open(to.peer)
+                && jump.is_none_or(|(peer, _, _)| peer != to.peer)
+            {
+                info!("{} closed their door or went away: coming home", to.peer);
                 visiting = None;
                 release(&mut capture, &mut armed, guest).await;
             }
@@ -425,7 +499,6 @@ pub async fn run(
                 }
             }
             armed.sort();
-            // Ask again if one failed to arm: `wanted` is re-read on change.
             if armed != wanted {
                 debug!(?wanted, ?armed, "not every edge could be armed");
             }
@@ -437,21 +510,24 @@ pub async fn run(
                 None => std::future::pending().await,
             }
         };
-
         let cooled_down = async {
             match cooldown {
                 Some((_, until)) => tokio::time::sleep_until(until).await,
                 None => std::future::pending().await,
             }
         };
-
+        let jump_over = async {
+            match jump {
+                Some((_, _, until)) => tokio::time::sleep_until(until).await,
+                None => std::future::pending().await,
+            }
+        };
         let retry = async {
             match retry_at {
                 Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }
         };
-
         let lost = async {
             if visiting.is_some() {
                 tokio::time::sleep_until(heard + LOST_AFTER).await;
@@ -463,14 +539,14 @@ pub async fn run(
         tokio::select! {
             () = lost => {
                 if let Some(to) = visiting.take() {
-                    warn!("no word from your neighbor for {} s: coming home", LOST_AFTER.as_secs());
+                    warn!("no word from {} for {} s: coming home", to.peer, LOST_AFTER.as_secs());
                     guest.portal(to, crossed, true);
                     battle = None;
-                    let _ = guest.out.try_send((to, Message::Leave));
+                    let _ = guest.out.try_send((to.peer, Message::Leave));
                     release(&mut capture, &mut armed, guest).await;
                 }
             }
-            changed = permit.changed() => {
+            changed = way.changed() => {
                 if changed.is_err() {
                     break;
                 }
@@ -490,17 +566,49 @@ pub async fn run(
                 cooldown = None;
                 guest.flicked.send_replace(false);
             }
+            () = jump_over => {
+                debug!("the door click wasn't followed by a crossing");
+                jump = None;
+            }
             event = events.recv() => match event {
                 None => break,
+                Some((peer, GuestEvent::Jump { side })) => {
+                    if visiting.is_none() {
+                        debug!(%peer, %side, "going straight to their screen");
+                        jump = Some((peer, side, tokio::time::Instant::now() + JUMP_WAIT));
+                    }
+                }
                 Some((from, GuestEvent::Alive)) => {
-                    if visiting == Some(from) {
+                    if visiting.is_some_and(|to| to.peer == from) {
                         heard = tokio::time::Instant::now();
                     }
                 }
+                Some((from, GuestEvent::Onward { along })) => {
+                    let Some(to) = visiting.filter(|to| to.peer == from) else { continue };
+                    let next = to
+                        .index
+                        .and_then(|i| street.side(to.side).get(i + 1))
+                        .filter(|(peer, open)| *open && Some(*peer) != cooled)
+                        .map(|(peer, _)| *peer);
+                    let Some(next) = next else { continue };
+                    info!(from = %to.peer, to = %next, "walking on down the street");
+                    let _ = guest.out.try_send((to.peer, Message::Leave));
+                    let onward = To {
+                        peer: next,
+                        side: to.side,
+                        index: to.index.map(|i| i + 1),
+                    };
+                    visiting = Some(onward);
+                    battle = None;
+                    decoder = None;
+                    heard = tokio::time::Instant::now();
+                    guest.set_visiting(Some(next));
+                    enter(guest, onward, along, gun);
+                }
                 Some((from, GuestEvent::Home(reason))) => {
-                    if visiting == Some(from) {
+                    if let Some(to) = visiting.filter(|to| to.peer == from) {
                         info!(?reason, "back home");
-                        guest.portal(from, crossed, true);
+                        guest.portal(to, crossed, true);
                         visiting = None;
                         battle = None;
                         release(&mut capture, &mut armed, guest).await;
@@ -517,26 +625,26 @@ pub async fn run(
                     }
                 }
                 Some((from, GuestEvent::Bubble { along, cursor, jpeg, owner })) => {
-                    if visiting == Some(from) {
+                    if let Some(to) = visiting.filter(|to| to.peer == from) {
                         heard = tokio::time::Instant::now();
                         if let Some(view) = battle.as_mut() {
                             view.owner = owner;
                             view.owner_color = guest.colors.borrow().neighbor(from);
                         }
                         guest
-                            .show_bubble(from, along, cursor, &jpeg, crossed, battle.as_ref())
+                            .show_bubble(to, along, cursor, &jpeg, crossed, battle.as_ref())
                             .await;
                     }
                 }
                 Some((from, GuestEvent::Video { along, cursor, owner, data })) => {
-                    if visiting == Some(from) {
+                    if let Some(to) = visiting.filter(|to| to.peer == from) {
                         heard = tokio::time::Instant::now();
                         if let Some(view) = battle.as_mut() {
                             view.owner = owner;
                             view.owner_color = guest.colors.borrow().neighbor(from);
                         }
                         guest
-                            .show_video(&mut decoder, from, along, cursor, &data, crossed, battle.as_ref())
+                            .show_video(&mut decoder, to, along, cursor, &data, crossed, battle.as_ref())
                             .await;
                         shown.1 += 1;
                         if shown.0.elapsed() >= std::time::Duration::from_secs(5) {
@@ -549,7 +657,7 @@ pub async fn run(
                     }
                 }
                 Some((from, GuestEvent::Health { owner, visitor })) => {
-                    if visiting == Some(from) {
+                    if visiting.is_some_and(|to| to.peer == from) {
                         let view = battle.get_or_insert_with(|| {
                             info!("battle: your neighbor has battle mode on too");
                             BattleView {
@@ -565,7 +673,7 @@ pub async fn run(
                     }
                 }
                 Some((from, GuestEvent::Down { owner })) => {
-                    if visiting == Some(from) {
+                    if visiting.is_some_and(|to| to.peer == from) {
                         if owner {
                             info!("you knocked your neighbor's pointer out");
                         } else {
@@ -576,11 +684,11 @@ pub async fn run(
                 Some((_, GuestEvent::Gun)) => {
                     if let Some(to) = visiting {
                         gun = Weapon::next(gun);
-                        let _ = guest.out.try_send((to, Message::Gun { weapon: gun }));
+                        let _ = guest.out.try_send((to.peer, Message::Gun { weapon: gun }));
                     }
                 }
                 Some((from, GuestEvent::Shot)) => {
-                    if visiting == Some(from) {
+                    if visiting.is_some_and(|to| to.peer == from) {
                         debug!("your shot landed");
                         crate::sound::shot(gun.unwrap_or(Weapon::Pistol));
                     }
@@ -590,7 +698,7 @@ pub async fn run(
                     if let Some(to) = visiting.take() {
                         info!("eject key: coming home");
                         guest.portal(to, crossed, true);
-                        let _ = guest.out.try_send((to, Message::Leave));
+                        let _ = guest.out.try_send((to.peer, Message::Leave));
                         release(&mut capture, &mut armed, guest).await;
                     }
                 }
@@ -615,7 +723,7 @@ pub async fn run(
                 Some(Ok((_, CaptureEvent::Released))) => {
                     if let Some(to) = visiting.take() {
                         info!("the compositor took the cursor back: coming home");
-                        let _ = guest.out.try_send((to, Message::Leave));
+                        let _ = guest.out.try_send((to.peer, Message::Leave));
                         guest.set_visiting(None);
                     }
                 }
@@ -623,31 +731,45 @@ pub async fn run(
                     let Some(edge) = armed.iter().copied().find(|e| capture_id(*e) == id) else {
                         continue;
                     };
-                    if armed_at.elapsed() < SETTLE {
+                    if armed_at.elapsed() < SETTLE && jump.is_none() {
                         debug!("cursor was already at the edge; move into it to visit");
                         release(&mut capture, &mut armed, guest).await;
                         continue;
                     }
+                    // A clicked door, else the friend next door on that side.
+                    let to = match jump.take() {
+                        Some((peer, side, _)) if side == edge => To {
+                            peer,
+                            side,
+                            index: street.find(peer).filter(|(s, _)| *s == side).map(|(_, i)| i),
+                        },
+                        _ => match street.side(edge).first() {
+                            Some((peer, true)) if Some(*peer) != cooled => To {
+                                peer: *peer,
+                                side: edge,
+                                index: Some(0),
+                            },
+                            _ => {
+                                release(&mut capture, &mut armed, guest).await;
+                                continue;
+                            }
+                        },
+                    };
                     let along = match (guest.desktop.bounds(), guest.desktop.cursor()) {
                         (Ok(bounds), Ok((x, y))) => bounds.along(edge, x, y),
                         _ => 0.5,
                     };
-                    info!(%edge, "crossing to your neighbor");
-                    visiting = Some(edge);
+                    info!(%edge, peer = %to.peer, "crossing to your neighbor");
+                    visiting = Some(to);
                     heard = tokio::time::Instant::now();
                     escapes.clear();
                     crate::problems::clear(crate::problems::Area::Crossing);
                     battle = None;
                     decoder = None;
-                    guest.set_visiting(Some(edge));
+                    guest.set_visiting(Some(to.peer));
                     crossed = along;
-                    guest.portal(edge, along, false);
-                    let _ = guest.out.try_send((edge, Message::Enter { along }));
-                    let full = *guest.whole_screen.borrow();
-                    let _ = guest.out.try_send((edge, Message::View { full }));
-                    if gun.is_some() {
-                        let _ = guest.out.try_send((edge, Message::Gun { weapon: gun }));
-                    }
+                    guest.portal(to, along, false);
+                    enter(guest, to, along, gun);
                 }
                 Some(Ok((_, CaptureEvent::Input(event)))) => {
                     let Some(to) = visiting else { continue };
@@ -668,13 +790,13 @@ pub async fn run(
                         escapes.clear();
                         guest.portal(to, crossed, true);
                         info!("eject key: coming home");
-                        let _ = guest.out.try_send((to, Message::Leave));
+                        let _ = guest.out.try_send((to.peer, Message::Leave));
                         visiting = None;
                         release(&mut capture, &mut armed, guest).await;
                     } else if pressed(&STEAL) {
                         info!("taking the window under your pointer");
                         swallowed = Some(Linux::KeyS as u32);
-                        let _ = guest.out.try_send((to, Message::Steal));
+                        let _ = guest.out.try_send((to.peer, Message::Steal));
                     } else if pressed(&GUN) {
                         gun = Weapon::next(gun);
                         match gun {
@@ -682,13 +804,13 @@ pub async fn run(
                             None => info!("gun away"),
                         }
                         swallowed = Some(Linux::KeyG as u32);
-                        let _ = guest.out.try_send((to, Message::Gun { weapon: gun }));
+                        let _ = guest.out.try_send((to.peer, Message::Gun { weapon: gun }));
                     } else if let Event::Keyboard(KeyboardEvent::Key { key, state: 0, .. }) = event
                         && swallowed == Some(key)
                     {
                         swallowed = None;
                     } else if let Some(input) = to_input(event) {
-                        let _ = guest.out.try_send((to, Message::Input(input)));
+                        let _ = guest.out.try_send((to.peer, Message::Input(input)));
                     }
                 }
             },
@@ -696,13 +818,29 @@ pub async fn run(
     }
 
     if let Some(to) = visiting {
-        let _ = guest.out.try_send((to, Message::Leave));
+        let _ = guest.out.try_send((to.peer, Message::Leave));
         release(&mut capture, &mut armed, guest).await;
     }
     if let Some(mut c) = capture {
         let _ = c.terminate().await;
     }
 }
+
+/// Starts a visit: I come in on their side facing me on my street.
+fn enter(guest: &Guest, to: To, along: f64, gun: Option<Weapon>) {
+    let side = to.side.mirror();
+    let _ = guest
+        .out
+        .try_send((to.peer, Message::Enter { along, side }));
+    let full = *guest.whole_screen.borrow();
+    let _ = guest.out.try_send((to.peer, Message::View { full }));
+    if gun.is_some() {
+        let _ = guest.out.try_send((to.peer, Message::Gun { weapon: gun }));
+    }
+}
+
+/// After a door click, how long the crossing it starts may take.
+const JUMP_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// How long to wait before trying cursor capture again after it failed.
 const CAPTURE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);

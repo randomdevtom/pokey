@@ -17,7 +17,7 @@ pub const ALPN: &[u8] = b"pokey/0";
 pub const PARTY_ALPN: &[u8] = b"pokey/party/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 11;
+pub const PROTOCOL_VERSION: u16 = 12;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 4 << 20;
@@ -44,9 +44,13 @@ pub enum Message {
 
     // Visiting. The visitor is the side whose cursor crossed over; the owner
     // is the side whose screen it is on.
-    /// Visitor → owner: my cursor crossed onto your screen, at fraction
-    /// `along` (0..1) of your edge that leads to me.
-    Enter { along: f64 },
+    /// Visitor → owner: my cursor came onto your screen at `side`, at
+    /// fraction `along` (0..1) of it: the side that faces me on my street
+    /// (where I sit on yours doesn't matter).
+    Enter { along: f64, side: Edge },
+    /// Owner → visitor: your pointer went past my edge opposite the one you
+    /// came in by, at `along`: walk on to the next friend on your street.
+    Onward { along: f64 },
     /// Visitor → owner: send me your whole screen, big enough to fill mine
     /// (`full`), or small for the bubble.
     View { full: bool },
@@ -119,12 +123,6 @@ pub enum Message {
     /// Owner → visitor, in battle: a pointer was knocked out: the owner's
     /// (`owner`, the visitor got them) or the visitor's.
     Down { owner: bool },
-    /// A relay → the next owner, right after `Enter`: the visitor is really
-    /// this person, passing through from further down the row.
-    Relayed { name: String, color: Color },
-    /// Owner → visitor, just before `SendHome { CrossedBack }`: where along
-    /// the edge they crossed back (a relay puts them there).
-    Returning { along: f64 },
     /// Sender → receiver: may I send you this file? `by` is whose it really
     /// is, when it is being passed on down the row.
     FileOffer {
@@ -377,9 +375,27 @@ pub enum HomeReason {
     KnockedOut,
 }
 
-/// Where messages for my neighbors go: each with the edge of my desktop
-/// that leads to the neighbor it's for.
-pub type Outbox = tokio::sync::mpsc::Sender<(Edge, Message)>;
+/// One of my friends' links, as the visiting code knows them: messages go
+/// to a peer, whichever side of my screen (if any) they sit on. Made from
+/// the friend's endpoint id, so it stays the same across reconnects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct Peer(pub u64);
+
+impl Peer {
+    pub fn of(id: &iroh::EndpointId) -> Peer {
+        let bytes = id.as_bytes();
+        Peer(u64::from_be_bytes(bytes[..8].try_into().expect("32 bytes")))
+    }
+}
+
+impl std::fmt::Display for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "peer {:x}", self.0 >> 40)
+    }
+}
+
+/// Where messages for my friends go: each with the peer it's for.
+pub type Outbox = tokio::sync::mpsc::Sender<(Peer, Message)>;
 
 pub async fn write_message<W: AsyncWrite + Unpin>(writer: &mut W, message: &Message) -> Result<()> {
     let payload = postcard::to_stdvec(message)?;
@@ -433,10 +449,6 @@ fn tidy(message: Message) -> Message {
             door_open,
         },
         Message::Profile { name, color } => Message::Profile {
-            name: tidy_name(&name),
-            color,
-        },
-        Message::Relayed { name, color } => Message::Relayed {
             name: tidy_name(&name),
             color,
         },
@@ -535,7 +547,11 @@ mod tests {
                 color: Color::DEFAULT,
             },
             Message::Edge { edge: Edge::Top },
-            Message::Enter { along: 0.25 },
+            Message::Enter {
+                along: 0.25,
+                side: Edge::Left,
+            },
+            Message::Onward { along: 0.5 },
             Message::View { full: true },
             Message::Input(Input::Motion { dx: 1.5, dy: -2.0 }),
             Message::Input(Input::Key {
@@ -585,11 +601,6 @@ mod tests {
             },
             Message::Gun { weapon: None },
             Message::Shot,
-            Message::Relayed {
-                name: "Sam".into(),
-                color: Color::DEFAULT,
-            },
-            Message::Returning { along: 0.3 },
             Message::FileOffer {
                 id: 2,
                 name: "photo.png".into(),

@@ -206,7 +206,7 @@ fn now_ms() -> u32 {
 pub async fn go_in(
     desktop: &dyn crate::desktop::Desktop,
     edge: crate::config::Edge,
-    crossed: &tokio::sync::watch::Receiver<Option<crate::config::Edge>>,
+    crossed: &tokio::sync::watch::Receiver<Option<crate::protocol::Peer>>,
 ) -> Result<()> {
     use crate::config::Edge;
     let bounds = desktop.bounds()?;

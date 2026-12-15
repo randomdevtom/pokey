@@ -180,10 +180,13 @@ pub struct Friend {
     pub id: EndpointId,
     pub name: String,
     pub color: Color,
-    /// The edge of my desktop that leads to this friend, when they sit
-    /// next to me (outside a party). `None`: on my friends list only.
+    /// Which side of me they are on my street (left or right), outside a
+    /// party. `None`: on my friends list only, off the street.
     #[serde(default)]
     pub edge: Option<Edge>,
+    /// How many doors from me on that side (0: next door).
+    #[serde(default)]
+    pub place: u32,
     /// Kept out: my door stays closed to them alone.
     #[serde(default)]
     pub blocked: bool,
@@ -217,11 +220,11 @@ pub struct Party {
 }
 
 impl Party {
-    /// My two neighbors around the circle, by the edge of my desktop that
-    /// leads to them: the one before me on my left, the one after on my
-    /// right. Two people sit side by side (the first on the left), not in a
-    /// circle of two.
-    pub fn seats(&self, me: EndpointId) -> Vec<(EndpointId, Edge)> {
+    /// Everyone else around the circle, by the side of my street they are on
+    /// leads to them, and how many doors out: half the circle after me on
+    /// my right, half before me on my left. Two people sit side by side
+    /// (the first on the left), not in a circle of two.
+    pub fn seats(&self, me: EndpointId) -> Vec<(EndpointId, Edge, u32)> {
         let n = self.members.len();
         let Some(i) = self.members.iter().position(|m| m.id == me) else {
             return Vec::new();
@@ -231,12 +234,30 @@ impl Party {
         }
         if n == 2 {
             let other = self.members[1 - i].id;
-            return vec![(other, if i == 0 { Edge::Right } else { Edge::Left })];
+            return vec![(other, if i == 0 { Edge::Right } else { Edge::Left }, 0)];
         }
-        vec![
-            (self.members[(i + n - 1) % n].id, Edge::Left),
-            (self.members[(i + 1) % n].id, Edge::Right),
-        ]
+        // Halfway round each way: the right half after me, the left half
+        // before me, nearest first.
+        let others = n - 1;
+        let right = others.div_ceil(2);
+        let mut seats = Vec::new();
+        for k in 0..right {
+            seats.push((self.members[(i + 1 + k) % n].id, Edge::Right, k as u32));
+        }
+        for k in 0..others - right {
+            seats.push((self.members[(i + n - 1 - k) % n].id, Edge::Left, k as u32));
+        }
+        seats
+    }
+
+    /// Everyone else in circle order, starting after me: walking right
+    /// goes this way round, walking left the other.
+    pub fn circle(&self, me: EndpointId) -> Vec<EndpointId> {
+        let n = self.members.len();
+        let Some(i) = self.members.iter().position(|m| m.id == me) else {
+            return Vec::new();
+        };
+        (1..n).map(|k| self.members[(i + k) % n].id).collect()
     }
 
     /// The code anyone can join with: the host's id and the secret.
@@ -340,23 +361,86 @@ impl Config {
         self.friends.first()
     }
 
-    /// The friend behind that edge of my desktop.
+    /// The friend next door on that side of my street.
     pub fn friend_on(&self, edge: Edge) -> Option<&Friend> {
-        self.friends.iter().find(|f| f.edge == Some(edge))
+        self.street(edge).first().copied()
     }
 
-    /// Seats a newly paired friend: they replace whoever sat behind the same
-    /// edge, and an earlier pairing with them.
+    /// My street on one side, nearest first.
+    pub fn street(&self, edge: Edge) -> Vec<&Friend> {
+        let mut side: Vec<&Friend> = self
+            .friends
+            .iter()
+            .filter(|f| f.edge == Some(edge))
+            .collect();
+        side.sort_by_key(|f| f.place);
+        side
+    }
+
+    /// Adds a newly paired friend (replacing an earlier pairing with
+    /// them): one with a side goes next door there, pushing the others one
+    /// door further.
     pub fn set_friend(&mut self, friend: Friend) {
+        let (id, edge) = (friend.id, friend.edge);
         self.friends.retain(|f| f.id != friend.id);
-        if friend.edge.is_some() {
-            for f in &mut self.friends {
-                if f.edge == friend.edge {
-                    f.edge = None;
+        self.friends.push(friend);
+        if edge.is_some() {
+            self.place(id, edge, 0);
+        }
+    }
+
+    /// Puts a friend on my street at `index` doors out on `side` (or takes
+    /// them off it, with `None`), keeping everyone else in order.
+    pub fn place(&mut self, id: EndpointId, side: Option<Edge>, index: usize) {
+        let side = side.map(street_side);
+        let old = self
+            .friends
+            .iter()
+            .find(|f| f.id == id)
+            .and_then(|f| f.edge);
+        let Some(friend) = self.friends.iter_mut().find(|f| f.id == id) else {
+            return;
+        };
+        friend.edge = side;
+        for edge in [old, side].into_iter().flatten() {
+            let mut row: Vec<EndpointId> = self
+                .street(edge)
+                .iter()
+                .map(|f| f.id)
+                .filter(|f| *f != id)
+                .collect();
+            if Some(edge) == side {
+                row.insert(index.min(row.len()), id);
+            }
+            for (i, at) in row.iter().enumerate() {
+                if let Some(f) = self.friends.iter_mut().find(|f| f.id == *at) {
+                    f.place = i as u32;
                 }
             }
         }
-        self.friends.push(friend);
+    }
+
+    /// Older configs sat friends at the top and bottom of the screen, and
+    /// at most one per side: now everyone is on the left or the right, in
+    /// order.
+    pub fn tidy_street(&mut self) {
+        for i in 0..self.friends.len() {
+            if let Some(edge @ (Edge::Top | Edge::Bottom)) = self.friends[i].edge {
+                let to = street_side(edge);
+                let id = self.friends[i].id;
+                let end = self.street(to).len();
+                self.friends[i].edge = None;
+                self.place(id, Some(to), end);
+            }
+        }
+        for edge in [Edge::Left, Edge::Right] {
+            let row: Vec<EndpointId> = self.street(edge).iter().map(|f| f.id).collect();
+            for (i, at) in row.iter().enumerate() {
+                if let Some(f) = self.friends.iter_mut().find(|f| f.id == *at) {
+                    f.place = i as u32;
+                }
+            }
+        }
     }
 
     pub fn forget_friend(&mut self, id: EndpointId) {
@@ -371,6 +455,15 @@ impl Config {
     /// "keep door open" is on, in which case it is as it was left.
     pub fn door_on_launch(&self) -> bool {
         self.keep_door_open && self.door_open
+    }
+}
+
+/// The street runs left and right only: the top goes left, the bottom
+/// right.
+pub fn street_side(edge: Edge) -> Edge {
+    match edge {
+        Edge::Left | Edge::Top => Edge::Left,
+        Edge::Right | Edge::Bottom => Edge::Right,
     }
 }
 
@@ -410,7 +503,10 @@ impl Store {
         let path = self.config_path();
         match fs::read_to_string(&path) {
             Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("reading {}", path.display()))
+                let mut config: Config =
+                    toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+                config.tidy_street();
+                Ok(config)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
@@ -572,6 +668,7 @@ mod tests {
             name: "Alex".into(),
             color: "#00ff88".parse().unwrap(),
             edge: Some(Edge::Left),
+            place: 0,
             blocked: false,
         });
         store.save_config(&config).unwrap();
@@ -622,14 +719,19 @@ mod tests {
                 members: (1..=n).map(member).collect(),
             };
             for a in &party.members {
-                for (b, edge) in party.seats(a.id) {
-                    let back = party.seats(b);
-                    assert!(
-                        back.contains(&(a.id, edge.mirror())),
-                        "{n} members: {} sees {} on its {edge}, not mirrored",
-                        a.name,
-                        b
-                    );
+                let seats = party.seats(a.id);
+                // Everyone else, once each.
+                assert_eq!(seats.len(), usize::from(n) - 1);
+                for (b, _, _) in &seats {
+                    assert!(party.seats(*b).iter().any(|(c, _, _)| *c == a.id));
+                }
+                // My right next door has me on their left next door.
+                if n > 2 {
+                    let (right, _, _) = seats
+                        .iter()
+                        .find(|(_, e, p)| *e == Edge::Right && *p == 0)
+                        .unwrap();
+                    assert!(party.seats(*right).contains(&(a.id, Edge::Left, 0)));
                 }
             }
         }
@@ -640,5 +742,56 @@ mod tests {
             members: vec![member(1)],
         };
         assert!(alone.seats(member(1).id).is_empty());
+    }
+
+    fn street_friend(n: u8, edge: Option<Edge>, place: u32) -> Friend {
+        Friend {
+            id: member(n).id,
+            name: format!("F{n}"),
+            color: Color::DEFAULT,
+            edge,
+            place,
+            blocked: false,
+        }
+    }
+
+    fn street_names(config: &Config, edge: Edge) -> Vec<String> {
+        config.street(edge).iter().map(|f| f.name.clone()).collect()
+    }
+
+    #[test]
+    fn friends_go_anywhere_on_my_street_in_order() {
+        let mut config = Config::default();
+        for n in 1..=3 {
+            config.set_friend(street_friend(n, Some(Edge::Right), 0));
+        }
+        // Each new one goes next door, pushing the others out.
+        assert_eq!(street_names(&config, Edge::Right), ["F3", "F2", "F1"]);
+        // F1 moves next door on my left; F3 to the far end on the right.
+        config.place(member(1).id, Some(Edge::Left), 0);
+        config.place(member(3).id, Some(Edge::Right), 9);
+        assert_eq!(street_names(&config, Edge::Left), ["F1"]);
+        assert_eq!(street_names(&config, Edge::Right), ["F2", "F3"]);
+        // Off the street, still a friend.
+        config.place(member(2).id, None, 0);
+        assert_eq!(street_names(&config, Edge::Right), ["F3"]);
+        assert_eq!(config.friends.len(), 3);
+        assert_eq!(config.friend_on(Edge::Right).unwrap().name, "F3");
+    }
+
+    #[test]
+    fn old_top_and_bottom_seats_move_onto_the_street() {
+        let mut config = Config {
+            friends: vec![
+                street_friend(1, Some(Edge::Left), 0),
+                street_friend(2, Some(Edge::Top), 0),
+                street_friend(3, Some(Edge::Bottom), 0),
+                street_friend(4, Some(Edge::Right), 0),
+            ],
+            ..Config::default()
+        };
+        config.tidy_street();
+        assert_eq!(street_names(&config, Edge::Left), ["F1", "F2"]);
+        assert_eq!(street_names(&config, Edge::Right), ["F4", "F3"]);
     }
 }
