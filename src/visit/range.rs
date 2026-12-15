@@ -7,6 +7,7 @@
 //!   click, so apps never see it.
 //! - Windows: a low-level mouse hook swallows left clicks (not injected ones:
 //!   a visitor's clicks still land) and reports them to `trigger`.
+//! - macOS: an event tap swallows real left clicks the same way.
 //! - Elsewhere there's no range yet: [`Range::start`] fails.
 
 use anyhow::Result;
@@ -193,7 +194,137 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+mod platform {
+    //! An event tap swallows real left clicks (from the hardware: a
+    //! visitor's injected clicks still land) and reports them to `trigger`.
+    //! It needs the Accessibility permission Pokey already asks for.
+
+    use std::{ffi::c_void, ptr::NonNull, sync::mpsc};
+
+    use anyhow::{Context, Result};
+    use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
+    use objc2_core_graphics::{
+        CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+        CGEventTapProxy, CGEventType,
+    };
+
+    use super::Trigger;
+
+    /// Where hardware events come from (`kCGEventSourceStateHIDSystemState`).
+    const HARDWARE: i64 = 1;
+
+    struct Shared {
+        trigger: Trigger,
+        tap: Option<CFRetained<CFMachPort>>,
+    }
+
+    /// The tap's run loop, to stop it.
+    struct Stopper(CFRetained<CFRunLoop>);
+    // SAFETY: CFRunLoopStop may be called from any thread.
+    unsafe impl Send for Stopper {}
+
+    pub struct Inner {
+        stopper: Stopper,
+    }
+
+    unsafe extern "C-unwind" fn callback(
+        _proxy: CGEventTapProxy,
+        kind: CGEventType,
+        event: NonNull<CGEvent>,
+        info: *mut c_void,
+    ) -> *mut CGEvent {
+        // SAFETY: `info` is the `Shared` the tap thread keeps alive for as
+        // long as the tap runs.
+        let shared = unsafe { &*(info as *const Shared) };
+        if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput
+        {
+            if let Some(tap) = &shared.tap {
+                CGEvent::tap_enable(tap, true);
+            }
+            return event.as_ptr();
+        }
+        // SAFETY: the event is valid for the callback's duration.
+        let source = CGEvent::integer_value_field(
+            Some(unsafe { event.as_ref() }),
+            CGEventField::EventSourceStateID,
+        );
+        if source != HARDWARE {
+            return event.as_ptr();
+        }
+        if kind == CGEventType::LeftMouseDown {
+            (shared.trigger)(true);
+            return std::ptr::null_mut();
+        }
+        if kind == CGEventType::LeftMouseUp {
+            (shared.trigger)(false);
+            return std::ptr::null_mut();
+        }
+        event.as_ptr()
+    }
+
+    impl Inner {
+        pub fn start(trigger: Trigger) -> Result<Inner> {
+            let (ready_tx, ready) = mpsc::channel::<Result<Stopper, String>>();
+            std::thread::Builder::new()
+                .name("pokey-range".into())
+                .spawn(move || {
+                    let shared = Box::into_raw(Box::new(Shared { trigger, tap: None }));
+                    let mask = (1u64 << CGEventType::LeftMouseDown.0)
+                        | (1u64 << CGEventType::LeftMouseUp.0);
+                    // SAFETY: `callback` matches the tap's signature and
+                    // `shared` outlives the run loop below.
+                    let tap = unsafe {
+                        CGEvent::tap_create(
+                            CGEventTapLocation::SessionEventTap,
+                            CGEventTapPlacement::HeadInsertEventTap,
+                            CGEventTapOptions::Default,
+                            mask,
+                            Some(callback),
+                            shared.cast(),
+                        )
+                    };
+                    let Some(tap) = tap else {
+                        let _ = ready_tx.send(Err(
+                            "macOS refused the click tap: give Pokey the Accessibility permission"
+                                .into(),
+                        ));
+                        // SAFETY: nothing else holds it.
+                        drop(unsafe { Box::from_raw(shared) });
+                        return;
+                    };
+                    // SAFETY: only this thread writes it, before the run loop starts.
+                    unsafe { (*shared).tap = Some(tap.clone()) };
+                    let source = CFMachPort::new_run_loop_source(None, Some(&tap), 0);
+                    let Some(run_loop) = CFRunLoop::current() else {
+                        let _ = ready_tx.send(Err("no run loop for the click tap".into()));
+                        return;
+                    };
+                    // SAFETY: a static CoreFoundation constant.
+                    run_loop.add_source(source.as_deref(), unsafe { kCFRunLoopCommonModes });
+                    CGEvent::tap_enable(&tap, true);
+                    let _ = ready_tx.send(Ok(Stopper(run_loop)));
+                    CFRunLoop::run();
+                    CGEvent::tap_enable(&tap, false);
+                    // SAFETY: the run loop is over; the callback can't run again.
+                    drop(unsafe { Box::from_raw(shared) });
+                })?;
+            let stopper = ready
+                .recv()
+                .context("the click tap thread died")?
+                .map_err(anyhow::Error::msg)?;
+            Ok(Inner { stopper })
+        }
+    }
+
+    impl Drop for Inner {
+        fn drop(&mut self) {
+            self.stopper.0.stop();
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod platform {
     use anyhow::Result;
 
@@ -203,7 +334,7 @@ mod platform {
 
     impl Inner {
         pub fn start(_trigger: Trigger) -> Result<Inner> {
-            anyhow::bail!("the gun at home works on Hyprland and Windows for now")
+            anyhow::bail!("the gun at home works on Hyprland, Windows and macOS for now")
         }
     }
 }
