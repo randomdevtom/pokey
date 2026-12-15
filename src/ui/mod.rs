@@ -272,12 +272,19 @@ struct Ui {
     dropped: Option<std::path::PathBuf>,
     /// What macOS hasn't let Pokey do yet (always empty elsewhere).
     missing: Vec<Permission>,
+    /// The tray icon (Windows) or menu bar icon (macOS).
+    #[cfg(any(windows, target_os = "macos"))]
+    systray: Option<crate::systray::SysTray>,
 }
 
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 enum Message {
     State(AppState),
+    /// Make the tray icon (Windows, macOS).
+    MakeTray,
+    /// Look for clicks on the tray icon.
+    TrayTick,
     ReturnLent,
     Proxy(ProxyEvent),
     Event(window::Id, Event),
@@ -357,6 +364,8 @@ impl Ui {
             state,
             window: None,
             has_tray: handles.has_tray,
+            #[cfg(any(windows, target_os = "macos"))]
+            systray: None,
             code: String::new(),
             party_code: String::new(),
             adding: None,
@@ -395,6 +404,8 @@ impl Ui {
             Task::run(opens, |m| m),
             Task::run(lent, |m| m),
         ];
+        // The tray icon once the event loop runs (macOS wants it then).
+        tasks.push(Task::done(Message::MakeTray));
         if !handles.start_hidden {
             tasks.push(Task::done(Message::OpenWindow));
         }
@@ -407,7 +418,38 @@ impl Ui {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::MakeTray =>
+            {
+                #[cfg(any(windows, target_os = "macos"))]
+                match crate::systray::SysTray::new(&self.state) {
+                    Ok(tray) => {
+                        self.systray = Some(tray);
+                        self.has_tray = true;
+                    }
+                    Err(e) => tracing::warn!("no tray icon: {e:#}"),
+                }
+            }
+            Message::TrayTick =>
+            {
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some(tray) = &self.systray {
+                    let mut tasks = Vec::new();
+                    for click in tray.clicks(&self.state) {
+                        match click {
+                            crate::systray::Click::Open => {
+                                tasks.push(Task::done(Message::OpenWindow))
+                            }
+                            crate::systray::Click::Command(command) => self.send(command),
+                        }
+                    }
+                    return Task::batch(tasks);
+                }
+            }
             Message::State(state) => {
+                #[cfg(any(windows, target_os = "macos"))]
+                if let Some(tray) = self.systray.as_mut() {
+                    tray.update(&state);
+                }
                 if state.me.name != self.state.me.name {
                     self.name = state.me.name.clone();
                 }
@@ -657,6 +699,11 @@ impl Ui {
 
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
+            if cfg!(any(windows, target_os = "macos")) {
+                iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::TrayTick)
+            } else {
+                Subscription::none()
+            },
             window::close_events().map(Message::WindowClosed),
             window::close_requests().map(Message::CloseRequested),
             event::listen_with(|event, _status, window| match event {

@@ -20,6 +20,8 @@ pub mod permissions;
 pub mod problems;
 pub mod protocol;
 pub mod sound;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod systray;
 #[cfg(target_os = "linux")]
 pub mod tray;
 pub mod ui;
