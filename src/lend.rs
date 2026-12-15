@@ -61,6 +61,11 @@ pub struct WindowInfo {
 pub trait Parking: Send {
     /// The window the owner is using.
     fn focused(&mut self) -> Result<Option<WindowInfo>>;
+    /// The window in use and where the pointer is, to spot a window being
+    /// dragged against an edge (`None` where that can't be told).
+    fn drag_probe(&mut self) -> Result<Option<(WindowInfo, (f64, f64))>> {
+        Ok(None)
+    }
     /// The window on top at `x`,`y` (where a visitor's pointer is).
     fn window_at(&mut self, _x: f64, _y: f64) -> Result<Option<WindowInfo>> {
         self.focused()
@@ -86,6 +91,9 @@ pub enum LenderEvent {
     LendFocused(Vec<Edge>),
     /// A visitor from that edge took the window under their pointer.
     LendAt { at: (f64, f64), to: Edge },
+    /// The edges whose neighbors' doors are open now: a window dragged
+    /// against one of them is lent there.
+    Open(Vec<Edge>),
     /// Bring every lent window home.
     ReturnAll,
     /// Bring home the windows lent to that neighbor (they went away or
@@ -116,6 +124,11 @@ pub struct Lender {
     lent: HashMap<u32, Lent>,
     next_id: u32,
     lending: watch::Sender<usize>,
+    /// Where a window dragged against them goes.
+    open: Vec<Edge>,
+    /// The window in use, where it was, where the pointer held it, and
+    /// when it last moved with the pointer.
+    drag: Option<DragSeen>,
 }
 
 impl Lender {
@@ -136,11 +149,14 @@ impl Lender {
             lent: HashMap::new(),
             next_id: 1,
             lending,
+            open: Vec::new(),
+            drag: None,
         }
     }
 
     pub async fn run(mut self, mut events: mpsc::Receiver<LenderEvent>) {
         let mut check = tokio::time::interval(CHECK_EVERY);
+        let mut drag_check = tokio::time::interval(DRAG_EVERY);
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -149,6 +165,10 @@ impl Lender {
                         if let Err(e) = self.lend_focused(&candidates).await {
                             warn!("could not lend the window: {e:#}");
                         }
+                    }
+                    Some(LenderEvent::Open(open)) => {
+                        self.open = open;
+                        self.drag = None;
                     }
                     Some(LenderEvent::LendAt { at, to }) => {
                         let found = self.parking.window_at(at.0, at.1);
@@ -166,6 +186,7 @@ impl Lender {
                     Some(LenderEvent::FromFriend(from, message)) => self.on_message(from, message).await,
                 },
                 _ = check.tick() => self.check().await,
+                _ = drag_check.tick(), if !self.open.is_empty() => self.drag_check().await,
             }
         }
         // Quitting: the windows come home, and whoever has them hears so.
@@ -347,6 +368,60 @@ impl Lender {
     }
 
     /// Notices lent windows that closed or changed size at home.
+    /// A window being dragged against an edge with an open door is lent
+    /// to that neighbor.
+    async fn drag_check(&mut self) {
+        let Ok(Some((window, cursor))) = self.parking.drag_probe() else {
+            self.drag = None;
+            return;
+        };
+        let now = std::time::Instant::now();
+        // Dragged: the window moved and kept its place under the pointer.
+        // It stays "dragged" a moment after it stops (held against the edge).
+        let grip = (cursor.0 - window.rect.x, cursor.1 - window.rect.y);
+        let dragged_now = self
+            .drag
+            .as_ref()
+            .is_some_and(|(address, rect, last_grip, _)| {
+                *address == window.address
+                    && (rect.x != window.rect.x || rect.y != window.rect.y)
+                    && (rect.w - window.rect.w).abs() < 1.0
+                    && (rect.h - window.rect.h).abs() < 1.0
+                    && (last_grip.0 - grip.0).hypot(last_grip.1 - grip.1) < 4.0
+            });
+        let last_moved = match &self.drag {
+            _ if dragged_now => Some(now),
+            Some((address, _, _, moved)) if *address == window.address => *moved,
+            _ => None,
+        };
+        let moving = last_moved.is_some_and(|at| now.duration_since(at) < DRAG_STILL);
+        self.drag = Some((window.address.clone(), window.rect, grip, last_moved));
+        if !moving || window.class.starts_with("pokey") {
+            return;
+        }
+        let Ok(bounds) = self.desktop.bounds() else {
+            return;
+        };
+        let Some(edge) = against(&self.open, bounds, cursor, window.rect) else {
+            return;
+        };
+        info!(title = %window.title, %edge, "a window dragged off the screen");
+        self.drag = None;
+        if let Err(e) = self.lend(window, edge).await {
+            warn!("could not lend the dragged window: {e:#}");
+            return;
+        }
+        // The pointer stays home, a little way in.
+        let (x, y) = cursor;
+        let (x, y) = match edge {
+            Edge::Left => (bounds.x + 60.0, y),
+            Edge::Right => (bounds.right() - 60.0, y),
+            Edge::Top => (x, bounds.y + 60.0),
+            Edge::Bottom => (x, bounds.bottom() - 60.0),
+        };
+        let _ = self.desktop.warp(x, y);
+    }
+
     async fn check(&mut self) {
         let ids: Vec<u32> = self.lent.keys().copied().collect();
         for id in ids {
@@ -420,6 +495,37 @@ impl Lender {
 }
 
 /// Of `candidates`, the edge of the desktop closest to the window's center.
+/// A window as last seen for drag spotting: its address, where it was,
+/// where the pointer held it, and when it last moved with the pointer.
+type DragSeen = (String, Rect, (f64, f64), Option<std::time::Instant>);
+
+/// How often to look for a window being dragged off the screen.
+const DRAG_EVERY: Duration = Duration::from_millis(120);
+/// A window that hasn't moved for this long isn't being dragged.
+const DRAG_STILL: Duration = Duration::from_millis(300);
+/// How close to an edge the pointer must be, dragging, to throw the window.
+const DRAG_REACH: f64 = 3.0;
+
+/// The open edge a window is being dragged against: the pointer at that
+/// edge of the desktop, with the window under it.
+fn against(open: &[Edge], bounds: Rect, (x, y): (f64, f64), window: Rect) -> Option<Edge> {
+    let grown = Rect {
+        x: window.x - 8.0,
+        y: window.y - 8.0,
+        w: window.w + 16.0,
+        h: window.h + 16.0,
+    };
+    if !grown.contains(x, y) {
+        return None;
+    }
+    open.iter().copied().find(|edge| match edge {
+        Edge::Left => x <= bounds.x + DRAG_REACH,
+        Edge::Right => x >= bounds.right() - 1.0 - DRAG_REACH,
+        Edge::Top => y <= bounds.y + DRAG_REACH,
+        Edge::Bottom => y >= bounds.bottom() - 1.0 - DRAG_REACH,
+    })
+}
+
 fn nearest_edge(candidates: &[Edge], window: Rect, bounds: Option<Rect>) -> Option<Edge> {
     let (cx, cy) = (window.x + window.w / 2.0, window.y + window.h / 2.0);
     let distance = |edge: &Edge| match bounds {
@@ -773,6 +879,18 @@ mod hyprland {
             Ok(window_info(&active))
         }
 
+        fn drag_probe(&mut self) -> Result<Option<(WindowInfo, (f64, f64))>> {
+            let active = self.hyprland.json("j/activewindow")?;
+            let Some(window) = window_info(&active) else {
+                return Ok(None);
+            };
+            let pos = self.hyprland.json("j/cursorpos")?;
+            let (Some(x), Some(y)) = (pos["x"].as_f64(), pos["y"].as_f64()) else {
+                return Ok(None);
+            };
+            Ok(Some((window, (x, y))))
+        }
+
         fn window_at(&mut self, x: f64, y: f64) -> Result<Option<WindowInfo>> {
             // Only windows on a workspace someone can see: each monitor's
             // active one (and a special one opened over it).
@@ -966,5 +1084,44 @@ mod hyprland {
         }
         parking.workspace = Some(hidden);
         parking.close();
+    }
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    const SCREEN: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 1920.0,
+        h: 1080.0,
+    };
+
+    #[test]
+    fn a_window_dragged_to_an_open_edge_goes_there() {
+        let window = Rect {
+            x: 1500.0,
+            y: 300.0,
+            w: 600.0,
+            h: 400.0,
+        };
+        assert_eq!(
+            against(&[Edge::Right], SCREEN, (1919.0, 400.0), window),
+            Some(Edge::Right)
+        );
+        // Not to a closed door, not away from the edge, not without the window.
+        assert_eq!(
+            against(&[Edge::Left], SCREEN, (1919.0, 400.0), window),
+            None
+        );
+        assert_eq!(
+            against(&[Edge::Right], SCREEN, (1800.0, 400.0), window),
+            None
+        );
+        assert_eq!(
+            against(&[Edge::Right], SCREEN, (1919.0, 1000.0), window),
+            None
+        );
     }
 }

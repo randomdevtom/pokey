@@ -769,6 +769,8 @@ pub async fn run(
     poll.tick().await;
 
     info!(door_open, friends = neighbors.len(), "pokey is running");
+    // The open edges the lender last heard of.
+    let mut lend_open: Vec<Edge> = Vec::new();
 
     loop {
         neighbors.sort_by_key(|n| n.state.edge);
@@ -786,6 +788,9 @@ pub async fn run(
             .filter(|edge| passing_to != Some(*edge))
             .collect();
         permit.send_if_modified(|p| replace(p, crossable));
+        if replace(&mut lend_open, open_edges.clone()) && lender_task.is_some() {
+            let _ = lender_tx.try_send(LenderEvent::Open(open_edges.clone()));
+        }
         let mut settings = host_settings_for(&config, &neighbors, door_open);
         settings.away_at = *visiting_now.borrow();
         if visiting_now.borrow().is_some() {

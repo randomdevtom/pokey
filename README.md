@@ -119,7 +119,8 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 ### Lend windows
 
-- Press `Ctrl+Alt+S` and the window you're using appears on your friend's computer as a real window there. (Dragging it off your screen comes later.)
+- Press `Ctrl+Alt+S`, or drag the window off your screen past a neighbor's open door (Hyprland), and it appears on their computer as a real window there.
+- Visiting, press `Ctrl+Alt+S` to take the window under your pointer home with you (the owner can turn **Visitors can take windows** off).
 - It keeps running on your computer; your friend sees a live stream and can click and type into it freely.
 - Every lent window always has a highlight border in its owner's color, so you can tell it apart from your own windows.
 - If your friend resizes it, your window resizes to match.
@@ -155,7 +156,7 @@ Pokey gives another person access to your computer, so control stays with the ow
 - [x] macOS build, installer and app (needs testing on a real Mac)
 - [ ] Lending windows from Windows and macOS
 - [x] Tray icon on Windows, menu bar icon on macOS
-- [ ] Drag a window off the screen to lend it
+- [x] Drag a window off the screen to lend it (Hyprland)
 - [x] Friends list and parties
 - [x] Battle mode
 - [x] Windows `.exe` build
