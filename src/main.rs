@@ -662,7 +662,9 @@ fn run_window(runtime: &Runtime, start: Start, hidden: bool) -> Result<()> {
         open_window,
         proxies,
         has_tray,
-        start_hidden: hidden && has_tray,
+        // Windows and macOS make their tray icon once the window's event
+        // loop runs (and open the window if they can't).
+        start_hidden: hidden && (has_tray || cfg!(any(windows, target_os = "macos"))),
     });
 
     let _ = commands.send(Command::Quit);

@@ -580,6 +580,7 @@ pub async fn run(
     let (pairing_tx, mut pairing_events) = mpsc::unbounded_channel();
     let mut door_open = config.door_on_launch();
     // Asked of the system once (on Windows it runs reg.exe), then kept.
+    crate::autostart::repair();
     let mut start_at_login = crate::autostart::enabled();
     let mut start_at_login_note = crate::autostart::note().map(str::to_string);
     let (doorman, doorman_task) = Doorman::spawn(&endpoint);

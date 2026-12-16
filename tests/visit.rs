@@ -230,10 +230,7 @@ async fn a_gun_shoots_instead_of_clicking() {
 
     h.button(true).await;
     h.button(false).await;
-    match tokio::time::timeout(TIMEOUT, h.out.recv()).await {
-        Ok(Some((ALEX, Message::Shot))) => {}
-        other => panic!("expected Shot, got {other:?}"),
-    }
+    next(&mut h, |m| matches!(m, Message::Shot).then_some(())).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         h.desktop.cursor().unwrap(),
@@ -335,11 +332,15 @@ async fn one_visitor_at_a_time() {
         ))
         .await
         .unwrap();
-    match tokio::time::timeout(TIMEOUT, h.out.recv()).await {
-        Ok(Some((SAM, Message::SendHome { reason }))) => {
-            assert_eq!(reason, HomeReason::Busy)
+    loop {
+        match tokio::time::timeout(TIMEOUT, h.out.recv()).await {
+            Ok(Some((SAM, Message::SendHome { reason }))) => {
+                assert_eq!(reason, HomeReason::Busy);
+                break;
+            }
+            Ok(Some((ALEX, Message::Ping))) => {}
+            other => panic!("expected Sam sent home busy, got {other:?}"),
         }
-        other => panic!("expected Sam sent home busy, got {other:?}"),
     }
     // Sam's input doesn't move Alex.
     h.events

@@ -249,6 +249,10 @@ struct Ui {
     state: AppState,
     window: Option<window::Id>,
     has_tray: bool,
+    /// Tries left at making the tray icon: at login the taskbar may not be
+    /// there yet.
+    #[cfg(any(windows, target_os = "macos"))]
+    tray_tries: u32,
     /// The name field, saved on Enter or with the Save button.
     name: String,
     /// The "enter their code" field.
@@ -387,6 +391,8 @@ impl Ui {
             has_tray: handles.has_tray,
             #[cfg(any(windows, target_os = "macos"))]
             systray: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            tray_tries: 30,
             code: String::new(),
             party_code: String::new(),
             adding: None,
@@ -447,15 +453,28 @@ impl Ui {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::MakeTray =>
-            {
+            Message::MakeTray => {
                 #[cfg(any(windows, target_os = "macos"))]
                 match crate::systray::SysTray::new(&self.state) {
                     Ok(tray) => {
                         self.systray = Some(tray);
                         self.has_tray = true;
                     }
-                    Err(e) => tracing::warn!("no tray icon: {e:#}"),
+                    Err(e) if self.tray_tries > 0 => {
+                        self.tray_tries -= 1;
+                        tracing::debug!("no tray icon yet ({e:#}): trying again");
+                        return Task::perform(
+                            tokio::time::sleep(std::time::Duration::from_secs(2)),
+                            |_| Message::MakeTray,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("no tray icon: {e:#}");
+                        // Started hidden, Pokey would be nowhere to see.
+                        if self.window.is_none() {
+                            return Task::done(Message::OpenWindow);
+                        }
+                    }
                 }
             }
             Message::TrayTick =>

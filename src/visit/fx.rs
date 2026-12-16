@@ -372,18 +372,35 @@ pub fn gun(weapon: Weapon, color: Color, aim: f64, kick: f64, back: f64, arrow: 
         }
         out
     };
-    // Only the square the gun can reach is worth sampling.
-    let reach = f64::from(picture.w.max(picture.h)) + 40.0;
+    // Only the box the turned picture covers is worth sampling (plus a
+    // pixel for the blur, and the outline's 2 around that).
+    let (mut lo, mut hi) = ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN));
+    for (cx, cy) in [
+        (0.0, 0.0),
+        (f64::from(picture.w), 0.0),
+        (0.0, f64::from(picture.h)),
+        (f64::from(picture.w), f64::from(picture.h)),
+    ] {
+        let (px, py) = place(
+            (cx - picture.pivot.0, cy - picture.pivot.1),
+            aim,
+            kick,
+            back,
+        );
+        lo = (lo.0.min(px), lo.1.min(py));
+        hi = (hi.0.max(px), hi.1.max(py));
+    }
     let (x0, x1) = (
-        ((anchor.0 - reach).floor() as i32).max(0),
-        ((anchor.0 + reach).ceil() as i32).min(w),
+        ((lo.0 - 2.0).floor() as i32).max(0),
+        ((hi.0 + 2.0).ceil() as i32).min(w),
     );
     let (y0, y1) = (
-        ((anchor.1 - reach).floor() as i32).max(0),
-        ((anchor.1 + reach).ceil() as i32).min(h),
+        ((lo.1 - 2.0).floor() as i32).max(0),
+        ((hi.1 + 2.0).ceil() as i32).min(h),
     );
-    // The gun itself, premultiplied, in sprite space.
-    let mut body = vec![[0.0f64; 4]; (w * h) as usize];
+    let bw = (x1 - x0).max(0);
+    // The gun itself, premultiplied, in sprite space (only its box).
+    let mut body = vec![[0.0f64; 4]; (bw * (y1 - y0).max(0)) as usize];
     for y in y0..y1 {
         for x in x0..x1 {
             // Undo the aim, the flip, the kick and the push back.
@@ -392,21 +409,24 @@ pub fn gun(weapon: Weapon, color: Color, aim: f64, kick: f64, back: f64, arrow: 
             let uy = if flip { -uy } else { uy };
             let (vx, vy) = (ux * kcos + uy * ksin, -ux * ksin + uy * kcos);
             let (qx, qy) = (vx - back, vy);
-            body[(y * w + x) as usize] = sample(qx + picture.pivot.0, qy + picture.pivot.1);
+            body[((y - y0) * bw + x - x0) as usize] =
+                sample(qx + picture.pivot.0, qy + picture.pivot.1);
         }
     }
-    let alpha = |x: i32, y: i32| -> f64 {
-        if x < 0 || y < 0 || x >= w || y >= h {
-            0.0
+    let at = |x: i32, y: i32| -> [f64; 4] {
+        if x < x0 || y < y0 || x >= x1 || y >= y1 {
+            [0.0; 4]
         } else {
-            body[(y * w + x) as usize][3]
+            body[((y - y0) * bw + x - x0) as usize]
         }
     };
+    let alpha = |x: i32, y: i32| at(x, y)[3];
     let ring = [f64::from(color.r), f64::from(color.g), f64::from(color.b)];
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let p = body[(y * w + x) as usize];
+    // Outside the box and its outline everything stays clear.
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    for y in (y0 - 2).max(0)..(y1 + 2).min(h) {
+        for x in (x0 - 2).max(0)..(x1 + 2).min(w) {
+            let p = at(x, y);
             let a = p[3].min(1.0);
             // The outline: the gun grown by 2 px, under the gun.
             let mut grown: f64 = 0.0;
@@ -419,7 +439,8 @@ pub fn gun(weapon: Weapon, color: Color, aim: f64, kick: f64, back: f64, arrow: 
             }
             let under = grown.min(1.0) * (1.0 - a);
             let byte = |v: f64| v.round().clamp(0.0, 255.0) as u8;
-            pixels.extend_from_slice(&[
+            let d = ((y * w + x) * 4) as usize;
+            pixels[d..d + 4].copy_from_slice(&[
                 byte(p[2] + ring[2] * under),
                 byte(p[1] + ring[1] * under),
                 byte(p[0] + ring[0] * under),

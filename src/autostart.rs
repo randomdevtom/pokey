@@ -150,52 +150,97 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use std::process::{Command, Stdio};
-
     use anyhow::{Result, bail};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+        System::Registry::{
+            HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
+            RegSetKeyValueW,
+        },
+    };
 
-    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const NAME: &str = "Pokey";
 
-    fn reg(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
-        use std::os::windows::process::CommandExt;
-        // No console window flashing up.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        Command::new("reg.exe")
-            .args(args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// What Windows runs for Pokey at login, if anything.
+    fn current() -> Option<String> {
+        let (key, name) = (wide(KEY), wide(NAME));
+        let mut buffer = vec![0u16; 2048];
+        let mut bytes = (buffer.len() * 2) as u32;
+        // SAFETY: the strings end in 0 and `bytes` is the buffer's size.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        buffer.truncate((bytes as usize / 2).saturating_sub(1));
+        Some(String::from_utf16_lossy(&buffer))
     }
 
     pub fn enabled() -> bool {
-        reg(&["query", KEY, "/v", "Pokey"]).is_ok_and(|s| s.success())
+        current().is_some()
+    }
+
+    fn write(command: &str) -> Result<()> {
+        let (key, name, value) = (wide(KEY), wide(NAME), wide(command));
+        // SAFETY: as above; the value's size counts its ending 0.
+        let status = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                REG_SZ,
+                value.as_ptr().cast(),
+                (value.len() * 2) as u32,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            bail!("Windows refused to change the login programs (error {status})");
+        }
+        Ok(())
     }
 
     pub fn set(on: bool) -> Result<()> {
-        let status = if on {
-            let exe = super::installed()?;
-            reg(&[
-                "add",
-                KEY,
-                "/v",
-                "Pokey",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &super::command_line(&exe),
-                "/f",
-            ])?
-        } else {
-            if !enabled() {
-                return Ok(());
-            }
-            reg(&["delete", KEY, "/v", "Pokey", "/f"])?
-        };
-        if !status.success() {
-            bail!("Windows refused to change the login programs");
+        if on {
+            let command = super::command_line(&super::installed()?);
+            write(&command)?;
+            tracing::info!(command, "Pokey starts at login");
+            return Ok(());
+        }
+        let (key, name) = (wide(KEY), wide(NAME));
+        // SAFETY: as above.
+        let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            bail!("Windows refused to change the login programs (error {status})");
         }
         Ok(())
+    }
+
+    /// Points the login entry at this Pokey again if it names another
+    /// program (an older install, or one written in another way).
+    pub fn repair() {
+        let Some(now) = current() else { return };
+        let Ok(exe) = super::installed() else { return };
+        let want = super::command_line(&exe);
+        if now != want {
+            tracing::info!(was = now, now = want, "fixing the login entry");
+            if let Err(e) = write(&want) {
+                tracing::warn!("{e:#}");
+            }
+        }
     }
 }
 
@@ -291,4 +336,10 @@ pub fn enabled() -> bool {
 /// Turns starting at login on or off.
 pub fn set(on: bool) -> Result<()> {
     platform::set(on)
+}
+
+/// At start: points a login entry left by another install at this Pokey.
+pub fn repair() {
+    #[cfg(windows)]
+    platform::repair();
 }

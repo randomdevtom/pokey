@@ -216,6 +216,8 @@ pub struct Host {
     /// My gun: where my gunman stands, which way the gun points (at my
     /// pointer), and which way it was drawn pointing.
     my_aim: (f64, f64, f64, f64),
+    /// When my gun was last drawn.
+    my_drawn_at: Instant,
     /// My desktop while my gun is out, to keep my gunman on it.
     my_bounds: Option<Rect>,
     /// When the visitor's gun and mine last fired: the shotgun and the
@@ -269,6 +271,7 @@ impl Host {
             range: None,
             my_trigger: None,
             my_gun_used: Instant::now(),
+            my_drawn_at: Instant::now(),
             my_aim: (0.0, 0.0, super::fx::AIM_LEFT, super::fx::AIM_LEFT),
             my_bounds: None,
             visitor_fired: Instant::now() - Duration::from_secs(5),
@@ -604,6 +607,11 @@ impl Host {
     }
 
     /// A visitor's gunman is walking (W, A, S or D held, gun out).
+    /// Whether the visitor has a gun out.
+    fn visitor_gun(&self) -> bool {
+        self.visit.as_ref().is_some_and(|v| v.gun.is_some())
+    }
+
     fn walking(&self) -> bool {
         self.visit
             .as_ref()
@@ -655,7 +663,11 @@ impl Host {
             let (goal_x, goal_y) = gunman_spot(self.my_bounds, x, y);
             let (gx, gy) = (gx + (goal_x - gx) * 0.12, gy + (goal_y - gy) * 0.12);
             let aim = super::effects::aim_from((gx, gy), (x, y), aim);
-            let redraw = super::effects::angle_between(aim, drawn) > super::effects::TURN_STEP;
+            let redraw = super::effects::angle_between(aim, drawn) > super::effects::TURN_STEP
+                && self.my_drawn_at.elapsed() >= super::effects::REDRAW;
+            if redraw {
+                self.my_drawn_at = Instant::now();
+            }
             let me = self.settings.borrow().me;
             overlay.show_my_gun(
                 gx,
@@ -785,9 +797,12 @@ impl Host {
                 _ = fire_at(next_round) => self.auto_fire().await,
                 _ = fire_at(my_next_round) => self.my_auto_fire().await,
                 Some(pressed) = self.triggers.1.recv() => self.on_trigger(pressed).await,
-                _ = gun_tick.tick(), if self.my_gun.is_some() || self.walking() => {
+                _ = gun_tick.tick(), if self.my_gun.is_some() || self.walking() || self.visitor_gun() => {
                     self.gun_follow();
                     self.walk();
+                    if let Some(overlay) = &self.overlay {
+                        self.effects.settle_gun(overlay);
+                    }
                 }
                 event = events.recv() => match event {
                     None => break,

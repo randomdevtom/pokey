@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tracing::debug;
@@ -43,6 +43,8 @@ struct GunLook {
     /// Which way it points (radians), and which way it was drawn pointing.
     aim: f64,
     drawn: f64,
+    /// When it was last drawn (turning redraws at most every [`REDRAW`]).
+    drawn_at: Instant,
 }
 
 /// A request to shake the screen around a hit.
@@ -107,6 +109,7 @@ impl Effects {
             shown: true,
             aim,
             drawn: aim,
+            drawn_at: Instant::now(),
         });
         self.kick.fetch_add(1, Ordering::SeqCst);
         overlay.show_gun(
@@ -124,8 +127,12 @@ impl Effects {
             look.aim = aim_from(body, target, look.aim);
             look.pos = body;
             look.target = target;
-            if angle_between(look.aim, look.drawn) > TURN_STEP && look.climb == 0.0 {
+            if angle_between(look.aim, look.drawn) > TURN_STEP
+                && look.climb == 0.0
+                && look.drawn_at.elapsed() >= REDRAW
+            {
                 look.drawn = look.aim;
+                look.drawn_at = Instant::now();
                 redraw = Some((look.weapon, look.color, look.aim));
             }
         }
@@ -135,6 +142,29 @@ impl Effects {
             redraw.map(|(weapon, color, aim)| fx::gun(weapon, color, aim, 0.0, 0.0, true)),
         );
         overlay.show_crosshair(target.0, target.1, None);
+    }
+
+    /// Draws the gun at its latest aim if a turn was left undrawn (called
+    /// on a clock while the gun is out, so it settles when the pointer stops).
+    pub fn settle_gun(&self, overlay: &Overlay) {
+        let mut redraw = None;
+        if let Some(look) = self.gun.lock().unwrap().as_mut()
+            && look.shown
+            && look.climb == 0.0
+            && look.aim != look.drawn
+            && look.drawn_at.elapsed() >= REDRAW
+        {
+            look.drawn = look.aim;
+            look.drawn_at = Instant::now();
+            redraw = Some((look.pos, look.weapon, look.color, look.aim));
+        }
+        if let Some((pos, weapon, color, aim)) = redraw {
+            overlay.show_gun(
+                pos.0,
+                pos.1,
+                Some(fx::gun(weapon, color, aim, 0.0, 0.0, true)),
+            );
+        }
     }
 
     pub fn hide_gun(&self, overlay: &Overlay) {
@@ -423,6 +453,10 @@ pub fn aim_from(body: (f64, f64), target: (f64, f64), old: f64) -> f64 {
 
 /// How far the gun turns before it's drawn again.
 pub const TURN_STEP: f64 = 0.06;
+
+/// The gun is drawn again at most this often while it turns: drawing it
+/// takes a millisecond or two, and a mouse moves 125 times a second.
+pub const REDRAW: Duration = Duration::from_millis(33);
 
 /// The smaller angle between two directions, in radians.
 pub fn angle_between(a: f64, b: f64) -> f64 {
