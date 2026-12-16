@@ -77,6 +77,50 @@ impl Image {
             rgb,
         }
     }
+
+    /// [`Image::shrunk_to_fit`], quickly: each pixel the average of four
+    /// samples rather than of everything under it. For video, where frames
+    /// a second matter more than the last bit of sharpness.
+    pub fn shrunk_fast(&self, max_w: u32, max_h: u32) -> Image {
+        let scale = (f64::from(max_w) / f64::from(self.width))
+            .min(f64::from(max_h) / f64::from(self.height))
+            .min(1.0);
+        let w = ((f64::from(self.width) * scale).round() as u32).max(1);
+        let h = ((f64::from(self.height) * scale).round() as u32).max(1);
+        if (w, h) == (self.width, self.height) {
+            return self.clone();
+        }
+        let (sw, sh) = (self.width as usize, self.height as usize);
+        // Two sample columns and rows per target one, a quarter and three
+        // quarters across it, worked out once.
+        let at = |i: u32, n: u32, of: usize, quarter: u64| -> usize {
+            ((u64::from(i) * 4 + quarter) * of as u64 / (u64::from(n) * 4)).min(of as u64 - 1)
+                as usize
+        };
+        let xs: Vec<(usize, usize)> = (0..w)
+            .map(|x| (at(x, w, sw, 1) * 3, at(x, w, sw, 3) * 3))
+            .collect();
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for (y, out) in rgb.chunks_exact_mut(w as usize * 3).enumerate() {
+            let y = y as u32;
+            let top = &self.rgb[at(y, h, sh, 1) * sw * 3..][..sw * 3];
+            let bottom = &self.rgb[at(y, h, sh, 3) * sw * 3..][..sw * 3];
+            for (pixel, &(a, b)) in out.as_chunks_mut::<3>().0.iter_mut().zip(&xs) {
+                for c in 0..3 {
+                    let sum = u16::from(top[a + c])
+                        + u16::from(top[b + c])
+                        + u16::from(bottom[a + c])
+                        + u16::from(bottom[b + c]);
+                    pixel[c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        Image {
+            width: w,
+            height: h,
+            rgb,
+        }
+    }
 }
 
 /// Grabs regions of the screen. Lives on one thread.

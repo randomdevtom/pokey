@@ -81,7 +81,7 @@ The connection is peer-to-peer and end-to-end encrypted.
 - Keep going past their far edge and you walk on to the next friend on **your** street (if that door is open too), whatever their own street looks like. You come in on the side that faces you. The bubble follows you.
 - Or **click any door** on your street, however far along: Pokey takes your pointer straight onto that screen. `pokey go left` goes to the friend next door.
 - Press `Ctrl+Alt+Q`, or `Esc` three times quickly, to snap your cursor back to your own computer. If your friend's computer stops answering, your cursor comes home by itself after a few seconds.
-- Turn on **Whole screen** and their screen fills yours instead of the bubble: H.264 video at its own size (up to 1920×1080, up to 60 fps if the owner's computer keeps up).
+- Turn on **Whole screen** and their screen fills yours instead of the bubble: H.264 video at 540p (960×540), smooth rather than sharp: up to 60 fps if the owner's computer keeps up.
 
 ### Act on the other computer
 

@@ -15,9 +15,9 @@ use openh264::{
 
 use super::screen::Image;
 
-/// Bits a second the encoder aims for: plenty for a sharp still screen,
-/// and moving video stays smooth on an ordinary home upload.
-const BITRATE: u32 = 6_000_000;
+/// Bits a second the encoder aims for: plenty for 540p, and light enough
+/// that moving video stays smooth on an ordinary home upload.
+const BITRATE: u32 = 3_000_000;
 /// A full picture this often anyway, so a lost frame heals by itself.
 const KEYFRAME_EVERY: u32 = 120;
 

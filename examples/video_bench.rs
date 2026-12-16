@@ -118,7 +118,7 @@ fn main() -> anyhow::Result<()> {
         std::hint::black_box(std::hash::Hasher::finish(&hasher));
         hash.add(t.elapsed());
         let t = Instant::now();
-        let image = video::even(image.shrunk_to_fit(FULL_W, FULL_H));
+        let image = video::even(image.shrunk_fast(FULL_W, FULL_H));
         scale.add(t.elapsed());
         if encoder.is_none() {
             encoder = Some(VideoEncoder::tuned(

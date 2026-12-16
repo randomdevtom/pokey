@@ -31,10 +31,11 @@ use crate::{
 
 pub const WIDTH: f64 = 480.0;
 pub const HEIGHT: f64 = 300.0;
-/// The largest frame sent for the full-screen view: a full HD screen at
-/// its own size; bigger ones are shrunk to this.
-pub const FULL_W: u32 = 1920;
-pub const FULL_H: u32 = 1080;
+/// The largest frame sent for the full-screen view: 540p. Smooth beats
+/// sharp here: a quarter of full HD's pixels to grab, squeeze and send, so
+/// many more frames a second.
+pub const FULL_W: u32 = 960;
+pub const FULL_H: u32 = 540;
 /// Frames a second at most; acknowledgements slow it to what the
 /// connection and the visitor's computer keep up with.
 const FPS: u64 = 30;
@@ -379,7 +380,7 @@ fn frame(
     let data = if same_picture && encoder.is_some() {
         Vec::new()
     } else {
-        let image = video::even(image.shrunk_to_fit(FULL_W, FULL_H));
+        let image = video::even(image.shrunk_fast(FULL_W, FULL_H));
         let size = (image.width, image.height);
         if encoder.as_ref().map(VideoEncoder::size) != Some(size) {
             *encoder = Some(VideoEncoder::new(size.0, size.1, VIDEO_FPS as f32)?);
