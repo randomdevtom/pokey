@@ -1578,7 +1578,7 @@ pub async fn run(
                             },
                         ));
                     }
-                    LinkEvent::Visit(Message::Video { along, cursor, owner, data }) => {
+                    LinkEvent::Visit(Message::Video { along, cursor, size, owner, data }) => {
                         // Never waited on: a visitor's side that falls
                         // behind must not stall Pokey (that froze the
                         // cursor). A dropped frame breaks the video, so a
@@ -1588,6 +1588,7 @@ pub async fn run(
                             GuestEvent::Video {
                                 along: *along,
                                 cursor: *cursor,
+                                size: *size,
                                 owner: *owner,
                                 data: data.clone(),
                             },

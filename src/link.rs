@@ -335,6 +335,15 @@ async fn session(
 
     // Reading is not cancel-safe, so it runs in its own task.
     let (msg_tx, mut messages) = mpsc::channel(16);
+    let _media_reader = AbortOnDrop(tokio::spawn({
+        let (conn, tx) = (conn.clone(), msg_tx.clone());
+        async move {
+            if let Ok(recv) = conn.accept_uni().await {
+                read_loop(recv, tx).await;
+            }
+        }
+        .in_current_span()
+    }));
     let _reader = AbortOnDrop(tokio::spawn(read_loop(recv, msg_tx).in_current_span()));
 
     let hello = messages
@@ -369,6 +378,21 @@ async fn session(
         .await?;
     }
     write_message(&mut send, &Message::Status(sent.status.clone())).await?;
+    // Pictures and files go on a stream of their own, below this one: a
+    // frame of a screen mustn't hold up the clicks and moves behind it.
+    let (media_tx, mut media_rx) = mpsc::channel::<Message>(8);
+    let _media_writer = AbortOnDrop(tokio::spawn({
+        let conn = conn.clone();
+        async move {
+            let mut stream = conn.open_uni().await?;
+            let _ = stream.set_priority(-1);
+            while let Some(message) = media_rx.recv().await {
+                write_message(&mut stream, &message).await?;
+            }
+            anyhow::Ok(())
+        }
+        .in_current_span()
+    }));
     events
         .send(LinkEvent::Connected {
             name,
@@ -384,7 +408,9 @@ async fn session(
                     // Quitting: send what's left, then say goodbye so my
                     // friend knows right away (not after a timeout).
                     while let Ok(message) = out_queue.try_recv() {
-                        write_message(&mut send, &message).await?;
+                        if !is_media(&message) {
+                            write_message(&mut send, &message).await?;
+                        }
                     }
                     let _ = send.finish();
                     let _ = tokio::time::timeout(GOODBYE, conn.closed()).await;
@@ -410,7 +436,14 @@ async fn session(
                 sent = now;
             }
             Some(message) = out_queue.recv() => {
-                write_message(&mut send, &message).await?;
+                if is_media(&message) {
+                    media_tx
+                        .send(message)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("the picture stream to my friend broke"))?;
+                } else {
+                    write_message(&mut send, &message).await?;
+                }
             }
             message = messages.recv() => match message {
                 None => return Ok(()),
@@ -429,6 +462,25 @@ async fn session(
             },
         }
     }
+}
+
+/// Messages that go on the picture stream: the big ones, and those that
+/// must stay in order with them (a lent window's start and end around its
+/// frames, a file's offer and end around its chunks).
+fn is_media(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Bubble { .. }
+            | Message::Video { .. }
+            | Message::Lend { .. }
+            | Message::LendFrame { .. }
+            | Message::LendEnded { .. }
+            | Message::FileOffer { .. }
+            | Message::FileChunk { .. }
+            | Message::FileDone { .. }
+            | Message::FileCancel { .. }
+            | Message::Log { .. }
+    )
 }
 
 async fn read_loop<R: AsyncRead + Unpin>(mut recv: R, tx: mpsc::Sender<Result<Message>>) {

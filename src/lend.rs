@@ -86,6 +86,13 @@ pub trait Parking: Send {
     /// Presses `key` (an evdev code) with `mods` held, in that window,
     /// without focusing it.
     fn send_key(&mut self, address: &str, mods: &[&str], key: u32) -> Result<()>;
+    /// Whether `window` is still where it was parked (not back on a screen
+    /// of mine, moved there by me or the compositor).
+    fn is_parked(&mut self, _window: &WindowInfo) -> bool {
+        true
+    }
+    /// A parked window closed: no longer one to bring home.
+    fn forget(&mut self, _address: &str) {}
     /// Removes the hidden monitor once nothing is parked.
     fn close(&mut self);
 }
@@ -119,6 +126,8 @@ struct Lent {
     buttons: HashSet<u32>,
     mods: Vec<u32>,
     owner_pointer: Option<(f64, f64)>,
+    /// When my friend last used it.
+    used: Instant,
 }
 
 pub struct Lender {
@@ -135,6 +144,9 @@ pub struct Lender {
     /// The window in use, where it was, where the pointer held it, and
     /// when it last moved with the pointer.
     drag: Option<DragSeen>,
+    /// The window last lent by dragging it, and when: not dragged off
+    /// again straight away.
+    drag_lent: Option<(String, Instant)>,
 }
 
 impl Lender {
@@ -157,6 +169,7 @@ impl Lender {
             lending,
             open: Vec::new(),
             drag: None,
+            drag_lent: None,
         }
     }
 
@@ -263,6 +276,7 @@ impl Lender {
                 buttons: HashSet::new(),
                 mods: Vec::new(),
                 owner_pointer: None,
+                used: Instant::now(),
             },
         );
         self.lending.send_replace(self.lent.len());
@@ -312,6 +326,7 @@ impl Lender {
         let Some(lent) = self.lent.get_mut(&id) else {
             return Ok(());
         };
+        lent.used = Instant::now();
         let point = (
             lent.rect.x + (at.0.clamp(0.0, 1.0) * lent.rect.w).min(lent.rect.w - 1.0),
             lent.rect.y + (at.1.clamp(0.0, 1.0) * lent.rect.h).min(lent.rect.h - 1.0),
@@ -408,7 +423,15 @@ impl Lender {
         };
         let moving = last_moved.is_some_and(|at| now.duration_since(at) < DRAG_STILL);
         self.drag = Some((window.address.clone(), window.rect, grip, last_moved));
-        if !moving || window.class.starts_with("pokey") {
+        let just_lent = self
+            .drag_lent
+            .as_ref()
+            .is_some_and(|(address, at)| *address == window.address && at.elapsed() < DRAG_AGAIN);
+        let lent = self
+            .lent
+            .values()
+            .any(|l| l.window.address == window.address);
+        if !moving || window.class.starts_with("pokey") || lent || just_lent {
             return;
         }
         let Ok(bounds) = self.desktop.bounds() else {
@@ -419,6 +442,17 @@ impl Lender {
         };
         info!(title = %window.title, %edge, "a window dragged off the screen");
         self.drag = None;
+        self.drag_lent = Some((window.address.clone(), Instant::now()));
+        // Let go of it for the hand still holding it: the compositor would
+        // otherwise keep dragging it back onto my screen after it's parked.
+        let _ = self
+            .emulator
+            .apply(Input::Button {
+                button: BTN_LEFT,
+                pressed: false,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
         if let Err(e) = self.lend(window, to).await {
             warn!("could not lend the dragged window: {e:#}");
             return;
@@ -434,20 +468,64 @@ impl Lender {
         let _ = self.desktop.warp(x, y);
     }
 
+    /// Lets go of buttons my friend holds on `lent` and gives my pointer
+    /// back: they borrow my real pointer for clicks, so a lost release must
+    /// never leave it stuck on the hidden monitor.
+    async fn let_go(&mut self, id: u32) {
+        let Some(lent) = self.lent.get_mut(&id) else {
+            return;
+        };
+        let buttons: Vec<u32> = lent.buttons.drain().collect();
+        let owner = lent.owner_pointer.take();
+        for button in buttons {
+            let _ = self
+                .emulator
+                .apply(Input::Button {
+                    button,
+                    pressed: false,
+                })
+                .await;
+        }
+        if let Some((x, y)) = owner {
+            let _ = self.desktop.warp(x, y);
+        }
+    }
+
     async fn check(&mut self) {
         let ids: Vec<u32> = self.lent.keys().copied().collect();
         for id in ids {
+            let stuck =
+                !self.lent[&id].buttons.is_empty() && self.lent[&id].used.elapsed() > HELD_AT_MOST;
+            if stuck {
+                warn!("your friend held a click on a lent window too long: letting go");
+                self.let_go(id).await;
+            }
             let address = self.lent[&id].window.address.clone();
-            match self.parking.window(&address).map(|w| w.map(|w| w.rect)) {
-                Ok(Some(rect)) => {
+            match self.parking.window(&address) {
+                Ok(Some(window)) if !self.parking.is_parked(&window) => {
+                    // Back on my screen (I moved it, or the compositor
+                    // did): it's home, so my friend's copy closes. Showing
+                    // it in both places would be confusing.
+                    info!(title = %window.title, "a lent window came back to your screen");
+                    self.let_go(id).await;
+                    self.parking.forget(&address);
+                    if let Some(lent) = self.lent.remove(&id) {
+                        lent.streamer.follow(None);
+                        let _ = self.out.send((lent.to, Message::LendEnded { id })).await;
+                    }
+                    self.lending.send_replace(self.lent.len());
+                }
+                Ok(Some(window)) => {
                     let lent = self.lent.get_mut(&id).expect("listed");
-                    if rect != lent.rect {
-                        lent.rect = rect;
-                        lent.streamer.follow(Some(rect));
+                    if window.rect != lent.rect {
+                        lent.rect = window.rect;
+                        lent.streamer.follow(Some(window.rect));
                     }
                 }
                 Ok(None) => {
                     info!("a lent window closed");
+                    self.let_go(id).await;
+                    self.parking.forget(&address);
                     if let Some(lent) = self.lent.remove(&id) {
                         lent.streamer.follow(None);
                         let _ = self.out.send((lent.to, Message::LendEnded { id })).await;
@@ -515,6 +593,13 @@ type DragSeen = (String, Rect, (f64, f64), Option<std::time::Instant>);
 const DRAG_EVERY: Duration = Duration::from_millis(120);
 /// A window that hasn't moved for this long isn't being dragged.
 const DRAG_STILL: Duration = Duration::from_millis(300);
+/// A window lent by dragging isn't dragged off again this soon.
+const DRAG_AGAIN: Duration = Duration::from_secs(3);
+/// The left mouse button.
+const BTN_LEFT: u32 = 0x110;
+/// A click my friend holds on a lent window with nothing else from them
+/// for this long is let go (their release got lost).
+const HELD_AT_MOST: Duration = Duration::from_secs(3);
 /// How close to an edge the pointer must be, dragging, to throw the window.
 const DRAG_REACH: f64 = 3.0;
 
@@ -1076,6 +1161,18 @@ mod hyprland {
         fn close(&mut self) {
             if self.workspace.take().is_some() {
                 let _ = self.hyprland.request(&format!("output remove {OUTPUT}"));
+            }
+        }
+
+        fn is_parked(&mut self, window: &WindowInfo) -> bool {
+            self.workspace.as_deref() == Some(window.workspace.as_str())
+        }
+
+        fn forget(&mut self, address: &str) {
+            let listed = self.parked.len();
+            self.parked.retain(|w| w.address != address);
+            if self.parked.len() != listed {
+                self.save();
             }
         }
     }

@@ -389,6 +389,7 @@ fn frame(
     Ok(Some(Message::Video {
         along: target.along,
         cursor,
+        size: (rect.w as f32, rect.h as f32),
         owner,
         data,
     }))

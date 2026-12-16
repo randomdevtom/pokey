@@ -80,6 +80,9 @@ pub enum Message {
     Video {
         along: f64,
         cursor: (f32, f32),
+        /// The part of my screen the frame shows, in my pixels: how far my
+        /// visitor's own moves take their pointer across it.
+        size: (f32, f32),
         owner: Option<(f32, f32)>,
         data: Vec<u8>,
     },

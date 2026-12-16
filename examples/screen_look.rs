@@ -41,7 +41,7 @@ fn main() -> anyhow::Result<()> {
     let overlay = overlay::Overlay::spawn()?;
     std::thread::sleep(Duration::from_millis(300));
     let (w, h) = (w as i32, h as i32);
-    let pixels = overlay::screen_sprite(&frame, (0.5, 0.5), me, w, h, None);
+    let pixels = overlay::screen_sprite(&frame, Some((0.5, 0.5)), me, w, h, None);
     overlay.show_screen(x, y, w, h, pixels);
     std::thread::sleep(Duration::from_secs_f64(seconds));
     overlay.hide_screen();

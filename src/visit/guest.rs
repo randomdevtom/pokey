@@ -93,6 +93,7 @@ pub enum GuestEvent {
     Video {
         along: f64,
         cursor: (f32, f32),
+        size: (f32, f32),
         owner: Option<(f32, f32)>,
         data: Vec<u8>,
     },
@@ -226,6 +227,7 @@ impl Guest {
         {
             overlay.hide_bubble();
             overlay.hide_screen();
+            overlay.hide_ghost();
         }
     }
 
@@ -262,22 +264,26 @@ impl Guest {
         data: &[u8],
         crossed: f64,
         battle: Option<&BattleView>,
-    ) {
+    ) -> Option<Rect> {
         let _ = self.out.try_send((to.peer, Message::BubbleAck));
         if decoder.is_none() {
             match VideoDecoder::new() {
                 Ok(made) => *decoder = Some(made),
-                Err(e) => return warn!("can't show your neighbor's screen: {e:#}"),
+                Err(e) => {
+                    warn!("can't show your neighbor's screen: {e:#}");
+                    return None;
+                }
             }
         }
         let decoded = decoder.as_mut().expect("just made").decode(data);
         match decoded {
             Ok(Some(frame)) => self.show_frame(to, along, cursor, frame, crossed, battle),
-            Ok(None) => {}
+            Ok(None) => None,
             Err(e) => {
                 debug!("video broke, asking for a fresh picture: {e:#}");
                 *decoder = None;
                 let _ = self.out.try_send((to.peer, Message::Keyframe));
+                None
             }
         }
     }
@@ -323,7 +329,8 @@ impl Guest {
     }
 
     /// Puts a picture of the neighbor's screen on mine: over my whole
-    /// monitor where I crossed, or in the bubble.
+    /// monitor where I crossed (returning where on my desktop the frame
+    /// went, for my own arrow, which is drawn on its own), or in the bubble.
     fn show_frame(
         &self,
         to: To,
@@ -332,11 +339,14 @@ impl Guest {
         frame: &Image,
         crossed: f64,
         battle: Option<&BattleView>,
-    ) {
-        let Some(overlay) = &self.overlay else { return };
+    ) -> Option<Rect> {
+        let overlay = self.overlay.as_ref()?;
         let bounds = match self.desktop.bounds() {
             Ok(bounds) => bounds,
-            Err(e) => return warn!("cannot show your neighbor's screen: {e:#}"),
+            Err(e) => {
+                warn!("cannot show your neighbor's screen: {e:#}");
+                return None;
+            }
         };
         let colors = self.colors.borrow().clone();
         let edge = to.side;
@@ -344,10 +354,17 @@ impl Guest {
             let monitors = self.desktop.monitors().unwrap_or_else(|_| vec![bounds]);
             let monitor = monitor_on(&monitors, bounds, edge, crossed);
             let (w, h) = (monitor.w.round() as i32, monitor.h.round() as i32);
-            let pixels = super::overlay::screen_sprite(frame, cursor, colors.me, w, h, battle);
+            let pixels = super::overlay::screen_sprite(frame, None, colors.me, w, h, battle);
             overlay.hide_bubble();
             overlay.show_screen(monitor.x, monitor.y, w, h, pixels);
             debug!(w, h, "showed your neighbor's whole screen");
+            let (fx, fy, fw, fh) = super::overlay::fit_frame(frame.width, frame.height, w, h);
+            Some(Rect {
+                x: monitor.x + f64::from(fx),
+                y: monitor.y + f64::from(fy),
+                w: f64::from(fw),
+                h: f64::from(fh),
+            })
         } else {
             let (x, y) = bubble_position(bounds, edge, along);
             let pixels = super::overlay::bubble_sprite(
@@ -358,8 +375,10 @@ impl Guest {
                 battle,
             );
             overlay.hide_screen();
+            overlay.hide_ghost();
             overlay.show_bubble(x, y, pixels);
             debug!("showed your neighbor's screen in the bubble");
+            None
         }
     }
 }
@@ -412,6 +431,8 @@ pub async fn run(
     let mut battle: Option<BattleView> = None;
     // Their screen's video, for this visit.
     let mut decoder: Option<VideoDecoder> = None;
+    // My own arrow over their whole screen, moved as I move.
+    let mut ghost: Option<Ghost> = None;
     // Frames shown, for the log.
     let mut shown = (std::time::Instant::now(), 0u32);
     // Last word from the friend I'm visiting.
@@ -591,6 +612,7 @@ pub async fn run(
                     visiting = Some(onward);
                     battle = None;
                     decoder = None;
+                    ghost = None;
                     heard = tokio::time::Instant::now();
                     guest.set_visiting(Some(next));
                     enter(guest, onward, along, gun);
@@ -626,16 +648,20 @@ pub async fn run(
                             .await;
                     }
                 }
-                Some((from, GuestEvent::Video { along, cursor, owner, data })) => {
+                Some((from, GuestEvent::Video { along, cursor, size, owner, data })) => {
                     if let Some(to) = visiting.filter(|to| to.peer == from) {
                         heard = tokio::time::Instant::now();
                         if let Some(view) = battle.as_mut() {
                             view.owner = owner;
                             view.owner_color = guest.colors.borrow().neighbor(from);
                         }
-                        guest
+                        let area = guest
                             .show_video(&mut decoder, to, along, cursor, &data, crossed, battle.as_ref())
                             .await;
+                        if let Some(area) = area {
+                            let color = guest.colors.borrow().me;
+                            Ghost::frame(&mut ghost, area, cursor, size).draw(guest, color);
+                        }
                         shown.1 += 1;
                         if shown.0.elapsed() >= std::time::Duration::from_secs(5) {
                             info!(
@@ -756,6 +782,7 @@ pub async fn run(
                     crate::problems::clear(crate::problems::Area::Crossing);
                     battle = None;
                     decoder = None;
+                    ghost = None;
                     guest.set_visiting(Some(to.peer));
                     crossed = along;
                     guest.portal(to, along, false);
@@ -800,6 +827,11 @@ pub async fn run(
                     {
                         swallowed = None;
                     } else if let Some(input) = to_input(event) {
+                        if let (Input::Motion { dx, dy }, Some(g)) = (&input, ghost.as_mut()) {
+                            g.moved(*dx, *dy);
+                            let color = guest.colors.borrow().me;
+                            g.draw(guest, color);
+                        }
                         let _ = guest.out.try_send((to.peer, Message::Input(input)));
                     }
                 }
@@ -896,8 +928,120 @@ const LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
 const ESCAPES: usize = 3;
 const ESCAPE_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// My own arrow over a neighbor's whole screen, drawn here: moved by my
+/// mouse at once rather than with their next frame, which comes a network
+/// trip and a video frame later. Their frames correct it when I stop.
+pub struct Ghost {
+    /// Where it is, as a fraction of their frame.
+    at: (f64, f64),
+    /// Their frame's size in their pixels (what my moves are counted in).
+    size: (f64, f64),
+    /// Where their frame is on my desktop.
+    area: Rect,
+    /// When I last moved it.
+    moved: std::time::Instant,
+    /// Since when their frames put my pointer far from it.
+    apart: Option<std::time::Instant>,
+    /// Drawn at least once (so it has its picture).
+    drawn: bool,
+}
+
+/// After I stop moving this long, their frame says where I am.
+const GHOST_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Their frames putting my pointer this far off (a fraction of the frame)
+/// for [`GHOST_SETTLE`] wins even while I move: they warped it, or it went
+/// onto another of their monitors.
+const GHOST_APART: f64 = 0.2;
+
+impl Ghost {
+    /// A frame came, `cursor` being where they have my pointer.
+    fn frame(
+        ghost: &mut Option<Ghost>,
+        area: Rect,
+        cursor: (f32, f32),
+        size: (f32, f32),
+    ) -> &mut Ghost {
+        let theirs = (f64::from(cursor.0), f64::from(cursor.1));
+        let g = ghost.get_or_insert_with(|| Ghost {
+            at: theirs,
+            size: (1.0, 1.0),
+            area,
+            moved: std::time::Instant::now() - GHOST_SETTLE,
+            apart: None,
+            drawn: false,
+        });
+        g.area = area;
+        g.size = (f64::from(size.0).max(1.0), f64::from(size.1).max(1.0));
+        let now = std::time::Instant::now();
+        let far = (g.at.0 - theirs.0).hypot(g.at.1 - theirs.1) > GHOST_APART;
+        g.apart = if far { g.apart.or(Some(now)) } else { None };
+        let settled = now.duration_since(g.moved) >= GHOST_SETTLE;
+        let stuck = g
+            .apart
+            .is_some_and(|at| now.duration_since(at) >= GHOST_SETTLE);
+        if settled || stuck {
+            g.at = theirs;
+            g.apart = None;
+        }
+        g
+    }
+
+    /// I moved my mouse by `dx`,`dy` (their pixels).
+    fn moved(&mut self, dx: f64, dy: f64) {
+        self.at = (
+            (self.at.0 + dx / self.size.0).clamp(0.0, 1.0),
+            (self.at.1 + dy / self.size.1).clamp(0.0, 1.0),
+        );
+        self.moved = std::time::Instant::now();
+    }
+
+    fn draw(&mut self, guest: &Guest, color: crate::config::Color) {
+        let Some(overlay) = &guest.overlay else {
+            return;
+        };
+        let (x, y) = (
+            self.area.x + self.at.0 * self.area.w,
+            self.area.y + self.at.1 * self.area.h,
+        );
+        overlay.show_ghost(x, y, (!self.drawn).then_some(color));
+        self.drawn = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{GHOST_SETTLE, Ghost};
+    use crate::desktop::Rect;
+
+    fn area() -> Rect {
+        Rect {
+            x: 100.0,
+            y: 0.0,
+            w: 1000.0,
+            h: 500.0,
+        }
+    }
+
+    #[test]
+    fn my_arrow_moves_at_once_and_their_frames_correct_it_when_i_stop() {
+        let mut ghost = None;
+        let g = Ghost::frame(&mut ghost, area(), (0.5, 0.5), (2000.0, 1000.0));
+        assert_eq!(g.at, (0.5, 0.5));
+        // 200 of their pixels right: a tenth of their screen, at once.
+        g.moved(200.0, 0.0);
+        assert!((g.at.0 - 0.6).abs() < 1e-9);
+        // A late frame still has me where I was: it doesn't pull me back.
+        let g = Ghost::frame(&mut ghost, area(), (0.5, 0.5), (2000.0, 1000.0));
+        assert!((g.at.0 - 0.6).abs() < 1e-9);
+        // Once I've stopped, their word goes.
+        g.moved = std::time::Instant::now() - GHOST_SETTLE;
+        let g = Ghost::frame(&mut ghost, area(), (0.61, 0.5), (2000.0, 1000.0));
+        assert!((g.at.0 - 0.61).abs() < 1e-6);
+        // It stays on their screen.
+        g.moved(-1e6, 1e6);
+        assert_eq!(g.at, (0.0, 1.0));
+    }
+
     use super::*;
 
     #[test]

@@ -81,6 +81,9 @@ enum SpriteKind {
     /// Both health bars, at the top of my screen, while a visitor and I
     /// battle.
     Hud,
+    /// My own pointer over a neighbor's whole screen while I visit, drawn
+    /// here as I move rather than waiting for their next frame.
+    Ghost,
 }
 
 impl SpriteKind {
@@ -109,6 +112,7 @@ impl SpriteKind {
         all[after + 5 + BURSTS as usize] = SpriteKind::Skull;
         all[after + 6 + BURSTS as usize] = SpriteKind::MyGun;
         all[after + 7 + BURSTS as usize] = SpriteKind::Hud;
+        all[after + 8 + BURSTS as usize] = SpriteKind::Ghost;
         all
     };
 
@@ -127,6 +131,7 @@ impl SpriteKind {
             SpriteKind::Skull => (SKULL, SKULL),
             SpriteKind::MyGun => (GUN_W, GUN_H),
             SpriteKind::Hud => (HUD_W, HUD_H),
+            SpriteKind::Ghost => (SPRITE_W, SPRITE_H),
         }
     }
 
@@ -146,6 +151,7 @@ impl SpriteKind {
             SpriteKind::Skull => (SKULL as f64 / 2.0, SKULL as f64 / 2.0),
             SpriteKind::MyGun => GUN_HOTSPOT,
             SpriteKind::Hud => (HUD_W as f64 / 2.0, HUD_H as f64 / 2.0),
+            SpriteKind::Ghost => HOTSPOT,
         }
     }
 }
@@ -199,6 +205,23 @@ impl Overlay {
     pub fn hide_cursor(&self) {
         self.send(Command::Hide {
             sprite: SpriteKind::Cursor,
+        });
+    }
+
+    /// My own pointer over the neighbor's screen, tip at `x`,`y`: with
+    /// `color` the first time, then only moved.
+    pub fn show_ghost(&self, x: f64, y: f64, color: Option<Color>) {
+        self.send(Command::Show {
+            sprite: SpriteKind::Ghost,
+            x: x - HOTSPOT.0,
+            y: y - HOTSPOT.1,
+            pixels: color.map(|c| Arc::new(cursor_sprite(c))),
+        });
+    }
+
+    pub fn hide_ghost(&self) {
+        self.send(Command::Hide {
+            sprite: SpriteKind::Ghost,
         });
     }
 
@@ -508,7 +531,7 @@ pub const HOLES: u8 = 24;
 pub const BURSTS: u8 = 4;
 /// Every sprite: screen, jolt, cursor, bubble, finger, gun, the holes, the
 /// bursts, the skull, my own gun and the health bars.
-const SPRITES: usize = 10 + HOLES as usize + BURSTS as usize;
+const SPRITES: usize = 11 + HOLES as usize + BURSTS as usize;
 
 /// The health bars at the top of the owner's screen in battle.
 pub const HUD_W: i32 = 520;
@@ -570,9 +593,22 @@ pub fn cursor_sprite(color: Color) -> Vec<u8> {
 /// A neighbor's whole screen filling `w`×`h`: scaled to fit, keeping its
 /// shape, centered on black, with the visitor's arrow at `cursor` (fractions
 /// of the frame) drawn at full size on top.
+/// Where a `fw0`×`fh0` frame goes inside a `w`×`h` picture, scaled to fit
+/// and centered: its left, top, width and height.
+pub fn fit_frame(fw0: u32, fh0: u32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let (w, h) = (w.max(1), h.max(1));
+    let (fw0, fh0) = (f64::from(fw0.max(1)), f64::from(fh0.max(1)));
+    let scale = (w as f64 / fw0).min(h as f64 / fh0);
+    let fw = ((fw0 * scale).round() as i32).clamp(1, w);
+    let fh = ((fh0 * scale).round() as i32).clamp(1, h);
+    ((w - fw) / 2, (h - fh) / 2, fw, fh)
+}
+
+/// A neighbor's whole screen, fitted into `w`×`h`, with my arrow at
+/// `cursor` (a fraction of the frame) unless that's drawn on its own.
 pub fn screen_sprite(
     frame: &Image,
-    cursor: (f32, f32),
+    cursor: Option<(f32, f32)>,
     arrow: Color,
     w: i32,
     h: i32,
@@ -589,9 +625,7 @@ pub fn screen_sprite(
         return pixels;
     }
     let scale = (w as f64 / fw0).min(h as f64 / fh0);
-    let fw = ((fw0 * scale).round() as i32).clamp(1, w);
-    let fh = ((fh0 * scale).round() as i32).clamp(1, h);
-    let (fx, fy) = ((w - fw) / 2, (h - fh) / 2);
+    let (fx, fy, fw, fh) = fit_frame(frame.width, frame.height, w, h);
     // Nearest source column for each target column, worked out once.
     let columns: Vec<usize> = (0..fw)
         .map(|x| (((x as f64 + 0.5) / scale) as u32).min(frame.width - 1) as usize)
@@ -614,6 +648,9 @@ pub fn screen_sprite(
     }
 
     // The visitor's arrow, at its real size.
+    let Some(cursor) = cursor else {
+        return pixels;
+    };
     let sprite = cursor_sprite(arrow);
     let tip_x = fx as f64 + cursor.0 as f64 * fw as f64 - HOTSPOT.0;
     let tip_y = fy as f64 + cursor.1 as f64 * fh as f64 - HOTSPOT.1;
@@ -1178,6 +1215,7 @@ mod linux {
                     SpriteKind::Skull => "pokey-skull",
                     SpriteKind::MyGun => "pokey-my-gun",
                     SpriteKind::Hud => "pokey-health",
+                    SpriteKind::Ghost => "pokey-ghost",
                 };
                 let layer = self.layer_shell.create_layer_surface(
                     qh,
@@ -1850,7 +1888,7 @@ mod tests {
             g: 255,
             b: 255,
         };
-        let pixels = screen_sprite(&frame, (2.0, 2.0), white, 8, 8, None);
+        let pixels = screen_sprite(&frame, Some((2.0, 2.0)), white, 8, 8, None);
         assert_eq!(pixels.len(), 8 * 8 * 4);
         let at = |x: usize, y: usize| &pixels[(y * 8 + x) * 4..(y * 8 + x) * 4 + 4];
         assert_eq!(at(0, 0), &[0, 0, 0, 255], "bar above");
@@ -1868,7 +1906,7 @@ mod tests {
         };
         let red = Color { r: 255, g: 0, b: 0 };
         assert_eq!(
-            screen_sprite(&frame, (0.5, 0.5), red, 3, 2, None).len(),
+            screen_sprite(&frame, Some((0.5, 0.5)), red, 3, 2, None).len(),
             3 * 2 * 4
         );
     }

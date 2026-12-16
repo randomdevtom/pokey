@@ -172,7 +172,7 @@ fn main() -> anyhow::Result<()> {
             let t = Instant::now();
             std::hint::black_box(pokey::visit::overlay::screen_sprite(
                 decoded,
-                (0.5, 0.5),
+                Some((0.5, 0.5)),
                 pokey::config::Color {
                     r: 255,
                     g: 90,
