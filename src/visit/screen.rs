@@ -134,7 +134,11 @@ pub trait Screen {
 pub fn native() -> Result<Box<dyn Screen>> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(linux::Screencopy::connect()?))
+        match linux::Screencopy::connect() {
+            Ok(screencopy) => Ok(Box::new(screencopy)),
+            Err(_) if crate::kde::running() => Ok(Box::new(Kde)),
+            Err(e) => Err(e),
+        }
     }
     #[cfg(windows)]
     {
@@ -257,6 +261,18 @@ impl Screen for FakeScreen {
             }
         }
         Ok(Image { width, height, rgb })
+    }
+}
+
+/// KDE Plasma, whose KWin has no wlr-screencopy: pictures through
+/// KWin's own screenshot interface.
+#[cfg(target_os = "linux")]
+struct Kde;
+
+#[cfg(target_os = "linux")]
+impl Screen for Kde {
+    fn grab(&mut self, rect: Rect) -> Result<Image> {
+        crate::kde::grab(rect)
     }
 }
 

@@ -19,6 +19,8 @@ pub enum Area {
     Screen,
     /// Drawing over my screen: cursors, their screen, effects.
     Overlay,
+    /// Lending a window to a friend.
+    Lending,
 }
 
 impl Area {
@@ -28,6 +30,7 @@ impl Area {
             Area::Clicks => "Visitors can't click or type here",
             Area::Screen => "Visitors can't see your screen",
             Area::Overlay => "Pokey can't draw on your screen",
+            Area::Lending => "You can't lend that window",
         }
     }
 }
@@ -48,6 +51,24 @@ pub fn set(area: Area, why: impl Into<String>) {
         }
         all.insert(area, why);
         true
+    });
+}
+
+/// Reports a one-off failure (a lend that didn't happen): it goes away on
+/// its own after a while, unless something else was reported since.
+pub fn set_briefly(area: Area, why: impl Into<String>) {
+    let why = why.into();
+    set(area, why.clone());
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        channel().send_if_modified(|all| {
+            if all.get(&area) == Some(&why) {
+                all.remove(&area);
+                true
+            } else {
+                false
+            }
+        });
     });
 }
 

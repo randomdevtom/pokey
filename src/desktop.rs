@@ -192,7 +192,8 @@ impl Desktop for FakeDesktop {
 /// Any Wayland desktop without its own way to talk to Pokey (KDE, GNOME
 /// and others): the monitors come from the compositor's outputs, and the
 /// pointer is moved with emulated input (pushed into the top-left corner,
-/// then on by the distance). Where the pointer is can't be asked.
+/// then on by the distance). Where the pointer is can't be asked, except
+/// on KDE, where KWin tells (and the pointer moves straight to a spot).
 #[cfg(target_os = "linux")]
 pub mod wayland {
     use std::sync::{Mutex, mpsc};
@@ -217,6 +218,8 @@ pub mod wayland {
     pub struct Wayland {
         outputs: Mutex<(EventQueue<State>, State)>,
         mover: mpsc::Sender<Move>,
+        /// KDE: moves straight to a spot (and KWin tells where it is).
+        kde: Option<Mutex<crate::kde::FakeInput>>,
     }
 
     struct State {
@@ -251,9 +254,19 @@ pub mod wayland {
                         let _ = reply.send(moved);
                     }
                 })?;
+            let kde = match crate::kde::FakeInput::connect() {
+                Ok(input) => Some(Mutex::new(input)),
+                Err(e) => {
+                    if crate::kde::running() {
+                        tracing::warn!("KDE: {e:#}");
+                    }
+                    None
+                }
+            };
             let desktop = Wayland {
                 outputs: Mutex::new((queue, state)),
                 mover,
+                kde,
             };
             desktop.bounds()?;
             Ok(desktop)
@@ -303,10 +316,19 @@ pub mod wayland {
         }
 
         fn cursor(&self) -> Result<(f64, f64)> {
+            if crate::kde::running() {
+                return crate::kde::cursor();
+            }
             bail!("this desktop doesn't tell where the pointer is")
         }
 
         fn warp(&self, x: f64, y: f64) -> Result<()> {
+            if let Some(kde) = &self.kde {
+                return kde
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("poisoned"))?
+                    .move_to(x, y);
+            }
             let bounds = self.bounds()?;
             // Into the corner (the desktop stops it there), then out by
             // the distance.

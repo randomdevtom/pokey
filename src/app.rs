@@ -143,9 +143,10 @@ pub enum ProxyEvent {
         /// The edge leading to whoever lent it to me.
         from: Peer,
     },
+    /// The next frame of its video.
     Frame {
         id: u32,
-        jpeg: Arc<Vec<u8>>,
+        video: Arc<Vec<u8>>,
     },
     Close {
         id: u32,
@@ -1114,10 +1115,17 @@ pub async fn run(
                         None => open_edges.clone(),
                     };
                     if candidates.is_empty() {
-                        info!("no neighbor's door is open there: nothing to lend to");
+                        let why = why_no_lend(neighbors.iter().map(|n| &n.state), to);
+                        info!("nothing to lend to: {why}");
+                        crate::problems::set_briefly(crate::problems::Area::Lending, why);
                     } else if lender_task.is_none() {
                         info!("lending windows is not supported here yet");
+                        crate::problems::set_briefly(
+                            crate::problems::Area::Lending,
+                            "Lending windows doesn't work on this desktop yet.",
+                        );
                     } else {
+                        crate::problems::clear(crate::problems::Area::Lending);
                         let _ = lender_tx.send(LenderEvent::LendFocused(candidates)).await;
                     }
                 }
@@ -2378,7 +2386,7 @@ impl Borrowed {
             let passed = &self.passed[index];
             let (to, id) = (passed.to, passed.id);
             let forward = match message {
-                Message::LendFrame { jpeg, .. } => Message::LendFrame { id, jpeg },
+                Message::LendFrame { video, .. } => Message::LendFrame { id, video },
                 _ => {
                     self.passed.remove(index);
                     Message::LendEnded { id }
@@ -2439,7 +2447,7 @@ impl Borrowed {
                     }
                 }
             }
-            Message::LendFrame { id, jpeg } => {
+            Message::LendFrame { id, video } => {
                 let Some(local) = self.local(from, id) else {
                     return;
                 };
@@ -2447,11 +2455,11 @@ impl Borrowed {
                     Borrowing::Proxies(proxies) => {
                         let _ = proxies.send(ProxyEvent::Frame {
                             id: local,
-                            jpeg: Arc::new(jpeg),
+                            video: Arc::new(video),
                         });
                     }
                     _ => {
-                        debug!(id, bytes = jpeg.len(), "lent window frame");
+                        debug!(id, bytes = video.len(), "lent window frame");
                         let _ = self.out.send((from, Message::LendFrameAck { id })).await;
                     }
                 }
@@ -2537,6 +2545,37 @@ fn host_settings_for(config: &Config, neighbors: &[Neighbor], door_open: bool) -
             })
             .collect(),
     }
+}
+
+/// Why no friend can take a window lent toward `to` (either side when
+/// `None`), in words for the window.
+fn why_no_lend<'a>(friends: impl Iterator<Item = &'a FriendState>, to: Option<Edge>) -> String {
+    let next_door: Vec<&FriendState> = friends
+        .filter(|s| s.place == 0 && s.edge.is_some_and(|e| to.is_none_or(|to| e == to)))
+        .collect();
+    if next_door.is_empty() {
+        return match to {
+            Some(edge) => {
+                format!("Nobody sits next to you on the {edge}: put a friend there on your street.")
+            }
+            None => "Nobody sits next to you on your street: put a friend there first.".into(),
+        };
+    }
+    let says: Vec<String> = next_door
+        .iter()
+        .map(|s| {
+            if !s.connected {
+                format!("{} isn't connected right now.", s.name)
+            } else if s.mismatch.is_some() {
+                format!("You or {} needs to update Pokey first.", s.name)
+            } else if s.blocked {
+                format!("You've kept {} out.", s.name)
+            } else {
+                format!("{}'s door is closed: they open it to take windows.", s.name)
+            }
+        })
+        .collect();
+    says.join(" ")
 }
 
 /// My street for the visiting side: who is on each side in order, and
@@ -2672,5 +2711,55 @@ fn friend_state(friend: &Friend) -> FriendState {
         battle: false,
         place: friend.place,
         peer: Peer::of(&friend.id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn friend(name: &str, edge: Option<Edge>, place: u32) -> FriendState {
+        FriendState {
+            id: [0; 32],
+            name: name.into(),
+            color: Color::DEFAULT,
+            edge,
+            friend: true,
+            party_ad: None,
+            guest: None,
+            connected: true,
+            door_open: true,
+            mismatch: None,
+            blocked: false,
+            beyond: Vec::new(),
+            place,
+            peer: Peer::default(),
+            battle: false,
+        }
+    }
+
+    #[test]
+    fn a_lend_that_cannot_happen_says_why() {
+        let mut lucas = friend("Lucas", Some(Edge::Right), 0);
+        lucas.connected = false;
+        let far = friend("Kim", Some(Edge::Right), 1);
+        assert_eq!(
+            why_no_lend([&lucas, &far].into_iter(), None),
+            "Lucas isn't connected right now."
+        );
+        lucas.connected = true;
+        lucas.door_open = false;
+        assert_eq!(
+            why_no_lend([&lucas].into_iter(), Some(Edge::Right)),
+            "Lucas's door is closed: they open it to take windows."
+        );
+        assert_eq!(
+            why_no_lend([&lucas].into_iter(), Some(Edge::Left)),
+            "Nobody sits next to you on the left: put a friend there on your street."
+        );
+        assert_eq!(
+            why_no_lend(std::iter::empty(), None),
+            "Nobody sits next to you on your street: put a friend there first."
+        );
     }
 }

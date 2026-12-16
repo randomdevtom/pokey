@@ -515,6 +515,14 @@ async fn start_core(start: Start, window: bool) -> Result<Core> {
         let store = Store::default_location()?;
         lock = Some(lock_single_instance(&store, replace, show_existing).await?);
         pokey::update::clean_up();
+        // KDE: KWin lets Pokey take screen pictures and move the pointer
+        // only when its launcher entry asks (read when Pokey connects).
+        #[cfg(target_os = "linux")]
+        if let Ok(exe) = pokey::update::target()
+            && let Err(e) = pokey::kde::allow_pokey(&exe)
+        {
+            tracing::warn!("KDE: {e:#}");
+        }
         pokey::lend::rescue_left_behind(&store.dir().join(pokey::lend::PARKED_FILE));
         updates_from = Some(store.clone());
         let endpoint = link::bind_endpoint(store.secret_key()?).await?;

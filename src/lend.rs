@@ -27,15 +27,23 @@ use crate::{
     protocol::{Input, Message, Outbox, Peer},
     visit::{
         Emulator,
-        bubble::{STALL, encode},
-        screen::{Image, Screen},
+        bubble::STALL,
+        screen::{Image, Screen, prefetching},
+        video::{self, Tuning, VideoEncoder},
     },
 };
 
-const FPS: u64 = 20;
-const IN_FLIGHT: usize = 2;
-/// Wider frames are scaled down before sending.
-const MAX_FRAME_WIDTH: u32 = 1600;
+/// A lent window is H.264 video, like the full-screen view: smooth
+/// rather than sharp.
+const FPS: u64 = 30;
+/// Frames on their way at once: enough to keep a far friend's stream
+/// going while acknowledgements come back.
+const IN_FLIGHT: usize = 6;
+/// Bigger windows are scaled down to fit this before sending.
+const MAX_FRAME_WIDTH: u32 = 1280;
+const MAX_FRAME_HEIGHT: u32 = 800;
+/// Bits a second for a lent window's video.
+const BITRATE: u32 = 3_000_000;
 /// How often lent windows are checked (still there? resized?).
 const CHECK_EVERY: Duration = Duration::from_millis(500);
 
@@ -189,8 +197,13 @@ impl Lender {
                 event = events.recv() => match event {
                     None => break,
                     Some(LenderEvent::LendFocused(candidates)) => {
-                        if let Err(e) = self.lend_focused(&candidates).await {
-                            warn!("could not lend the window: {e:#}");
+                        use crate::problems::{Area, clear, set_briefly};
+                        match self.lend_focused(&candidates).await {
+                            Ok(()) => clear(Area::Lending),
+                            Err(e) => {
+                                warn!("could not lend the window: {e:#}");
+                                set_briefly(Area::Lending, lend_problem(&e));
+                            }
                         }
                     }
                     Some(LenderEvent::Open(open)) => {
@@ -222,6 +235,7 @@ impl Lender {
     }
 
     async fn lend_focused(&mut self, candidates: &[(Edge, Peer)]) -> Result<()> {
+        // (The words of these errors are matched in `lend_problem`.)
         let Some(window) = self.parking.focused()? else {
             bail!("no window is focused");
         };
@@ -710,12 +724,14 @@ fn stream(
     in_flight: Arc<AtomicUsize>,
     out: Outbox,
 ) {
-    let mut grabber = match screen() {
+    // The next picture is grabbed while the last one is encoded.
+    let mut grabber = match prefetching(Arc::new(screen)) {
         Ok(grabber) => grabber,
         Err(e) => return warn!("cannot capture a lent window: {e:#}"),
     };
     let period = Duration::from_millis(1000 / FPS);
     let mut last: Option<Image> = None;
+    let mut encoder: Option<VideoEncoder> = None;
     let mut started_once = false;
     let mut last_sent = Instant::now();
     loop {
@@ -723,9 +739,13 @@ fn stream(
         if target.has_changed().is_err() {
             return;
         }
-        // A frame dropped on the way never gets its acknowledgement.
-        if last_sent.elapsed() > STALL {
+        // A frame dropped on the way never gets its acknowledgement; the
+        // friend's decoder lost track too, so start a fresh picture.
+        if last_sent.elapsed() > STALL && in_flight.load(Ordering::Relaxed) > 0 {
             in_flight.store(0, Ordering::Relaxed);
+            if let Some(encoder) = &mut encoder {
+                encoder.keyframe();
+            }
         }
         let current = *target.borrow();
         match current {
@@ -735,18 +755,15 @@ fn stream(
                 started_once = true;
                 match grabber.grab(rect) {
                     Ok(image) if last.as_ref() != Some(&image) => {
-                        let scaled = if image.width > MAX_FRAME_WIDTH {
-                            let height = image.height * MAX_FRAME_WIDTH / image.width;
-                            image.resized(MAX_FRAME_WIDTH, height)
-                        } else {
-                            image.clone()
-                        };
-                        match encode(&scaled) {
-                            Ok(jpeg) => {
+                        let frame =
+                            video::even(image.shrunk_fast(MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT));
+                        match video_frame(&mut encoder, &frame) {
+                            Ok(data) if data.is_empty() => {}
+                            Ok(data) => {
                                 in_flight.fetch_add(1, Ordering::Relaxed);
                                 last_sent = Instant::now();
                                 if out
-                                    .blocking_send((to, Message::LendFrame { id, jpeg }))
+                                    .blocking_send((to, Message::LendFrame { id, video: data }))
                                     .is_err()
                                 {
                                     return;
@@ -764,6 +781,36 @@ fn stream(
         }
         std::thread::sleep(period.saturating_sub(started.elapsed()));
     }
+}
+
+/// What a failed lend tells the person, in the window.
+fn lend_problem(e: &anyhow::Error) -> String {
+    let said = format!("{e:#}");
+    if said.contains("no window is focused") {
+        "Click the window you want to lend first, then press the lend keys again.".into()
+    } else if said.contains("one of Pokey's windows") {
+        "That's a Pokey window: pass a borrowed one on with the buttons on its bar.".into()
+    } else {
+        format!("It didn't work: {said}")
+    }
+}
+
+/// Encodes `frame`, with a new encoder (and so a fresh picture) when the
+/// window changed size.
+fn video_frame(encoder: &mut Option<VideoEncoder>, frame: &Image) -> Result<Vec<u8>> {
+    let size = (frame.width, frame.height);
+    if encoder.as_ref().map(VideoEncoder::size) != Some(size) {
+        *encoder = Some(VideoEncoder::tuned(
+            size.0,
+            size.1,
+            FPS as f32,
+            Tuning {
+                bitrate: BITRATE,
+                ..Tuning::default()
+            },
+        )?);
+    }
+    encoder.as_mut().expect("made above").encode(frame)
 }
 
 /// Parking for the simulated friend: one imaginary window that only logs.

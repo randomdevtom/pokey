@@ -17,7 +17,7 @@ pub const ALPN: &[u8] = b"pokey/0";
 pub const PARTY_ALPN: &[u8] = b"pokey/party/0";
 
 /// Bumped on incompatible changes to [`Message`].
-pub const PROTOCOL_VERSION: u16 = 12;
+pub const PROTOCOL_VERSION: u16 = 13;
 
 /// Upper bound on one frame, to reject garbage before allocating.
 const MAX_FRAME: u32 = 4 << 20;
@@ -99,8 +99,9 @@ pub enum Message {
         /// row (none: the sender's own).
         by: Option<Profile>,
     },
-    /// Owner → friend: what a lent window looks like now.
-    LendFrame { id: u32, jpeg: Vec<u8> },
+    /// Owner → friend: the next H.264 frame of a lent window's video
+    /// (every one in order: each builds on the ones before).
+    LendFrame { id: u32, video: Vec<u8> },
     /// Friend → owner: got a frame of a lent window, send the next.
     LendFrameAck { id: u32 },
     /// Friend → owner: input on a lent window; `at` is the pointer, as a
@@ -582,7 +583,7 @@ mod tests {
             },
             Message::LendFrame {
                 id: 3,
-                jpeg: vec![1, 2, 3],
+                video: vec![1, 2, 3],
             },
             Message::LendFrameAck { id: 3 },
             Message::LendInput {

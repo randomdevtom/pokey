@@ -76,8 +76,15 @@ impl Harness {
     async fn frame(&mut self) -> u32 {
         loop {
             match timeout(Duration::from_secs(3), self.out.recv()).await {
-                Ok(Some((_, Message::LendFrame { id, jpeg }))) => {
-                    assert!(!jpeg.is_empty());
+                Ok(Some((_, Message::LendFrame { id, video }))) => {
+                    // The first frame of the video is a whole picture of
+                    // the window (the fake one is 640x420).
+                    let mut decoder = pokey::visit::video::VideoDecoder::new().unwrap();
+                    let picture = decoder
+                        .decode(&video)
+                        .expect("real video")
+                        .expect("a whole picture");
+                    assert_eq!((picture.width, picture.height), (640, 420));
                     return id;
                 }
                 Ok(Some(_)) => {}

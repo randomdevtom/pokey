@@ -527,6 +527,14 @@ impl Ui {
                 {
                     self.confirm_forget = None;
                 }
+                // A lend that didn't happen: the lend key works with the
+                // window closed, so say so where it's seen.
+                let lending = crate::problems::Area::Lending;
+                if let Some(why) = state.problems.get(&lending)
+                    && self.state.problems.get(&lending) != Some(why)
+                {
+                    notify(lending.title(), why);
+                }
                 // Someone offers me a file: a desktop notification, or (with
                 // none) the window, opened if closed but never pulled to the
                 // front: I might be typing somewhere else.
@@ -858,13 +866,13 @@ impl Ui {
                 self.proxy_windows.insert(id, window);
                 open.map(|_| Message::WindowOpened)
             }
-            ProxyEvent::Frame { id, jpeg } => {
+            ProxyEvent::Frame { id, video } => {
                 if let Some(proxy) = self
                     .proxy_windows
                     .get(&id)
                     .and_then(|window| self.proxies.get_mut(window))
                 {
-                    proxy.show(&jpeg);
+                    proxy.show(&video);
                     self.send(Command::BorrowedFrameShown { id });
                 }
                 Task::none()

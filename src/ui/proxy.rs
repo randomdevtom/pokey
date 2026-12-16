@@ -14,7 +14,7 @@ use crate::{
     config::{Color, Edge},
     keys,
     protocol::{Input, Peer},
-    visit::bubble,
+    visit::video::VideoDecoder,
 };
 
 /// The frame around the picture, in the owner's color.
@@ -37,6 +37,9 @@ pub struct Proxy {
     from: Peer,
     /// The latest picture and its size in pixels.
     frame: Option<(image::Handle, u32, u32)>,
+    /// Turns the window's video back into pictures (made at the first
+    /// frame).
+    decoder: Option<VideoDecoder>,
     /// The window's size.
     size: Size,
     cursor: Option<Point>,
@@ -63,6 +66,7 @@ impl Proxy {
             color,
             from,
             frame: None,
+            decoder: None,
             size: outer(size),
             cursor: None,
             last_at: (0.5, 0.5),
@@ -90,10 +94,22 @@ impl Proxy {
         format!("{} (lent by {})", self.title, self.owner)
     }
 
-    /// Shows a new frame; `false` if it could not be decoded.
-    pub fn show(&mut self, jpeg: &[u8]) -> bool {
-        match bubble::decode(jpeg) {
-            Ok(frame) => {
+    /// Shows the next frame of the window's video; `false` if there's no
+    /// picture from it (yet).
+    pub fn show(&mut self, video: &[u8]) -> bool {
+        if self.decoder.is_none() {
+            match VideoDecoder::new() {
+                Ok(decoder) => self.decoder = Some(decoder),
+                Err(e) => {
+                    tracing::warn!("cannot show a lent window: {e:#}");
+                    return false;
+                }
+            }
+        }
+        let decoder = self.decoder.as_mut().expect("made above");
+        match decoder.decode(video) {
+            Ok(None) => false,
+            Ok(Some(frame)) => {
                 let mut rgba = Vec::with_capacity(frame.rgb.len() / 3 * 4);
                 for pixel in frame.rgb.as_chunks::<3>().0 {
                     rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);

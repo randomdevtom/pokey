@@ -10,6 +10,8 @@ pub mod eject;
 pub mod fake_friend;
 pub mod files;
 pub mod icon;
+#[cfg(target_os = "linux")]
+pub mod kde;
 pub mod keys;
 pub mod lend;
 pub mod link;

@@ -114,16 +114,43 @@ impl Emulator {
 #[derive(Default)]
 struct Native {
     emulation: Option<InputEmulation>,
+    /// KDE: KWin's own fake input, with no permission dialog.
+    #[cfg(target_os = "linux")]
+    kde: Option<crate::kde::FakeInput>,
     pressed: Vec<u32>,
     caps_locked: bool,
 }
 
 impl Native {
     async fn apply(&mut self, input: Input) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.emulation.is_none() && crate::kde::running() {
+            if self.kde.is_none() {
+                self.kde = Some(crate::kde::FakeInput::connect()?);
+                info!("input emulation ready (KWin)");
+            }
+            let kde = self.kde.as_mut().expect("just made");
+            let result = match input {
+                Input::Motion { dx, dy } => kde.motion(dx, dy),
+                Input::Button { button, pressed } => kde.button(button, pressed),
+                Input::Scroll { axis, value } => kde.axis(u32::from(axis), value),
+                // A notch is 120; KWin scrolls 15 a notch.
+                Input::ScrollDiscrete { axis, value } => {
+                    kde.axis(u32::from(axis), f64::from(value) / 120.0 * 15.0)
+                }
+                Input::Key { key, pressed } => kde.key(key, pressed),
+            };
+            if result.is_err() {
+                // KWin went away: connect again next time.
+                self.kde = None;
+            }
+            return result;
+        }
         let Native {
             emulation,
             pressed,
             caps_locked,
+            ..
         } = self;
         if emulation.is_none() {
             let mut created = InputEmulation::new(None).await?;
