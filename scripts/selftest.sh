@@ -60,7 +60,11 @@ kill "$P" 2>/dev/null; wait "$P" 2>/dev/null
 perl -pi -e 's/\e\[[0-9;]*m//g' "$LOG"
 echo "----- log -----"; cat "$LOG"; echo "---------------"
 has() { grep -aq "$1" "$LOG" && echo yes || echo no; }
-visit=$(grep -a "fake friend saw your screen in their bubble" "$LOG" | tail -1)
+# The fullest visit: one cut short (the friend went home as I crossed)
+# says nothing.
+visit=$(grep -a "fake friend saw your screen in their bubble" "$LOG" \
+  | awk '{ s = 0; f = 0; if (match($0, /shots=[0-9]+/)) s = substr($0, RSTART + 6, RLENGTH - 6); if (match($0, /frames=[0-9]+/)) f = substr($0, RSTART + 7, RLENGTH - 7); print s * 100000 + f "\t" $0 }' \
+  | sort -n | tail -1 | cut -f2-)
 frames=$(echo "$visit" | sed -n 's/.*frames=\([0-9]*\).*/\1/p')
 shots=$(echo "$visit" | sed -n 's/.*shots=\([0-9]*\).*/\1/p')
 panics=$(grep -ac "panicked" "$LOG")
