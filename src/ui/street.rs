@@ -734,11 +734,14 @@ impl Street {
     }
 
     fn label(&self, frame: &mut Frame, cx: f32, door: &Door, max: usize) {
+        // A name a little too long is written smaller before it's cut.
+        let long = door.name.chars().count() > max;
+        let (max, size) = if long { (max + 3, 12.5) } else { (max, 15.0) };
         frame.fill_text(Text {
             content: fit(&door.name, max),
             position: Point::new(cx, GROUND + 32.0),
             color: if door.online { text_color() } else { muted() },
-            size: 15.0.into(),
+            size: size.into(),
             font: BOLD,
             align_x: alignment::Horizontal::Center.into(),
             align_y: alignment::Vertical::Center,
@@ -794,7 +797,7 @@ impl Street {
             ..Text::default()
         });
         frame.fill_text(Text {
-            content: if short { "Add" } else { "Add a door" }.into(),
+            content: if short { "Add" } else { "Add a friend" }.into(),
             position: Point::new(cx, GROUND + 32.0),
             color: if adding || hovered {
                 text_color()
@@ -808,7 +811,10 @@ impl Street {
             ..Text::default()
         });
         frame.fill_text(Text {
-            content: format!("{} end", if edge == Edge::Left { "left" } else { "right" }),
+            content: format!(
+                "on the {}",
+                if edge == Edge::Left { "left" } else { "right" }
+            ),
             position: Point::new(cx, GROUND + 51.0),
             color: muted(),
             size: 12.0.into(),

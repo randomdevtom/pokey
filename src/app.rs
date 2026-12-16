@@ -55,9 +55,6 @@ pub struct AppState {
     pub party: Option<PartyView>,
     /// How joining a party went, while it's going or when it failed.
     pub party_note: Option<String>,
-    /// A short code inviting one person to my party: `None` without one,
-    /// empty while it's being made.
-    pub party_invite: Option<String>,
     /// Pokey starts (hidden) when I log in.
     pub start_at_login: bool,
     /// Why starting at login may not work here, or why turning it on
@@ -262,7 +259,7 @@ pub struct PartyView {
     /// It's mine: I can reorder and remove people.
     pub hosting: bool,
     pub host_name: String,
-    /// Anyone with it can join.
+    /// The short code: anyone with it can join while the host is online.
     pub code: String,
     /// The host's battle switch, which counts for everyone.
     pub battle: bool,
@@ -343,8 +340,6 @@ pub enum Command {
     /// Joins a party with its code: the long one, or a short invite.
     JoinPartyCode(String),
     /// Makes a short code that lets one person into my party.
-    InviteToParty,
-    CancelInvite,
     LeaveParty,
     /// Host: moves someone one place on in the circle (or back).
     PartyMove {
@@ -448,13 +443,9 @@ pub enum FileTo {
     Friend([u8; 32]),
 }
 
-/// How a short party invite is going.
+/// How a typed-in short party code is going.
 enum InviteEvent {
-    /// The code to read out.
-    Code(String),
-    /// The invited person got the party code (or it failed).
-    Sent(Result<()>),
-    /// A typed-in invite turned into the long party code.
+    /// It turned into the long party code (or it failed).
     Redeemed(Result<String>),
 }
 
@@ -617,8 +608,9 @@ pub async fn run(
     let mut _party_join: Option<AbortOnDrop<()>> = None;
     // Short invite codes: made for one person, or typed in to join.
     let (invite_tx, mut invites) = mpsc::unbounded_channel::<InviteEvent>();
-    let mut party_invite: Option<String> = None;
     let mut _invite_task: Option<AbortOnDrop<()>> = None;
+    // While I host a party: its short code, handed out to whoever types it.
+    let mut party_door: Option<(String, AbortOnDrop<()>)> = None;
 
     // Visiting: the host shows a visitor on my screen, the guest takes my
     // cursor to a neighbor's. Both talk to neighbors through `out`.
@@ -822,6 +814,19 @@ pub async fn run(
     let mut lend_open: Vec<(Edge, Peer)> = Vec::new();
 
     loop {
+        let hosting = config
+            .party
+            .as_ref()
+            .filter(|p| p.host == my_id)
+            .map(|p| (p.short_code(), p.code()));
+        if hosting.as_ref().map(|(short, _)| short) != party_door.as_ref().map(|(short, _)| short) {
+            party_door = hosting.map(|(short, long)| {
+                info!(code = %short, "handing out the party code");
+                let task =
+                    tokio::spawn(pairing::host_party_code(short.clone(), long).in_current_span());
+                (short, AbortOnDrop(task))
+            });
+        }
         neighbors.sort_by_key(|n| (n.state.edge.map(|e| e == Edge::Right), n.state.place));
         let circle: Option<Vec<Peer>> = config
             .party
@@ -861,7 +866,6 @@ pub async fn run(
             guns: crate::protocol::shop(),
             party: party_view(&config, &neighbors, my_id),
             party_note: party_note.clone(),
-            party_invite: party_invite.clone(),
             start_at_login,
             start_at_login_note: start_at_login_note.clone(),
             me: config.me.clone(),
@@ -1254,25 +1258,6 @@ pub async fn run(
                         Err(e) => warn!("bad party host: {e}"),
                     }
                 }
-                Some(Command::InviteToParty) => {
-                    if let Some(party) = &config.party {
-                        let code = party.code();
-                        let events = invite_tx.clone();
-                        party_invite = Some(String::new());
-                        _invite_task = Some(AbortOnDrop(tokio::spawn(async move {
-                            let shown = events.clone();
-                            let result = pairing::invite(&code, move |short| {
-                                let _ = shown.send(InviteEvent::Code(short.to_string()));
-                            })
-                            .await;
-                            let _ = events.send(InviteEvent::Sent(result));
-                        }.in_current_span())));
-                    }
-                }
-                Some(Command::CancelInvite) => {
-                    _invite_task = None;
-                    party_invite = None;
-                }
                 Some(Command::JoinPartyCode(code)) if pairing::is_short_code(&code) => {
                     party_note = Some("Looking up that code…".into());
                     let events = invite_tx.clone();
@@ -1467,15 +1452,6 @@ pub async fn run(
                 }
             }
             Some(event) = invites.recv() => match event {
-                InviteEvent::Code(code) => party_invite = Some(code),
-                InviteEvent::Sent(result) => {
-                    _invite_task = None;
-                    party_invite = None;
-                    if let Err(e) = result {
-                        info!("the party invite didn't go through: {e:#}");
-                        party_note = Some(format!("The invite didn't go through: {e:#}"));
-                    }
-                }
                 InviteEvent::Redeemed(Ok(code)) => {
                     _invite_task = None;
                     match crate::config::parse_party_code(&code) {
@@ -1926,7 +1902,7 @@ fn party_view(config: &Config, neighbors: &[Neighbor], me: EndpointId) -> Option
     Some(PartyView {
         hosting: party.host == me,
         host_name,
-        code: party.code(),
+        code: party.short_code(),
         battle: party.battle,
         members: party
             .members

@@ -264,7 +264,31 @@ impl Party {
     pub fn code(&self) -> String {
         party_code(self.host, self.token)
     }
+
+    /// The party's short code, like `4821-otter-mango`: the same for the
+    /// whole party, for anyone, while the host is online (the host's Pokey
+    /// hands out the long [`Party::code`] to whoever types it in).
+    pub fn short_code(&self) -> String {
+        let t = self.token;
+        format!(
+            "{}-{}-{}",
+            1000 + t % 9000,
+            PARTY_WORDS[((t >> 16) % 64) as usize],
+            PARTY_WORDS[((t >> 22) % 64) as usize]
+        )
+    }
 }
+
+/// Words for short party codes: short, easy to say and to spell.
+const PARTY_WORDS: [&str; 64] = [
+    "otter", "mango", "rocket", "pickle", "tiger", "lemon", "cactus", "piano", "comet", "waffle",
+    "panda", "violin", "turtle", "banjo", "maple", "noodle", "falcon", "pepper", "igloo", "walrus",
+    "cherry", "dragon", "muffin", "parrot", "zebra", "candle", "hammer", "kitten", "ladder",
+    "magnet", "nugget", "orbit", "pebble", "quartz", "raven", "saddle", "tulip", "unicorn",
+    "velvet", "wizard", "yogurt", "anchor", "button", "cookie", "donut", "engine", "feather",
+    "garlic", "hippo", "island", "jungle", "koala", "lizard", "meteor", "nectar", "olive",
+    "puzzle", "rabbit", "salmon", "tomato", "toast", "basket", "pirate", "planet",
+];
 
 /// A party code: the host's id and the secret, in letters and digits.
 pub fn party_code(host: EndpointId, token: u64) -> String {
@@ -692,6 +716,22 @@ mod tests {
             name: format!("m{n}"),
             color: Color::DEFAULT,
         }
+    }
+
+    #[test]
+    fn a_party_has_one_short_code_for_everyone() {
+        let party = |token| Party {
+            host: iroh::SecretKey::from_bytes(&[7; 32]).public(),
+            token,
+            battle: false,
+            members: Vec::new(),
+        };
+        let code = party(0x1234_5678_9abc_def0).short_code();
+        assert_eq!(code, party(0x1234_5678_9abc_def0).short_code());
+        assert!(crate::pairing::is_short_code(&code), "{code}");
+        let number: u32 = code.split('-').next().unwrap().parse().unwrap();
+        assert!((1000..10000).contains(&number), "{code}");
+        assert_ne!(code, party(42).short_code());
     }
 
     #[test]

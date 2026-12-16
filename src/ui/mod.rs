@@ -393,7 +393,13 @@ impl Ui {
             adding_friend: false,
             selected: None,
             sheet: false,
-            tab: Tab::Row,
+            // POKEY_TAB picks the first tab (for screenshots of the window).
+            tab: match std::env::var("POKEY_TAB").as_deref() {
+                Ok("friends") => Tab::Friends,
+                Ok("files") => Tab::Files,
+                Ok("settings") => Tab::Settings,
+                _ => Tab::Row,
+            },
             confirm_forget: None,
             street_menu: None,
             proxies: HashMap::new(),
@@ -1144,7 +1150,7 @@ impl Ui {
             .count();
         let mut list = column![
             row![
-                text(format!("Add a door at the {} end", side_name(edge)))
+                text(format!("Add a friend on the {}", side_name(edge)))
                     .size(15)
                     .font(BOLD),
                 space::horizontal(),
@@ -1641,7 +1647,7 @@ impl Ui {
             .filter(|p| p.members.len() >= 2 || p.hosting);
         let Some(party) = party else {
             body = body.push(
-                text("Everyone in a party sits in a circle: your pointer goes round from screen to screen. Friends of friends can come too.")
+                text("A party puts everyone on one street that goes round in a circle, friends of friends too. Start one and share its code, or type in a friend's.")
                     .size(13)
                     .color(muted()),
             );
@@ -1654,7 +1660,7 @@ impl Ui {
             let code = self.party_code.trim().to_string();
             body = body.push(
                 row![
-                    text_input("Their code, like 7-guitar-ocean", &self.party_code)
+                    text_input("Party code, like 4821-otter-mango", &self.party_code)
                         .on_input(Message::PartyCodeChanged)
                         .on_submit(Message::Party(Command::JoinPartyCode(code.clone())))
                         .padding(8)
@@ -1675,61 +1681,22 @@ impl Ui {
 
         body = body.push(
             text(if party.hosting {
-                "Your party. Invite people with a short code, one code per person.".to_string()
+                "Your party. Anyone with this code can join while your Pokey is on.".to_string()
             } else {
-                format!("{}'s party.", party.host_name)
+                format!(
+                    "{}'s party. Share the code to bring more people (it works while {} is online).",
+                    party.host_name, party.host_name
+                )
             })
             .size(13)
             .color(muted()),
         );
-        let invite: Element<'_, Message> = match self.state.party_invite.as_deref() {
-            None => button(text("Invite someone").size(14))
-                .padding([8, 14])
-                .style(primary_button)
-                .on_press(Message::Party(Command::InviteToParty))
-                .into(),
-            Some("") => row![
-                text("Getting a code…").size(14),
-                space::horizontal(),
-                button(text("Cancel").size(13))
-                    .padding([6, 12])
-                    .style(secondary_button)
-                    .on_press(Message::Party(Command::CancelInvite)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-            Some(code) => column![
-                row![
-                    text(code.to_string()).size(22).font(MONO),
-                    space::horizontal(),
-                    button(text("Copy").size(13))
-                        .padding([6, 12])
-                        .style(secondary_button)
-                        .on_press(Message::CopyCode(code.to_string())),
-                    button(text("Cancel").size(13))
-                        .padding([6, 12])
-                        .style(secondary_button)
-                        .on_press(Message::Party(Command::CancelInvite)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text("They type it in under Party on their Friends tab. Waiting for them…")
-                    .size(12)
-                    .color(muted()),
-            ]
-            .spacing(6)
-            .into(),
-        };
-        body = body.push(invite);
         body = body.push(
             row![
-                text("Or a link-style code for a group chat, good for everyone:")
-                    .size(12)
-                    .color(muted())
-                    .width(Length::Fill),
-                button(text("Copy long code").size(12))
-                    .padding([5, 10])
+                text(party.code.clone()).size(22).font(MONO),
+                space::horizontal(),
+                button(text("Copy").size(13))
+                    .padding([6, 12])
                     .style(secondary_button)
                     .on_press(Message::CopyCode(party.code.clone())),
             ]
@@ -1850,13 +1817,13 @@ impl Ui {
             ]
             .spacing(8);
             if !in_party {
-                let mut seats = row![text("Sits:").size(13).color(muted())]
+                let mut seats = row![text("On my street:").size(13).color(muted())]
                     .spacing(6)
                     .align_y(Alignment::Center);
                 let options = [
-                    (None, "off the street"),
-                    (Some(Edge::Left), "left"),
-                    (Some(Edge::Right), "right"),
+                    (None, "no"),
+                    (Some(Edge::Left), "on the left"),
+                    (Some(Edge::Right), "on the right"),
                 ];
                 for (seat, label) in options {
                     let here = friend.edge == seat;
@@ -2141,9 +2108,9 @@ impl Ui {
                     .text_size(14)
                     .on_toggle(Message::Battle),
                 format!(
-                    "With a neighbor who has it on too: shoot each other's pointers. \
-                     Pointers have 100 health; at zero they're out for 5 s. No flicking. \
-                     At home, {} pulls your gun and clicks fire it (Hyprland and Windows).",
+                    "With a friend who has it on too, you can shoot each other: a visitor's \
+                     gunman and the owner's pointer have 100 health, and at zero they're out \
+                     for 5 s. No flicking in battle. {} pulls a gun, at home or visiting.",
                     KEYS[2]
                 ),
             ),
@@ -2153,7 +2120,7 @@ impl Ui {
                     .label(format!("Update automatically (Pokey {})", crate::update::CURRENT))
                     .text_size(14)
                     .on_toggle(Message::AutoUpdate),
-                "New versions install when nothing is going on. Everyone in a row needs the same one.",
+                "New versions install when you're not using Pokey. You and your friends need the same version to connect.",
             ),
             setting(
                 toggler(self.state.start_at_login)

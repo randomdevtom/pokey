@@ -108,31 +108,61 @@ fn invite_config() -> AppConfig<serde_json::Value> {
     }
 }
 
-/// Makes a short code (like `7-guitar-ocean`) for one person to join a
-/// party with, hands it to `show_code`, and gives them the long party code
-/// when they type it in.
-pub async fn invite(party_code: &str, show_code: impl FnOnce(&str)) -> Result<()> {
-    let mailbox = MailboxConnection::create(invite_config(), CODE_WORDS)
+/// Waits on the party's fixed short code until one person types it in, and
+/// gives them the long party code. The host runs it again and again, so the
+/// same code works for everyone.
+pub async fn host_once(code: &str, party_code: &str) -> Result<()> {
+    let code: Code = code
+        .trim()
+        .parse()
+        .map_err(|e| anyhow!("bad party code: {e}"))?;
+    // Claims the nameplate if nobody holds it yet.
+    let mailbox = MailboxConnection::connect(invite_config(), code, true)
         .await
         .context("could not reach the pairing server")?;
-    show_code(&mailbox.code().to_string());
     let mut wormhole = Wormhole::connect(mailbox)
         .await
-        .context("the invite failed (wrong code?)")?;
+        .context("someone typed the party code wrong")?;
     wormhole.send_json(&party_code).await?;
     wormhole.close().await?;
     Ok(())
 }
 
-/// Turns a short invite code into the long party code.
+/// Hands out the long party code to everyone who types in the short one,
+/// one after another, until aborted.
+pub async fn host_party_code(code: String, party_code: String) {
+    loop {
+        match host_once(&code, &party_code).await {
+            Ok(()) => tracing::info!("someone joined with the party code"),
+            Err(e) => {
+                tracing::debug!("party code: {e:#}");
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        }
+    }
+}
+
+/// Turns a short party code into the long one. The host's Pokey may be
+/// between two people for a moment, so it tries a few times.
 pub async fn redeem(code: &str) -> Result<String> {
     let code: Code = code
         .trim()
+        .to_ascii_lowercase()
         .parse()
         .map_err(|e| anyhow!("that isn't a party code: {e}"))?;
-    let mailbox = MailboxConnection::connect(invite_config(), code, false)
-        .await
-        .context("could not reach the pairing server, or the code has expired")?;
+    let mut tries = 0;
+    let mailbox = loop {
+        match MailboxConnection::connect(invite_config(), code.clone(), false).await {
+            Ok(mailbox) => break mailbox,
+            Err(_) if tries < 4 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            }
+            Err(_) => bail!(
+                "nobody is hosting that party right now: check the code, and that the host's Pokey is on"
+            ),
+        }
+    };
     let mut wormhole = Wormhole::connect(mailbox)
         .await
         .context("joining failed (wrong code?)")?;
