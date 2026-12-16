@@ -762,10 +762,14 @@ impl Host {
         }
     }
 
-    /// Points the bubble at the visitor (or stops it).
+    /// Points the bubble at the visitor (or stops it). Not while I'm on
+    /// their screen: mine shows theirs then, and they'd see themselves
+    /// watching me watching them, over and over.
     fn follow(&self) {
         let Some(bubble) = &self.bubble else { return };
-        bubble.follow(self.visit.as_ref().map(|visit| {
+        let away_at = self.settings.borrow().away_at;
+        let visit = self.visit.as_ref().filter(|v| Some(v.from) != away_at);
+        bubble.follow(visit.map(|visit| {
             Target {
                 to: visit.from,
                 bounds: visit.bounds,
@@ -936,14 +940,6 @@ impl Host {
         if !settings.door_open || settings.blocked.contains(&from) {
             debug!("visitor knocked on a closed door");
             let _ = self.out.send(refuse(HomeReason::DoorClosed)).await;
-            return;
-        }
-        if settings.away_at == Some(from) {
-            debug!(
-                ?from,
-                "you're on their screen: they can't come to yours too"
-            );
-            let _ = self.out.send(refuse(HomeReason::Busy)).await;
             return;
         }
         match self.visit.as_ref().map(|v| v.from) {
@@ -1395,5 +1391,83 @@ async fn fire_at(at: Option<Instant>) {
     match at {
         Some(at) => tokio::time::sleep_until(at.into()).await,
         None => std::future::pending().await,
+    }
+}
+
+/// Several visitors on my screen at once: one [`Host`] each (`hosts`, with
+/// who it has on my screen), up to [`super::overlay::VISITORS`]. A friend's
+/// messages go to the host that has them; a new visitor gets a free one, or
+/// is told I'm busy. My own gun is the first host's. `here` says who's
+/// visiting (the first, when there are several).
+pub async fn route(
+    hosts: Vec<(mpsc::Sender<HostEvent>, watch::Receiver<Option<Visitor>>)>,
+    here: watch::Sender<Option<Visitor>>,
+    out: Outbox,
+    mut events: mpsc::Receiver<HostEvent>,
+) {
+    let (senders, mut visitors): (Vec<_>, Vec<_>) = hosts.into_iter().unzip();
+    let mut serving: HashMap<Peer, usize> = HashMap::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        // A host whose visitor left is free again.
+        for (i, visitor) in visitors.iter_mut().enumerate() {
+            if visitor.has_changed().unwrap_or(false) && visitor.borrow_and_update().is_none() {
+                serving.retain(|_, host| *host != i);
+            }
+        }
+        let first = visitors.iter().find_map(|v| v.borrow().clone());
+        here.send_if_modified(|now| {
+            let changed = *now != first;
+            *now = first;
+            changed
+        });
+        let event = tokio::select! {
+            event = events.recv() => match event {
+                Some(event) => event,
+                None => return,
+            },
+            _ = tick.tick() => continue,
+        };
+        let to: Vec<usize> = match &event {
+            HostEvent::Message(from, Message::Enter { .. }) => {
+                let free = serving.get(from).copied().or_else(|| {
+                    (0..senders.len()).find(|i| {
+                        !serving.values().any(|host| host == i) && visitors[*i].borrow().is_none()
+                    })
+                });
+                match free {
+                    Some(i) => {
+                        serving.insert(*from, i);
+                        vec![i]
+                    }
+                    None => {
+                        debug!(?from, "my screen is full of visitors");
+                        let _ = out
+                            .send((
+                                *from,
+                                Message::SendHome {
+                                    reason: HomeReason::Busy,
+                                },
+                            ))
+                            .await;
+                        continue;
+                    }
+                }
+            }
+            HostEvent::Message(from, _) => vec![serving.get(from).copied().unwrap_or(0)],
+            HostEvent::Disconnected(_) | HostEvent::Flick => (0..senders.len()).collect(),
+            HostEvent::Gun | HostEvent::Trigger(_) | HostEvent::GunAway => vec![0],
+        };
+        for i in to {
+            let event = match &event {
+                HostEvent::Message(from, message) => HostEvent::Message(*from, message.clone()),
+                HostEvent::Disconnected(from) => HostEvent::Disconnected(*from),
+                HostEvent::Flick => HostEvent::Flick,
+                HostEvent::Gun => HostEvent::Gun,
+                HostEvent::Trigger(pressed) => HostEvent::Trigger(*pressed),
+                HostEvent::GunAway => HostEvent::GunAway,
+            };
+            let _ = senders[i].send(event).await;
+        }
     }
 }

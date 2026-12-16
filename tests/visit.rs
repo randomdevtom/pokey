@@ -547,7 +547,8 @@ async fn a_miss_does_no_damage() {
 }
 
 #[tokio::test]
-async fn a_neighbor_whose_screen_i_am_on_cannot_visit_me_too() {
+async fn a_neighbor_whose_screen_i_am_on_can_visit_me_too() {
+    // (They get no pictures of my screen meanwhile: it shows theirs.)
     let mut h = host(true);
     h.settings.send_modify(|s| s.away_at = Some(ALEX));
     h.send(Message::Enter {
@@ -555,8 +556,7 @@ async fn a_neighbor_whose_screen_i_am_on_cannot_visit_me_too() {
         side: Edge::Right,
     })
     .await;
-    assert_eq!(h.sent_home().await, HomeReason::Busy);
-    assert!(!h.here.borrow().is_some());
+    h.wait_here(true).await;
 }
 
 #[tokio::test]
@@ -607,4 +607,69 @@ fn only_pings(h: &mut Harness) -> bool {
         }
     }
     true
+}
+
+#[tokio::test]
+async fn two_friends_visit_at_once_each_with_their_own_host() {
+    let enter = || Message::Enter {
+        along: 0.5,
+        side: Edge::Right,
+    };
+    let mut hosts = Vec::new();
+    let mut inboxes = Vec::new();
+    let mut heres = Vec::new();
+    for _ in 0..2 {
+        let (tx, rx) = mpsc::channel(16);
+        let (here_tx, here_rx) = watch::channel(None::<Visitor>);
+        hosts.push((tx, here_rx));
+        inboxes.push(rx);
+        heres.push(here_tx);
+    }
+    let (here, mut first) = watch::channel(None);
+    let (out, mut sent) = mpsc::channel(16);
+    let (events, events_rx) = mpsc::channel(16);
+    tokio::spawn(pokey::visit::host::route(hosts, here, out, events_rx));
+    let next = async |inbox: &mut mpsc::Receiver<HostEvent>| match tokio::time::timeout(
+        TIMEOUT,
+        inbox.recv(),
+    )
+    .await
+    {
+        Ok(Some(HostEvent::Message(from, _))) => from,
+        other => panic!("expected a message, got {other:?}"),
+    };
+
+    events
+        .send(HostEvent::Message(ALEX, enter()))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut inboxes[0]).await, ALEX);
+    heres[0].send_replace(Some(Visitor::default()));
+    events.send(HostEvent::Message(SAM, enter())).await.unwrap();
+    assert_eq!(next(&mut inboxes[1]).await, SAM, "Sam gets the other host");
+    heres[1].send_replace(Some(Visitor::default()));
+    // Each one's moves reach their own host.
+    events
+        .send(HostEvent::Message(ALEX, Message::Leave))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut inboxes[0]).await, ALEX);
+    events
+        .send(HostEvent::Message(SAM, Message::Leave))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut inboxes[1]).await, SAM);
+    tokio::time::timeout(TIMEOUT, first.wait_for(Option::is_some))
+        .await
+        .expect("someone is visiting")
+        .unwrap();
+    // A third finds my screen full.
+    events
+        .send(HostEvent::Message(Peer(3), enter()))
+        .await
+        .unwrap();
+    match tokio::time::timeout(TIMEOUT, sent.recv()).await {
+        Ok(Some((Peer(3), Message::SendHome { reason }))) => assert_eq!(reason, HomeReason::Busy),
+        other => panic!("expected the third sent home, got {other:?}"),
+    }
 }

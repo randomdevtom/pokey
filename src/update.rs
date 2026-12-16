@@ -37,11 +37,25 @@ pub fn target() -> Result<PathBuf> {
     }
     asset().context("no Pokey releases are built for this system")?;
     let exe = std::env::current_exe().context("cannot tell where Pokey is installed")?;
+    let exe = installed_path(exe);
     let exe = exe.canonicalize().unwrap_or(exe);
     if exe.components().any(|c| c.as_os_str() == "target") {
         bail!("Pokey runs from a build directory; it won't replace itself there");
     }
     Ok(exe)
+}
+
+/// Where Pokey is installed, from where this one runs: once its file has
+/// been replaced (an update), Linux names the running one `pokey (deleted)`,
+/// which is no file to update or start again.
+fn installed_path(exe: PathBuf) -> PathBuf {
+    match exe
+        .to_str()
+        .and_then(|path| path.strip_suffix(" (deleted)"))
+    {
+        Some(path) => PathBuf::from(path),
+        None => exe,
+    }
 }
 
 fn curl() -> Command {
@@ -330,6 +344,14 @@ pub fn clean_up() {
     if cfg!(windows) {
         let _ = std::fs::remove_file(old_exe(&exe));
     }
+    // An older Pokey updated `pokey (deleted)` in place of itself, then kept
+    // starting that one again: it's no Pokey anyone wants.
+    if let (Some(dir), Some(name)) = (exe.parent(), exe.file_name()) {
+        let stray = dir.join(format!("{} (deleted)", name.to_string_lossy()));
+        if stray.is_file() && std::fs::remove_file(&stray).is_ok() {
+            tracing::info!("removed {}, left by an older update", stray.display());
+        }
+    }
 }
 
 /// Installs the latest release if it is newer. `Some(version)` when it did.
@@ -345,9 +367,8 @@ pub fn check_and_install() -> Result<Option<String>> {
 
 /// Starts the (updated) Pokey again with `args`; it waits for this one to quit.
 pub fn relaunch(args: &[String]) -> Result<()> {
-    let exe = std::env::current_exe()?;
     // On Linux, current_exe of a replaced binary ends in " (deleted)".
-    let exe = target().unwrap_or(exe);
+    let exe = target().unwrap_or(installed_path(std::env::current_exe()?));
     let mut command = Command::new(exe);
     command.args(args).arg("--replace");
     command.spawn().context("cannot start the updated Pokey")?;
@@ -357,6 +378,18 @@ pub fn relaunch(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_binary_is_updated_where_it_was_installed() {
+        assert_eq!(
+            installed_path(PathBuf::from("/home/sam/.local/bin/pokey (deleted)")),
+            PathBuf::from("/home/sam/.local/bin/pokey")
+        );
+        assert_eq!(
+            installed_path(PathBuf::from("/home/sam/.local/bin/pokey")),
+            PathBuf::from("/home/sam/.local/bin/pokey")
+        );
+    }
 
     #[test]
     fn versions_compare_numerically() {

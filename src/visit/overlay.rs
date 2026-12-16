@@ -24,7 +24,13 @@ pub struct Overlay {
     tx: windows::Sender,
     #[cfg(target_os = "macos")]
     tx: macos::Sender,
+    /// Which visitor's pointer, gun, crosshair and finger this draws: each
+    /// visitor on my screen at once has their own (see [`VISITORS`]).
+    slot: u8,
 }
+
+/// How many visitors can be on my screen at once.
+pub const VISITORS: u8 = 3;
 
 #[derive(Debug, Clone)]
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
@@ -61,15 +67,15 @@ enum SpriteKind {
     /// A neighbor's whole screen over one of my monitors, while I visit.
     /// Its size is the monitor's; the others have fixed sizes.
     Screen,
-    Cursor,
+    Cursor(u8),
     Bubble,
-    Finger,
+    Finger(u8),
     /// A shaken copy of my screen around a hit.
     Jolt,
     /// The visitor's gun, in place of the arrow.
-    Gun,
+    Gun(u8),
     /// Where the visitor's gun aims: on their pointer.
-    Crosshair,
+    Crosshair(u8),
     /// Bullet holes, reused in turn.
     Hole(u8),
     /// A shot's flash, sparks, debris, smoke and casing, reused in turn.
@@ -98,21 +104,28 @@ impl SpriteKind {
             all[2 + i] = SpriteKind::Hole(i as u8);
             i += 1;
         }
-        let after = 2 + HOLES as usize;
-        all[after] = SpriteKind::Cursor;
-        all[after + 1] = SpriteKind::Bubble;
-        all[after + 2] = SpriteKind::Finger;
-        all[after + 3] = SpriteKind::Gun;
-        all[after + 4] = SpriteKind::Crosshair;
+        let mut at = 2 + HOLES as usize;
+        let mut v = 0;
+        while v < VISITORS {
+            all[at] = SpriteKind::Cursor(v);
+            all[at + 1] = SpriteKind::Finger(v);
+            all[at + 2] = SpriteKind::Gun(v);
+            all[at + 3] = SpriteKind::Crosshair(v);
+            at += 4;
+            v += 1;
+        }
+        all[at] = SpriteKind::Bubble;
+        at += 1;
         let mut j = 0;
         while j < BURSTS as usize {
-            all[after + 5 + j] = SpriteKind::Burst(j as u8);
+            all[at + j] = SpriteKind::Burst(j as u8);
             j += 1;
         }
-        all[after + 5 + BURSTS as usize] = SpriteKind::Skull;
-        all[after + 6 + BURSTS as usize] = SpriteKind::MyGun;
-        all[after + 7 + BURSTS as usize] = SpriteKind::Hud;
-        all[after + 8 + BURSTS as usize] = SpriteKind::Ghost;
+        at += BURSTS as usize;
+        all[at] = SpriteKind::Skull;
+        all[at + 1] = SpriteKind::MyGun;
+        all[at + 2] = SpriteKind::Hud;
+        all[at + 3] = SpriteKind::Ghost;
         all
     };
 
@@ -120,12 +133,12 @@ impl SpriteKind {
     fn size(self) -> (i32, i32) {
         match self {
             SpriteKind::Screen => (1, 1),
-            SpriteKind::Cursor => (SPRITE_W, SPRITE_H),
+            SpriteKind::Cursor(_) => (SPRITE_W, SPRITE_H),
             SpriteKind::Bubble => (BUBBLE_W, BUBBLE_H),
-            SpriteKind::Finger => (FINGER, FINGER),
+            SpriteKind::Finger(_) => (FINGER, FINGER),
             SpriteKind::Jolt => (JOLT_W, JOLT_H),
-            SpriteKind::Gun => (GUN_W, GUN_H),
-            SpriteKind::Crosshair => (CROSS, CROSS),
+            SpriteKind::Gun(_) => (GUN_W, GUN_H),
+            SpriteKind::Crosshair(_) => (CROSS, CROSS),
             SpriteKind::Hole(_) => (HOLE, HOLE),
             SpriteKind::Burst(_) => (BURST_W, BURST_H),
             SpriteKind::Skull => (SKULL, SKULL),
@@ -140,12 +153,12 @@ impl SpriteKind {
     fn probe(self) -> (f64, f64) {
         match self {
             SpriteKind::Screen => (1.0, 1.0),
-            SpriteKind::Cursor => HOTSPOT,
+            SpriteKind::Cursor(_) => HOTSPOT,
             SpriteKind::Bubble => (BUBBLE_W as f64 / 2.0, BUBBLE_H as f64 / 2.0),
-            SpriteKind::Finger => (FINGER as f64 / 2.0, FINGER as f64 / 2.0),
+            SpriteKind::Finger(_) => (FINGER as f64 / 2.0, FINGER as f64 / 2.0),
             SpriteKind::Jolt => (JOLT_W as f64 / 2.0, JOLT_H as f64 / 2.0),
-            SpriteKind::Gun => GUN_HOTSPOT,
-            SpriteKind::Crosshair => (CROSS as f64 / 2.0, CROSS as f64 / 2.0),
+            SpriteKind::Gun(_) => GUN_HOTSPOT,
+            SpriteKind::Crosshair(_) => (CROSS as f64 / 2.0, CROSS as f64 / 2.0),
             SpriteKind::Hole(_) => (HOLE as f64 / 2.0, HOLE as f64 / 2.0),
             SpriteKind::Burst(_) => (BURST_W as f64 / 2.0, BURST_H as f64 / 2.0),
             SpriteKind::Skull => (SKULL as f64 / 2.0, SKULL as f64 / 2.0),
@@ -157,36 +170,47 @@ impl SpriteKind {
 }
 
 impl Overlay {
+    /// The same overlay, drawing visitor `slot`'s pointer and gun.
+    pub fn for_visitor(&self, slot: u8) -> Overlay {
+        Overlay {
+            slot: slot.min(VISITORS - 1),
+            ..self.clone()
+        }
+    }
+
     /// Starts the overlay on its own thread.
     pub fn spawn() -> anyhow::Result<Overlay> {
         #[cfg(target_os = "linux")]
         {
             Ok(Overlay {
                 tx: linux::spawn()?,
+                slot: 0,
             })
         }
         #[cfg(windows)]
         {
             Ok(Overlay {
                 tx: windows::spawn()?,
+                slot: 0,
             })
         }
         #[cfg(target_os = "macos")]
         {
             Ok(Overlay {
                 tx: macos::spawn()?,
+                slot: 0,
             })
         }
         #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
-            Ok(Overlay {})
+            Ok(Overlay { slot: 0 })
         }
     }
 
     /// Shows the visitor's arrow with its tip at `x`,`y`.
     pub fn show_cursor(&self, x: f64, y: f64, color: Color, _name: &str) {
         self.send(Command::Show {
-            sprite: SpriteKind::Cursor,
+            sprite: SpriteKind::Cursor(self.slot),
             x: x - HOTSPOT.0,
             y: y - HOTSPOT.1,
             pixels: Some(Arc::new(cursor_sprite(color))),
@@ -195,7 +219,7 @@ impl Overlay {
 
     pub fn move_cursor(&self, x: f64, y: f64) {
         self.send(Command::Show {
-            sprite: SpriteKind::Cursor,
+            sprite: SpriteKind::Cursor(self.slot),
             x: x - HOTSPOT.0,
             y: y - HOTSPOT.1,
             pixels: None,
@@ -204,7 +228,7 @@ impl Overlay {
 
     pub fn hide_cursor(&self) {
         self.send(Command::Hide {
-            sprite: SpriteKind::Cursor,
+            sprite: SpriteKind::Cursor(self.slot),
         });
     }
 
@@ -247,7 +271,7 @@ impl Overlay {
     pub fn show_finger(&self, x: f64, y: f64, pointing: Option<Edge>, toward: Edge) {
         let (tx, ty) = finger_tip(toward);
         self.send(Command::Show {
-            sprite: SpriteKind::Finger,
+            sprite: SpriteKind::Finger(self.slot),
             x: x - tx,
             y: y - ty,
             pixels: pointing.map(|edge| Arc::new(finger_sprite(edge))),
@@ -256,7 +280,7 @@ impl Overlay {
 
     pub fn hide_finger(&self) {
         self.send(Command::Hide {
-            sprite: SpriteKind::Finger,
+            sprite: SpriteKind::Finger(self.slot),
         });
     }
 
@@ -264,7 +288,7 @@ impl Overlay {
     /// `x`,`y`; without `pixels` it only moves.
     pub fn show_gun(&self, x: f64, y: f64, pixels: Option<Vec<u8>>) {
         self.send(Command::Show {
-            sprite: SpriteKind::Gun,
+            sprite: SpriteKind::Gun(self.slot),
             x: x - GUN_HOTSPOT.0,
             y: y - GUN_HOTSPOT.1,
             pixels: pixels.map(Arc::new),
@@ -273,7 +297,7 @@ impl Overlay {
 
     pub fn hide_gun(&self) {
         self.send(Command::Hide {
-            sprite: SpriteKind::Gun,
+            sprite: SpriteKind::Gun(self.slot),
         });
     }
 
@@ -281,7 +305,7 @@ impl Overlay {
     /// `x`,`y`; `None` only moves it.
     pub fn show_crosshair(&self, x: f64, y: f64, pixels: Option<Vec<u8>>) {
         self.send(Command::Show {
-            sprite: SpriteKind::Crosshair,
+            sprite: SpriteKind::Crosshair(self.slot),
             x: x - CROSS as f64 / 2.0,
             y: y - CROSS as f64 / 2.0,
             pixels: pixels.map(Arc::new),
@@ -290,7 +314,7 @@ impl Overlay {
 
     pub fn hide_crosshair(&self) {
         self.send(Command::Hide {
-            sprite: SpriteKind::Crosshair,
+            sprite: SpriteKind::Crosshair(self.slot),
         });
     }
 
@@ -531,7 +555,7 @@ pub const HOLES: u8 = 24;
 pub const BURSTS: u8 = 4;
 /// Every sprite: screen, jolt, cursor, bubble, finger, gun, the holes, the
 /// bursts, the skull, my own gun and the health bars.
-const SPRITES: usize = 11 + HOLES as usize + BURSTS as usize;
+const SPRITES: usize = 7 + 4 * VISITORS as usize + HOLES as usize + BURSTS as usize;
 
 /// The health bars at the top of the owner's screen in battle.
 pub const HUD_W: i32 = 520;
@@ -1204,12 +1228,12 @@ mod linux {
                 }
                 let name = match sprite.kind {
                     SpriteKind::Screen => "pokey-screen",
-                    SpriteKind::Cursor => "pokey-cursor",
+                    SpriteKind::Cursor(_) => "pokey-cursor",
                     SpriteKind::Bubble => "pokey-bubble",
-                    SpriteKind::Finger => "pokey-finger",
+                    SpriteKind::Finger(_) => "pokey-finger",
                     SpriteKind::Jolt => "pokey-jolt",
-                    SpriteKind::Gun => "pokey-gun",
-                    SpriteKind::Crosshair => "pokey-crosshair",
+                    SpriteKind::Gun(_) => "pokey-gun",
+                    SpriteKind::Crosshair(_) => "pokey-crosshair",
                     SpriteKind::Hole(_) => "pokey-hole",
                     SpriteKind::Burst(_) => "pokey-burst",
                     SpriteKind::Skull => "pokey-skull",

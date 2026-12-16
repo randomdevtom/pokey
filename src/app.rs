@@ -645,7 +645,8 @@ pub async fn run(
     } else {
         None
     };
-    let streamer = match visiting.screen {
+    let screen_kind = visiting.screen;
+    let streamer = || match screen_kind {
         ScreenKind::Native => Some(Streamer::spawn(screen::native, out_tx.clone())),
         ScreenKind::Fake => Some(Streamer::spawn(
             || Ok(Box::new(FakeScreen) as Box<dyn Screen>),
@@ -657,19 +658,40 @@ pub async fn run(
     // "Go in": my pointer is pushed across the edge for me.
     let go_in_desktop = visiting.desktop.clone();
     let go_in_native = matches!(visiting.emulator, Emulator::Native { .. });
-    let host = Host::new(
-        visiting.desktop.clone(),
-        visiting.emulator,
-        overlay.clone(),
-        host_settings_rx,
-        out_tx.clone(),
-        HostWatches {
-            visitor_here: visitor_here_tx,
-            steals: steals_tx,
-        },
-        streamer,
+    // One host per visitor on my screen at once, each drawing its own
+    // pointer and gun, behind one router.
+    let mut hosts = Vec::new();
+    let mut host_tasks = Vec::new();
+    let mut first_emulator = Some(visiting.emulator);
+    for slot in 0..crate::visit::overlay::VISITORS {
+        let (tx, rx) = mpsc::channel::<HostEvent>(1024);
+        let (here_tx, here_rx) = watch::channel::<Option<crate::visit::host::Visitor>>(None);
+        // The first host has the emulator made for this app (a test's
+        // imaginary one); the others make their own of the same kind.
+        let emulator = match first_emulator.take() {
+            Some(emulator) => emulator,
+            None if go_in_native => Emulator::native(),
+            None => Emulator::Fake,
+        };
+        let host = Host::new(
+            visiting.desktop.clone(),
+            emulator,
+            overlay.as_ref().map(|o| o.for_visitor(slot)),
+            host_settings_rx.clone(),
+            out_tx.clone(),
+            HostWatches {
+                visitor_here: here_tx,
+                steals: steals_tx.clone(),
+            },
+            streamer(),
+        );
+        host_tasks.push(tokio::spawn(host.run(rx).in_current_span()));
+        hosts.push((tx, here_rx));
+    }
+    let host_task = tokio::spawn(
+        crate::visit::host::route(hosts, visitor_here_tx, out_tx.clone(), host_rx)
+            .in_current_span(),
     );
-    let host_task = tokio::spawn(host.run(host_rx).in_current_span());
 
     // Lending: my windows on my neighbors' screens.
     let (lender_tx, lender_rx) = mpsc::channel::<LenderEvent>(256);
@@ -1766,6 +1788,9 @@ pub async fn run(
     ));
     let stop = async {
         let _ = host_task.await;
+        for task in host_tasks {
+            let _ = task.await;
+        }
         let _ = files_task.await;
         let _ = guest_done.await;
         if let Some(lender) = lender_task {
