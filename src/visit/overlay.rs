@@ -129,6 +129,14 @@ impl SpriteKind {
         all
     };
 
+    /// Left out of screen pictures, where the system can (Windows and
+    /// macOS): a visitor's arrow, which their own computer draws over the
+    /// picture of my screen at once; in the picture it'd trail behind it.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    fn hidden_from_capture(self) -> bool {
+        matches!(self, SpriteKind::Cursor(_))
+    }
+
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     fn size(self) -> (i32, i32) {
         match self {
@@ -1417,7 +1425,8 @@ mod macos {
     use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, rc::Retained};
     use objc2_app_kit::{
         NSBackingStoreType, NSColor, NSImage, NSImageScaling, NSImageView,
-        NSScreenSaverWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+        NSScreenSaverWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType,
+        NSWindowStyleMask,
     };
     use objc2_core_foundation::CFData;
     use objc2_core_graphics::{
@@ -1500,6 +1509,9 @@ mod macos {
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(false);
         window.setIgnoresMouseEvents(true);
+        if kind.hidden_from_capture() {
+            window.setSharingType(NSWindowSharingType::None);
+        }
         window.setLevel(NSScreenSaverWindowLevel);
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -1649,9 +1661,10 @@ mod windows {
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_TOPMOST, MSG,
             PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-            SWP_NOSIZE, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-            WM_APP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_EX_TRANSPARENT, WS_POPUP,
+            SWP_NOSIZE, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
+            ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_POPUP,
         },
     };
 
@@ -1736,6 +1749,10 @@ mod windows {
                 if hwnd.is_null() {
                     let _ = ready.send(None);
                     return;
+                }
+                if kind.hidden_from_capture() {
+                    // Windows 10 2004 and newer; older ones still show it.
+                    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
                 }
                 windows.insert(
                     kind,
