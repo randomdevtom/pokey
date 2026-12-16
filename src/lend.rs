@@ -93,6 +93,12 @@ pub trait Parking: Send {
     }
     /// A parked window closed: no longer one to bring home.
     fn forget(&mut self, _address: &str) {}
+    /// The window I'm using, to give focus back to after my friend's click
+    /// on a lent window took it.
+    fn active(&mut self) -> Option<String> {
+        None
+    }
+    fn refocus(&mut self, _address: &str) {}
     /// Removes the hidden monitor once nothing is parked.
     fn close(&mut self);
 }
@@ -126,6 +132,8 @@ struct Lent {
     buttons: HashSet<u32>,
     mods: Vec<u32>,
     owner_pointer: Option<(f64, f64)>,
+    /// The window I was using when my friend's click began.
+    owner_focus: Option<String>,
     /// When my friend last used it.
     used: Instant,
 }
@@ -276,6 +284,7 @@ impl Lender {
                 buttons: HashSet::new(),
                 mods: Vec::new(),
                 owner_pointer: None,
+                owner_focus: None,
                 used: Instant::now(),
             },
         );
@@ -347,7 +356,9 @@ impl Lender {
                 if pressed {
                     if lent.buttons.is_empty() {
                         lent.owner_pointer = self.desktop.cursor().ok();
+                        lent.owner_focus = self.parking.active();
                     }
+                    let lent = self.lent.get_mut(&id).expect("still lent");
                     lent.buttons.insert(button);
                 } else if !lent.buttons.remove(&button) {
                     return Ok(());
@@ -355,22 +366,27 @@ impl Lender {
                 self.desktop.warp(point.0, point.1)?;
                 self.emulator.apply(input).await?;
                 let lent = self.lent.get_mut(&id).expect("still lent");
-                if lent.buttons.is_empty()
-                    && let Some((x, y)) = lent.owner_pointer.take()
-                {
-                    self.desktop.warp(x, y)?;
+                if lent.buttons.is_empty() {
+                    let (pointer, focus) = (lent.owner_pointer.take(), lent.owner_focus.take());
+                    if let Some((x, y)) = pointer {
+                        self.desktop.warp(x, y)?;
+                    }
+                    if let Some(focus) = focus {
+                        self.parking.refocus(&focus);
+                    }
                 }
             }
             Input::Scroll { .. } | Input::ScrollDiscrete { .. } => {
-                let owner = lent
-                    .buttons
-                    .is_empty()
-                    .then(|| self.desktop.cursor().ok())
-                    .flatten();
+                let held = !lent.buttons.is_empty();
+                let owner = (!held).then(|| self.desktop.cursor().ok()).flatten();
+                let focus = if held { None } else { self.parking.active() };
                 self.desktop.warp(point.0, point.1)?;
                 self.emulator.apply(input).await?;
                 if let Some((x, y)) = owner {
                     self.desktop.warp(x, y)?;
+                }
+                if let Some(focus) = focus {
+                    self.parking.refocus(&focus);
                 }
             }
             Input::Key { key, pressed } => {
@@ -477,6 +493,7 @@ impl Lender {
         };
         let buttons: Vec<u32> = lent.buttons.drain().collect();
         let owner = lent.owner_pointer.take();
+        let focus = lent.owner_focus.take();
         for button in buttons {
             let _ = self
                 .emulator
@@ -488,6 +505,9 @@ impl Lender {
         }
         if let Some((x, y)) = owner {
             let _ = self.desktop.warp(x, y);
+        }
+        if let Some(focus) = focus {
+            self.parking.refocus(&focus);
         }
     }
 
@@ -1159,8 +1179,26 @@ mod hyprland {
         }
 
         fn close(&mut self) {
-            if self.workspace.take().is_some() {
+            // Also one a previous Pokey (or one that lost track) left: new
+            // windows and keyboard focus could end up on it, out of sight.
+            let made = self.workspace.take().is_some();
+            if (made || self.output_workspace().ok().flatten().is_some()) && self.parked.is_empty()
+            {
                 let _ = self.hyprland.request(&format!("output remove {OUTPUT}"));
+            }
+        }
+
+        fn active(&mut self) -> Option<String> {
+            let active = self.hyprland.json("j/activewindow").ok()?;
+            let window = window_info(&active)?;
+            // Not a lent window itself: that focus is the one to undo.
+            (!self.is_parked(&window)).then_some(window.address)
+        }
+
+        fn refocus(&mut self, address: &str) {
+            let target = lua_string(&format!("address:{address}"));
+            if let Err(e) = self.dispatch(&format!("hl.dsp.focus({{ window = {target} }})")) {
+                tracing::debug!("could not give focus back: {e:#}");
             }
         }
 
