@@ -307,6 +307,7 @@ enum Message {
     Effects(bool),
     Battle(bool),
     Steal(bool),
+    AutoFiles(bool),
     Gun(crate::protocol::Weapon, bool),
     WholeScreen(bool),
     Dark(bool),
@@ -626,6 +627,21 @@ impl Ui {
             Message::Event(window, Event::Window(window::Event::FileDropped(path)))
                 if Some(window) == self.window =>
             {
+                // With one friend to send to, it just goes.
+                let mut online = self
+                    .state
+                    .friends
+                    .iter()
+                    .filter(|f| f.connected && !f.blocked);
+                if let (Some(only), None) = (online.next(), online.next()) {
+                    let id = only.id;
+                    self.tab = Tab::Files;
+                    self.send(Command::SendFile {
+                        path,
+                        to: Some(FileTo::Friend(id)),
+                    });
+                    return Task::none();
+                }
                 self.tab = Tab::Row;
                 self.sheet = false;
                 self.dropped = Some(path);
@@ -668,6 +684,7 @@ impl Ui {
             Message::StartAtLogin(on) => self.send(Command::SetStartAtLogin(on)),
             Message::Effects(on) => self.send(Command::SetEffects(on)),
             Message::Steal(on) => self.send(Command::SetSteal(on)),
+            Message::AutoFiles(on) => self.send(Command::SetAutoFiles(on)),
             Message::Battle(on) => self.send(Command::SetBattle(on)),
             Message::Gun(weapon, on) => {
                 let mut guns = self.state.guns.clone();
@@ -2108,6 +2125,17 @@ impl Ui {
                     .text_size(14)
                     .on_toggle(Message::Effects),
                 format!("A visitor's gun ({}) shoots holes in your screen, with a bang.", KEYS[2]),
+            ),
+            setting(
+                toggler(self.state.auto_files)
+                    .style(switch_style)
+                    .label("Take files right away")
+                    .text_size(14)
+                    .on_toggle(Message::AutoFiles),
+                format!(
+                    "Files from friends go straight into {} (emptied when the computer restarts). Off: you accept each one, into Downloads.",
+                    crate::files::temp_dir().display()
+                ),
             ),
             setting(
                 toggler(self.state.steal)

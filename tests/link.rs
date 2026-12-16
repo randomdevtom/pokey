@@ -198,6 +198,8 @@ fn paired_store(dir: &std::path::Path, me: &str, friend: &Endpoint, config: Conf
                 place: 0,
                 blocked: false,
             }],
+            // These tests answer each offer themselves.
+            files_ask: true,
             ..config
         })
         .unwrap();
@@ -337,6 +339,7 @@ fn row_store(dir: &std::path::Path, me: &str, neighbors: &[(&Endpoint, Edge)]) -
                     blocked: false,
                 })
                 .collect(),
+            files_ask: true,
             ..Config::default()
         })
         .unwrap();

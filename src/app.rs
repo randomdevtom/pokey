@@ -43,6 +43,8 @@ pub struct AppState {
     pub effects: bool,
     /// Visitors can take my windows.
     pub steal: bool,
+    /// Files from friends come straight into the temporary folder.
+    pub auto_files: bool,
     /// Visiting shows the neighbor's whole screen over mine.
     pub whole_screen: bool,
     /// The Pokey window in dark colors.
@@ -367,6 +369,8 @@ pub enum Command {
     SetStartAtLogin(bool),
     /// "Allow effects": gun shots on my screen.
     SetEffects(bool),
+    /// Files from friends come straight into the temporary folder.
+    SetAutoFiles(bool),
     /// Visitors can take my windows.
     SetSteal(bool),
     /// Battle mode on or off.
@@ -702,6 +706,7 @@ pub async fn run(
     let (files_tx, files_rx) = mpsc::channel::<FilesEvent>(256);
     let (files_state_tx, mut files_state) = watch::channel(FilesState::default());
     let (file_neighbors, file_neighbors_rx) = watch::channel(Vec::<(Peer, Profile)>::new());
+    let (auto_files, auto_files_rx) = watch::channel(!config.files_ask);
     let files_task = tokio::spawn(
         Files::new(
             out_tx.clone(),
@@ -709,6 +714,7 @@ pub async fn run(
             files_state_tx,
             file_neighbors_rx,
         )
+        .taking_right_away(auto_files_rx)
         .run(files_rx)
         .in_current_span(),
     );
@@ -861,6 +867,7 @@ pub async fn run(
             auto_update: !config.auto_update_off,
             effects: !config.effects_off,
             steal: !config.steal_off,
+            auto_files: !config.files_ask,
             whole_screen: !config.whole_screen_off,
             dark: config.dark,
             battle: config.battle,
@@ -972,6 +979,10 @@ pub async fn run(
                 }
                 Some(Command::SetSteal(on)) => {
                     save(&store, &mut config, |c| c.steal_off = !on);
+                }
+                Some(Command::SetAutoFiles(on)) => {
+                    save(&store, &mut config, |c| c.files_ask = !on);
+                    auto_files.send_replace(on);
                 }
                 Some(Command::SetGuns(guns)) => {
                     let guns: Vec<_> = crate::protocol::Weapon::ALL.into_iter().filter(|w| guns.contains(w)).collect();

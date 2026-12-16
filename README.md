@@ -132,9 +132,9 @@ The connection is peer-to-peer and end-to-end encrypted.
 
 ### Share files
 
-- Click **Send a file…** (or drop a file on the Pokey window) and pick who gets it, or run `pokey send <file>` (`--edge left` or `--edge right` when you have two neighbors).
-- They get a desktop notification and see "Sam sent you photo.png (2 MB)" with **Accept** and **Decline**; nothing moves until they accept. Accepted files go to `Downloads/Pokey`, exactly the size that was offered.
-- Or **Pass it on** to the next neighbor down the row. If they decline, it comes back to you to decide again.
+- Drop a file on the Pokey window: with one friend online it goes straight to them, otherwise pick who gets it. Or click **Send a file…**, or run `pokey send <file>` (`--edge left` or `--edge right` when you have two neighbors).
+- They take it right away, into the temporary folder (`/tmp/pokey` on Linux, `%TEMP%\pokey` on Windows, emptied when the computer restarts), exactly the size that was offered.
+- With **Take files right away** off (under Settings), they see "Sam sent you photo.png (2 MB)" with **Accept** and **Decline** instead; nothing moves until they accept, and accepted files go to `Downloads/Pokey`. They can also **Pass it on** to the next neighbor down the row; if they decline, it comes back to you to decide again.
 
 ## Consent and control
 

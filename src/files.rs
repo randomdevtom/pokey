@@ -170,6 +170,8 @@ pub struct Files {
     progress: mpsc::UnboundedReceiver<Progress>,
     /// Who sits where, for names in the window.
     neighbors: watch::Receiver<Vec<(Peer, Profile)>>,
+    /// Files offered come straight into [`temp_dir`], without asking.
+    auto: Option<watch::Receiver<bool>>,
 }
 
 impl Files {
@@ -192,7 +194,14 @@ impl Files {
             progress_tx,
             progress,
             neighbors,
+            auto: None,
         }
+    }
+
+    /// Takes offered files at once into [`temp_dir`] while `auto` is on.
+    pub fn taking_right_away(mut self, auto: watch::Receiver<bool>) -> Self {
+        self.auto = Some(auto);
+        self
     }
 
     pub async fn run(mut self, mut events: mpsc::Receiver<FilesEvent>) {
@@ -332,6 +341,11 @@ impl Files {
     }
 
     async fn accept(&mut self, local: u32) {
+        let dir = self.dir.clone();
+        self.accept_into(local, dir).await;
+    }
+
+    async fn accept_into(&mut self, local: u32, dir: PathBuf) {
         let Some(index) = self.offers.iter().position(|o| o.id == local) else {
             return;
         };
@@ -343,7 +357,7 @@ impl Files {
         let (chunks, chunks_rx) = mpsc::channel(64);
         let task = tokio::spawn(
             write_file(
-                self.dir.clone(),
+                dir,
                 (offer.name.clone(), offer.size),
                 local,
                 (offer.from, remote),
@@ -508,7 +522,11 @@ impl Files {
                     via,
                     declined_by: None,
                 });
-                self.publish_offers();
+                if self.auto.as_ref().is_some_and(|a| *a.borrow()) {
+                    self.accept_into(local, temp_dir()).await;
+                } else {
+                    self.publish_offers();
+                }
             }
             Message::FileChunk { id, data } => match self.incoming.get(&(from, id)) {
                 Some(Incoming::Writing { chunks, .. }) => {
@@ -1011,6 +1029,12 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
         .expect("some name is free")
 }
 
+/// Where files taken right away go: `pokey` in the system's temporary
+/// folder (`/tmp/pokey` on Linux, `%TEMP%\pokey` on Windows).
+pub fn temp_dir() -> PathBuf {
+    std::env::temp_dir().join("pokey")
+}
+
 /// Where accepted files go: `Downloads/Pokey` (or `POKEY_FILES_DIR`).
 pub fn downloads_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("POKEY_FILES_DIR") {
@@ -1122,6 +1146,46 @@ mod tests {
         );
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(left.is_empty(), "nothing kept, not even the part file");
+    }
+
+    #[tokio::test]
+    async fn taking_files_right_away_answers_without_asking() {
+        let (out, mut sent) = mpsc::channel(64);
+        let (state, state_rx) = watch::channel(FilesState::default());
+        let (_neighbors, neighbors_rx) = watch::channel(Vec::new());
+        let (_auto, auto_rx) = watch::channel(true);
+        let (events, events_rx) = mpsc::channel(64);
+        let dir = tempfile::tempdir().unwrap();
+        tokio::spawn(
+            Files::new(out, dir.path().into(), state, neighbors_rx)
+                .taking_right_away(auto_rx)
+                .run(events_rx),
+        );
+        events
+            .send(FilesEvent::FromFriend(
+                Peer(1),
+                Message::FileOffer {
+                    id: 4,
+                    name: "notes.txt".into(),
+                    size: 0,
+                    by: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some((Peer(1), Message::FileAnswer { id: 4, accept })) = sent.recv().await {
+                    return accept;
+                }
+            }
+        })
+        .await;
+        assert_eq!(answered.ok(), Some(true));
+        assert!(
+            state_rx.borrow().offers.is_empty(),
+            "nothing to answer in the window"
+        );
     }
 
     #[test]

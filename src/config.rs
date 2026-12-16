@@ -366,6 +366,9 @@ pub struct Config {
     pub effects_off: bool,
     /// Visitors can't take my windows.
     pub steal_off: bool,
+    /// Files from friends wait for me to accept them (into Downloads)
+    /// instead of coming straight into the temporary folder.
+    pub files_ask: bool,
     /// Visiting shows the neighbor's screen in the small bubble instead of
     /// over my whole screen.
     pub whole_screen_off: bool,
