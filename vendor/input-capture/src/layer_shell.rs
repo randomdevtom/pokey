@@ -431,7 +431,10 @@ impl State {
         serial: u32,
         qh: &QueueHandle<State>,
     ) {
-        let window = self.focused.as_ref().unwrap();
+        // Pokey: no focused window (it went away meanwhile): nothing to grab.
+        let Some(window) = self.focused.as_ref() else {
+            return;
+        };
 
         // hide the cursor
         pointer.set_cursor(serial, None, 0, 0);
@@ -769,12 +772,15 @@ impl Dispatch<WlPointer, ()> for State {
                         return;
                     }
                 }
-                let pos = app
+                // Pokey: the window may have gone during the grab.
+                let Some(pos) = app
                     .active_windows
                     .iter()
                     .find(|w| w.surface == surface)
                     .map(|w| w.pos)
-                    .unwrap();
+                else {
+                    return;
+                };
                 app.pending_events.push_back((pos, CaptureEvent::Begin));
             }
             wl_pointer::Event::Leave { .. } => {
@@ -801,7 +807,11 @@ impl Dispatch<WlPointer, ()> for State {
                 button,
                 state,
             } => {
-                let window = app.focused.as_ref().unwrap();
+                // Pokey: a click or scroll can come after the pointer left (the
+                // grab is over): no window to send it to, so it's dropped.
+                let Some(window) = app.focused.as_ref() else {
+                    return;
+                };
                 app.pending_events.push_back((
                     window.pos,
                     CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
@@ -812,7 +822,11 @@ impl Dispatch<WlPointer, ()> for State {
                 ));
             }
             wl_pointer::Event::Axis { time, axis, value } => {
-                let window = app.focused.as_ref().unwrap();
+                // Pokey: a click or scroll can come after the pointer left (the
+                // grab is over): no window to send it to, so it's dropped.
+                let Some(window) = app.focused.as_ref() else {
+                    return;
+                };
                 if app.scroll_discrete_pending {
                     // each axisvalue120 event is coupled with
                     // a corresponding axis event, which needs to
@@ -830,7 +844,11 @@ impl Dispatch<WlPointer, ()> for State {
                 }
             }
             wl_pointer::Event::AxisValue120 { axis, value120 } => {
-                let window = app.focused.as_ref().unwrap();
+                // Pokey: a click or scroll can come after the pointer left (the
+                // grab is over): no window to send it to, so it's dropped.
+                let Some(window) = app.focused.as_ref() else {
+                    return;
+                };
                 app.scroll_discrete_pending = true;
                 app.pending_events.push_back((
                     window.pos,
