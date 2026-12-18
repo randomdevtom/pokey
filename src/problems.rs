@@ -21,6 +21,8 @@ pub enum Area {
     Overlay,
     /// Lending a window to a friend.
     Lending,
+    /// A friend's Pokey turned us away: they unpaired.
+    Friends,
 }
 
 impl Area {
@@ -31,6 +33,7 @@ impl Area {
             Area::Screen => "Visitors can't see your screen",
             Area::Overlay => "Pokey can't draw on your screen",
             Area::Lending => "You can't lend that window",
+            Area::Friends => "A friend removed you",
         }
     }
 }

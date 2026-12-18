@@ -481,6 +481,22 @@ impl Neighbor {
     }
 }
 
+/// Shows who turned us away (unpaired us), or nothing.
+fn report_unpaired(names: &std::collections::BTreeSet<String>) {
+    use crate::problems::{Area, clear, set};
+    if names.is_empty() {
+        return clear(Area::Friends);
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    set(
+        Area::Friends,
+        format!(
+            "{} no longer has you as a friend. Pair again to visit, or remove them here.",
+            names.join(", ")
+        ),
+    );
+}
+
 /// Each neighbor's queue of messages to them, by peer: what the postman
 /// delivers to.
 type Mailboxes = Arc<std::sync::Mutex<Vec<(Peer, mpsc::Sender<Message>)>>>;
@@ -891,6 +907,8 @@ pub async fn run(
     info!(door_open, friends = neighbors.len(), "pokey is running");
     // The open edges the lender last heard of.
     let mut lend_open: Vec<(Edge, Peer)> = Vec::new();
+    // Friends whose Pokey turned us away (they unpaired), by name.
+    let mut unpaired = std::collections::BTreeSet::<String>::new();
 
     loop {
         // The postman delivers to the neighbors as they are now.
@@ -1761,12 +1779,19 @@ pub async fn run(
                         warn!(theirs, ours = PROTOCOL_VERSION, "{} runs another version of Pokey", live.name);
                         live.mismatch = Some(theirs);
                     }
+                    LinkEvent::Unpaired => {
+                        unpaired.insert(live.name.clone());
+                        report_unpaired(&unpaired);
+                    }
                     LinkEvent::Connected { name, color, door_open } => {
                         // Someone in my party: they hear how it stands.
                         if let Some(party) = config.party.as_ref().filter(|p| p.host == my_id)
                             && party.members.iter().any(|m| m.id == id)
                         {
                             let _ = n.out.try_send(Message::Party(crate::party::to_wire(party)));
+                        }
+                        if unpaired.remove(&live.name) {
+                            report_unpaired(&unpaired);
                         }
                         live.connected = true;
                         live.mismatch = None;

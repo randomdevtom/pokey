@@ -34,6 +34,14 @@ use crate::{
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// A connection that lasted this long was a working one: the next failure
+/// starts the waits from [`MIN_BACKOFF`] again. Shorter ones (refused right
+/// after the handshake, another Pokey version) keep backing off, so a friend
+/// who turns us away isn't redialed several times a second forever.
+const STABLE: Duration = Duration::from_secs(10);
+/// A friend who doesn't have us as a friend any more is tried again this
+/// rarely (they may pair again; then they dial us and we answer at once).
+const UNPAIRED_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How long quitting waits for a friend to hear goodbye.
 const GOODBYE: Duration = Duration::from_secs(1);
 
@@ -182,6 +190,17 @@ pub enum LinkEvent {
     /// The friend's Pokey speaks another protocol version: one of us must
     /// update.
     VersionMismatch { theirs: u16 },
+    /// The friend's Pokey turned us away: we aren't their friend any more.
+    Unpaired,
+}
+
+/// Whether the friend closed `conn` saying we aren't paired.
+fn closed_as_not_paired(conn: &Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(close))
+            if close.error_code == iroh::endpoint::VarInt::from_u32(CLOSE_NOT_PAIRED)
+    )
 }
 
 /// What this side tells the friend, kept current by the app.
@@ -251,7 +270,7 @@ pub async fn run(
                 None => return,
             },
         };
-        backoff = MIN_BACKOFF;
+        let started = tokio::time::Instant::now();
 
         tokio::select! {
             result = session(&conn, outgoing, &mut local, &mut out_queue, &events) => match result {
@@ -263,9 +282,34 @@ pub async fn run(
                 next = Some((newer, false));
             }
         }
+        let unpaired = closed_as_not_paired(&conn);
         conn.close(0u32.into(), b"bye");
+        if unpaired {
+            warn!("friend turned us away: they don't have us as a friend any more");
+            if events.send(LinkEvent::Unpaired).await.is_err() {
+                return;
+            }
+        }
         if events.send(LinkEvent::Disconnected).await.is_err() || local.has_changed().is_err() {
             return;
+        }
+        // Wait before dialing again unless that was a working connection.
+        // A friend dialing us meanwhile is answered at once.
+        if next.is_some() || !dialer {
+            continue;
+        }
+        let wait = if unpaired {
+            UNPAIRED_WAIT
+        } else if started.elapsed() >= STABLE {
+            backoff = MIN_BACKOFF;
+            continue;
+        } else {
+            backoff
+        };
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            Some(conn) = incoming.recv() => next = Some((conn, false)),
         }
     }
 }

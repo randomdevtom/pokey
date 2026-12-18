@@ -1138,3 +1138,51 @@ async fn joining_a_party_with_its_code() {
     assert_eq!(joined.members[1].name, "Guest");
     host_side.await.unwrap();
 }
+
+/// A friend who unpaired us turns every connection away: we hear it once
+/// and stop dialing, instead of redialing several times a second forever.
+#[tokio::test]
+async fn a_friend_who_unpaired_us_is_not_redialed_at_once() {
+    let (mut a, mut a_addr) = endpoint().await;
+    let (mut b, mut b_addr) = endpoint().await;
+    // The smaller id dials: make that `a`.
+    if a.id().as_bytes() > b.id().as_bytes() {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut a_addr, &mut b_addr);
+    }
+    let _ = a_addr;
+    // `b` answers but has nobody paired: it turns `a` away.
+    let (_doorman_b, _accept_b) = Doorman::spawn(&b);
+    let (_local, local_rx) = watch::channel(local("A", true));
+    let (tx, mut events) = mpsc::channel(16);
+    let (_out, out_rx) = mpsc::channel(16);
+    let (doorman_a, _accept_a) = Doorman::spawn(&a);
+    tokio::spawn(link::run(
+        a,
+        doorman_a,
+        FriendTarget {
+            id: b.id(),
+            addr: b_addr,
+        },
+        local_rx,
+        out_rx,
+        tx,
+    ));
+    let mut unpaired = 0;
+    let mut disconnected = 0;
+    let watch_for = tokio::time::sleep(Duration::from_secs(4));
+    tokio::pin!(watch_for);
+    loop {
+        tokio::select! {
+            _ = &mut watch_for => break,
+            event = events.recv() => match event {
+                Some(LinkEvent::Unpaired) => unpaired += 1,
+                Some(LinkEvent::Disconnected) => disconnected += 1,
+                Some(_) => {}
+                None => break,
+            },
+        }
+    }
+    assert_eq!(unpaired, 1, "told once that the friend turned us away");
+    assert_eq!(disconnected, 1, "and not dialed again right away");
+}
