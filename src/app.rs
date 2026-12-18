@@ -481,6 +481,50 @@ impl Neighbor {
     }
 }
 
+/// Each neighbor's queue of messages to them, by peer: what the postman
+/// delivers to.
+type Mailboxes = Arc<std::sync::Mutex<Vec<(Peer, mpsc::Sender<Message>)>>>;
+
+fn mailboxes_of(neighbors: &[Neighbor]) -> Vec<(Peer, mpsc::Sender<Message>)> {
+    neighbors.iter().map(|n| (n.peer(), n.out.clone())).collect()
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Hands what the host, the guest, files and lending say to each neighbor's
+/// link, on a task of its own. They wait for room in `out`; were it emptied
+/// by the main loop, a main loop waiting on one of them (a full host queue)
+/// would wait forever, and both computers froze mid-battle. Dropped when a
+/// link is congested or gone: input is live, not queued. When `stop` fires,
+/// what's left is delivered and the postman ends.
+async fn postman(
+    mailboxes: Mailboxes,
+    mut out: mpsc::Receiver<(Peer, Message)>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    let deliver = |to: Peer, message: Message| {
+        if let Some((_, mailbox)) = lock(&mailboxes).iter().find(|(peer, _)| *peer == to) {
+            let _ = mailbox.try_send(message);
+        }
+    };
+    loop {
+        tokio::select! {
+            next = out.recv() => match next {
+                Some((to, message)) => deliver(to, message),
+                None => return,
+            },
+            _ = &mut stop => {
+                while let Ok((to, message)) = out.try_recv() {
+                    deliver(to, message);
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// Starts links to neighbors; their events arrive tagged with the friend's
 /// id and the link's generation.
 struct Links {
@@ -620,7 +664,12 @@ pub async fn run(
 
     // Visiting: the host shows a visitor on my screen, the guest takes my
     // cursor to a neighbor's. Both talk to neighbors through `out`.
-    let (out_tx, mut out_rx) = mpsc::channel::<(Peer, Message)>(1024);
+    let (out_tx, out_rx) = mpsc::channel::<(Peer, Message)>(1024);
+    let mailboxes: Mailboxes = Arc::new(std::sync::Mutex::new(mailboxes_of(&neighbors)));
+    let (stop_postman, postman_stopped) = tokio::sync::oneshot::channel();
+    let postman_task = tokio::spawn(
+        postman(mailboxes.clone(), out_rx, postman_stopped).in_current_span(),
+    );
     let (host_tx, host_rx) = mpsc::channel::<HostEvent>(1024);
     let (guest_tx, guest_rx) = mpsc::channel::<(Peer, GuestEvent)>(64);
     let (colors, colors_rx) = watch::channel(colors_for(&config, &neighbors));
@@ -844,6 +893,8 @@ pub async fn run(
     let mut lend_open: Vec<(Edge, Peer)> = Vec::new();
 
     loop {
+        // The postman delivers to the neighbors as they are now.
+        *lock(&mailboxes) = mailboxes_of(&neighbors);
         let hosting = config
             .party
             .as_ref()
@@ -1399,12 +1450,6 @@ pub async fn run(
                     pairing = Pairing::Failed(format!("{e:#}"));
                 }
             },
-            Some((to, message)) = out_rx.recv() => {
-                // Dropped when disconnected or congested: input is live, not queued.
-                if let Some(n) = neighbors.iter().find(|n| n.peer() == to) {
-                    let _ = n.out.try_send(message);
-                }
-            }
             Ok(()) = visitor_here.changed() => {}
             Ok(()) = visiting_now.changed() => {
                 if visiting_now.borrow().is_some() {
@@ -1813,11 +1858,9 @@ pub async fn run(
     }
     // What they said on the way out goes to the neighbors; then each link
     // says goodbye.
-    while let Ok((to, message)) = out_rx.try_recv() {
-        if let Some(n) = neighbors.iter().find(|n| n.peer() == to) {
-            let _ = n.out.try_send(message);
-        }
-    }
+    *lock(&mailboxes) = mailboxes_of(&neighbors);
+    let _ = stop_postman.send(());
+    let _ = tokio::time::timeout(Duration::from_millis(500), postman_task).await;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
     let mut links = Vec::new();
     for Neighbor { local, _link, .. } in neighbors {
@@ -2717,6 +2760,50 @@ fn friend_state(friend: &Friend) -> FriendState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The postman keeps delivering while nobody else reads `out` (the main
+    /// loop stuck waiting on a full host queue), so whoever waits for room
+    /// in `out` is never stuck behind it.
+    #[tokio::test]
+    async fn the_postman_delivers_on_its_own_and_empties_out_on_stop() {
+        let (a, b) = (Peer(1), Peer(2));
+        let (to_a, mut at_a) = mpsc::channel(4);
+        let mailboxes: Mailboxes = Arc::new(std::sync::Mutex::new(vec![(a, to_a)]));
+        let (out, out_rx) = mpsc::channel(2);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(postman(mailboxes.clone(), out_rx, stopped));
+        // Far more than `out` holds: each send waits for the postman only.
+        for _ in 0..50 {
+            tokio::time::timeout(Duration::from_secs(1), out.send((a, Message::Ping)))
+                .await
+                .expect("the postman keeps out moving")
+                .unwrap();
+            // A full mailbox drops (live input isn't queued) rather than blocks.
+            let _ = at_a.try_recv();
+        }
+        // Unknown peers' messages are dropped, not misdelivered.
+        out.send((b, Message::Ping)).await.unwrap();
+        // A neighbor added later is delivered to.
+        let (to_b, mut at_b) = mpsc::channel(4);
+        lock(&mailboxes).push((b, to_b));
+        out.send((b, Message::Leave)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), at_b.recv())
+            .await
+            .expect("delivered to the new neighbor");
+        // On stop, what's waiting still goes out.
+        while at_a.try_recv().is_ok() {}
+        out.try_send((a, Message::Leave)).unwrap();
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the postman stops")
+            .unwrap();
+        let mut last = None;
+        while let Ok(message) = at_a.try_recv() {
+            last = Some(message);
+        }
+        assert!(matches!(last, Some(Message::Leave)));
+    }
 
     fn friend(name: &str, edge: Option<Edge>, place: u32) -> FriendState {
         FriendState {
