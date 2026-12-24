@@ -484,6 +484,45 @@ async fn three_in_a_row(
     (apps, to_friends_tx, from_friends_rx, peers)
 }
 
+/// The app reads who's visiting to tell the window, while the router of
+/// visitors writes it, for every move a visitor makes. Reading it twice at
+/// once froze the app for good when a write came in between, and the next
+/// crossing then took the mouse and never gave it back.
+///
+/// Not a `tokio::test`: a frozen app would keep its runtime from ending.
+#[test]
+fn a_busy_visitor_never_freezes_the_app() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let answered = runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let ([_a, mut b_app, _c], to_friends, mut from_friends, [b, _]) =
+            three_in_a_row(dir.path()).await;
+        tokio::spawn(async move { while from_friends.recv().await.is_some() {} });
+        let enter = Message::Enter {
+            along: 0.5,
+            side: Edge::Left,
+        };
+        to_friends.send((b, enter)).await.unwrap();
+        to_friends.send(walk(b, 900.0)).await.unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < until {
+            for dx in [5.0, -5.0] {
+                to_friends.send(walk(b, dx)).await.unwrap();
+            }
+        }
+        b_app.command.send(Command::SetDoor(false)).unwrap();
+        tokio::time::timeout(TIMEOUT, b_app.state.wait_for(|s| !s.door_open))
+            .await
+            .is_ok_and(|state| state.is_ok())
+    });
+    runtime.shutdown_background();
+    assert!(answered, "the app froze while a visitor moved around");
+}
+
 async fn next_home(events: &mut mpsc::Receiver<(Peer, GuestEvent)>, from: Peer) -> HomeReason {
     loop {
         match tokio::time::timeout(TIMEOUT, events.recv())
