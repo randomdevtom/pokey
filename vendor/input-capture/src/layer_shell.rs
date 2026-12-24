@@ -8,6 +8,7 @@ use std::{
     os::fd::{AsFd, RawFd},
     pin::Pin,
     task::{Context, Poll, ready},
+    time::{Duration, Instant},
 };
 use tokio::io::unix::AsyncFd;
 
@@ -104,7 +105,7 @@ impl Display for Output {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OutputInfo {
     description: String,
     name: String,
@@ -129,7 +130,15 @@ struct State {
     pending_events: VecDeque<(Position, CaptureEvent)>,
     outputs: Vec<Output>,
     scroll_discrete_pending: bool,
+    /// Pokey: the outputs changed during a grab: new windows once it's over.
+    windows_stale: bool,
+    /// Pokey: the windows were just remade: a pointer resting on the edge
+    /// "enters" the new one without having moved. Ignored until then.
+    settle_until: Option<Instant>,
 }
+
+/// Pokey: see [`State::settle_until`].
+const SETTLE: Duration = Duration::from_millis(500);
 
 struct Inner {
     state: State,
@@ -337,6 +346,8 @@ impl LayerShellInputCapture {
             pending_events: VecDeque::new(),
             outputs: vec![],
             scroll_discrete_pending: false,
+            windows_stale: false,
+            settle_until: None,
         };
 
         for global in state.global_list.contents().clone_list() {
@@ -369,22 +380,25 @@ impl LayerShellInputCapture {
     fn delete_client(&mut self, pos: Position) {
         let inner = self.0.get_mut();
         inner.state.active_positions.remove(&pos);
-        // remove all windows corresponding to this client
-        while let Some(i) = inner.state.active_windows.iter().position(|w| w.pos == pos) {
-            inner.state.active_windows.remove(i);
+        // Pokey: a grab through this client's window ends with it. Its lock
+        // was left behind, and no later grab could lock the pointer.
+        if inner.state.focused.as_ref().is_some_and(|w| w.pos == pos) {
+            inner.state.ungrab();
             inner.state.focused = None;
         }
+        // remove all windows corresponding to this client
+        inner.state.active_windows.retain(|w| w.pos != pos);
     }
 }
 
 impl State {
     fn update_output_info(&mut self, name: u32) {
-        let output = self
-            .outputs
-            .iter_mut()
-            .find(|o| o.global.name == name)
-            .expect("output not found");
-        if output.has_xdg_info {
+        // Pokey: news of an output can come after it went away; and most
+        // news changes nothing we use, so the windows stay.
+        let Some(output) = self.outputs.iter_mut().find(|o| o.global.name == name) else {
+            return;
+        };
+        if output.has_xdg_info && output.info.as_ref() != Some(&output.pending_info) {
             output.info.replace(output.pending_info.clone());
             self.update_windows();
         }
@@ -413,6 +427,7 @@ impl State {
     }
 
     fn deregister_global(&mut self, name: u32) {
+        let before = self.outputs.len();
         self.outputs.retain(|o| {
             if o.global.name == name {
                 log::debug!("{o} (global {:?}) removed", o.global);
@@ -422,6 +437,10 @@ impl State {
                 true
             }
         });
+        // Pokey: an edge that led to that output is an outer edge now.
+        if self.outputs.len() != before {
+            self.update_windows();
+        }
     }
 
     fn grab(
@@ -480,35 +499,48 @@ impl State {
     }
 
     fn ungrab(&mut self) {
-        // get focused client
-        let window = match self.focused.as_ref() {
-            Some(focused) => focused,
-            None => return,
-        };
-
         // ungrab surface
-        window
-            .layer_surface
-            .set_keyboard_interactivity(KeyboardInteractivity::None);
-        window.surface.commit();
+        //
+        // Pokey: the lock and the rest go even without a focused window;
+        // upstream returned early and the pointer stayed locked.
+        if let Some(window) = self.focused.as_ref() {
+            window
+                .layer_surface
+                .set_keyboard_interactivity(KeyboardInteractivity::None);
+            window.surface.commit();
+        }
 
         // destroy pointer lock
-        if let Some(pointer_lock) = &self.pointer_lock {
+        if let Some(pointer_lock) = self.pointer_lock.take() {
             pointer_lock.destroy();
-            self.pointer_lock = None;
         }
 
         // destroy relative input
-        if let Some(rel_pointer) = &self.rel_pointer {
+        if let Some(rel_pointer) = self.rel_pointer.take() {
             rel_pointer.destroy();
-            self.rel_pointer = None;
         }
 
         // destroy shortcut inhibitor
-        if let Some(shortcut_inhibitor) = &self.shortcut_inhibitor {
+        if let Some(shortcut_inhibitor) = self.shortcut_inhibitor.take() {
             shortcut_inhibitor.destroy();
-            self.shortcut_inhibitor = None;
         }
+
+        // Pokey: the outputs changed meanwhile.
+        if std::mem::take(&mut self.windows_stale) {
+            self.update_windows();
+        }
+    }
+
+    /// Pokey: the compositor ended the grab on its own (if there was one).
+    fn grab_lost(&mut self) {
+        if self.pointer_lock.is_some() {
+            log::warn!("compositor released mouse");
+            if let Some(window) = self.focused.as_ref() {
+                self.pending_events
+                    .push_back((window.pos, CaptureEvent::Released));
+            }
+        }
+        self.ungrab();
     }
 
     fn add_client(&mut self, pos: Position) {
@@ -541,7 +573,17 @@ impl State {
             log::info!(" * {output}");
         }
 
+        // Pokey: not under a grab: the new window would take the pointer
+        // from the one holding it, or grab it again as soon as it's free.
+        if self.pointer_lock.is_some() {
+            self.windows_stale = true;
+            return;
+        }
+        self.focused = None;
         self.active_windows.clear();
+        if !self.active_positions.is_empty() {
+            self.settle_until = Some(Instant::now() + SETTLE);
+        }
 
         let active_positions = self.active_positions.iter().cloned().collect::<Vec<_>>();
         for pos in active_positions {
@@ -647,6 +689,9 @@ impl Capture for LayerShellInputCapture {
         log::debug!("releasing pointer");
         let inner = self.0.get_mut();
         inner.state.ungrab();
+        // Pokey: a crossing still queued here was just undone; reported
+        // later, it would start a visit without the mouse.
+        inner.state.pending_events.clear();
         Ok(inner.flush_events()?)
     }
 
@@ -731,17 +776,24 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
+            // Pokey: one pointer and one keyboard while the seat has them.
+            // Upstream made new ones at every change (a mouse or keyboard
+            // plugged in): the grab kept the old pointer's motion, which
+            // stopped, and each extra keyboard repeated every key.
             if capabilities.contains(wl_seat::Capability::Pointer) {
-                if let Some(p) = state.pointer.take() {
-                    p.release();
+                if state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
                 }
-                state.pointer.replace(seat.get_pointer(qh, ()));
+            } else if let Some(p) = state.pointer.take() {
+                state.grab_lost();
+                p.release();
             }
             if capabilities.contains(wl_seat::Capability::Keyboard) {
-                if let Some(k) = state.keyboard.take() {
-                    k.release();
+                if state.keyboard.is_none() {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
                 }
-                seat.get_keyboard(qh, ());
+            } else if let Some(k) = state.keyboard.take() {
+                k.release();
             }
         }
     }
@@ -763,6 +815,11 @@ impl Dispatch<WlPointer, ()> for State {
                 surface_x: _,
                 surface_y: _,
             } => {
+                // Pokey: it didn't move here, the window came to it.
+                if app.settle_until.is_some_and(|until| Instant::now() < until) {
+                    log::debug!("pointer was already at the edge");
+                    return;
+                }
                 // get client corresponding to the focused surface
                 {
                     if let Some(window) = app.active_windows.iter().find(|w| w.surface == surface) {
@@ -791,15 +848,8 @@ impl Dispatch<WlPointer, ()> for State {
                  * it is impossible to grab it again (since the pointer
                  * lock, relative pointer,... objects are still in place)
                  */
-                if app.pointer_lock.is_some() {
-                    log::warn!("compositor released mouse");
-                    // Pokey: tell the user of the capture it is over.
-                    if let Some(window) = app.focused.as_ref() {
-                        app.pending_events
-                            .push_back((window.pos, CaptureEvent::Released));
-                    }
-                }
-                app.ungrab();
+                // Pokey: this also tells the user of the capture it is over.
+                app.grab_lost();
             }
             wl_pointer::Event::Button {
                 serial: _,
@@ -970,6 +1020,19 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
                 layer_surface.ack_configure(serial);
                 surface.commit();
             }
+        } else if let zwlr_layer_surface_v1::Event::Closed = event {
+            // Pokey: the compositor took the window down (its output went
+            // away): a grab through it is over.
+            if app
+                .focused
+                .as_ref()
+                .is_some_and(|w| &w.layer_surface == layer_surface)
+            {
+                app.grab_lost();
+                app.focused = None;
+            }
+            app.active_windows
+                .retain(|w| &w.layer_surface != layer_surface);
         }
     }
 }
@@ -1013,11 +1076,10 @@ impl Dispatch<ZxdgOutputV1, u32> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let output = state
-            .outputs
-            .iter_mut()
-            .find(|o| o.global.name == *name)
-            .expect("output");
+        // Pokey: news of an output can come after it went away.
+        let Some(output) = state.outputs.iter_mut().find(|o| o.global.name == *name) else {
+            return;
+        };
 
         log::debug!("xdg_output {name} - {event:?}");
         match event {

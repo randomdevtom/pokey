@@ -17,3 +17,17 @@ handlers and `grab`. A click or scroll that arrives just after the pointer
 left the capture surface (common when clicking fast while crossing, as with
 the gun) found no focused window and panicked the capture thread; it is now
 dropped.
+
+Also (2026-12-24), after mice that stayed stuck at the edge:
+
+- `layer_shell.rs`: removing a client ends the grab through its window, and
+  ending a grab always drops the pointer lock (upstream kept it when no window
+  had focus). Releasing also drops crossings still queued.
+- `layer_shell.rs`: the edge windows are remade only when an output really
+  changed, never during a grab, also when an output goes away, and a pointer
+  already resting on the edge doesn't count as crossing it. A closed layer
+  surface ends its grab. Late news of a removed output no longer panics.
+- `layer_shell.rs`: one pointer and one keyboard per seat, kept when a device
+  is plugged in.
+- `lib.rs`: an event for a position without clients is skipped instead of
+  returning `Pending` without a wake-up.
