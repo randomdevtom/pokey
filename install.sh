@@ -69,10 +69,15 @@ if command -v pgrep >/dev/null 2>&1 && pgrep -x -u "$(id -u)" pokey >/dev/null 2
     echo "Stopping the running Pokey to update it..."
     pkill -TERM -x -u "$(id -u)" pokey 2>/dev/null || true
     i=0
-    while pgrep -x -u "$(id -u)" pokey >/dev/null 2>&1 && [ "$i" -lt 50 ]; do
+    while pgrep -x -u "$(id -u)" pokey >/dev/null 2>&1 && [ "$i" -lt 120 ]; do
         sleep 0.1
         i=$((i + 1))
     done
+    # Still there after longer than it ever takes: it's frozen (0.14.1 and
+    # older could), and the new one would wait for it in vain.
+    if [ "$i" -ge 120 ]; then
+        pkill -KILL -x -u "$(id -u)" pokey 2>/dev/null || true
+    fi
 fi
 
 SIGN_NAME="Pokey Local Signing"
