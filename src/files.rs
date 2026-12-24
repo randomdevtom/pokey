@@ -1126,7 +1126,7 @@ mod tests {
         }
         // Both at the same time, half and half.
         for _ in 0..2 {
-            for (tx, byte) in chunks.iter().zip([b'a', b'b']) {
+            for (tx, byte) in chunks.iter().zip(*b"ab") {
                 tx.send(Chunk::Data(vec![byte; 3])).await.unwrap();
                 // Written before the other one's turn.
                 while !matches!(told.recv().await, Some(Progress::Written { .. })) {}
