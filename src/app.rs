@@ -502,11 +502,16 @@ fn report_unpaired(names: &std::collections::BTreeSet<String>) {
 type Mailboxes = Arc<std::sync::Mutex<Vec<(Peer, mpsc::Sender<Message>)>>>;
 
 fn mailboxes_of(neighbors: &[Neighbor]) -> Vec<(Peer, mpsc::Sender<Message>)> {
-    neighbors.iter().map(|n| (n.peer(), n.out.clone())).collect()
+    neighbors
+        .iter()
+        .map(|n| (n.peer(), n.out.clone()))
+        .collect()
 }
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Hands what the host, the guest, files and lending say to each neighbor's
@@ -683,9 +688,8 @@ pub async fn run(
     let (out_tx, out_rx) = mpsc::channel::<(Peer, Message)>(1024);
     let mailboxes: Mailboxes = Arc::new(std::sync::Mutex::new(mailboxes_of(&neighbors)));
     let (stop_postman, postman_stopped) = tokio::sync::oneshot::channel();
-    let postman_task = tokio::spawn(
-        postman(mailboxes.clone(), out_rx, postman_stopped).in_current_span(),
-    );
+    let postman_task =
+        tokio::spawn(postman(mailboxes.clone(), out_rx, postman_stopped).in_current_span());
     let (host_tx, host_rx) = mpsc::channel::<HostEvent>(1024);
     let (guest_tx, guest_rx) = mpsc::channel::<(Peer, GuestEvent)>(64);
     let (colors, colors_rx) = watch::channel(colors_for(&config, &neighbors));

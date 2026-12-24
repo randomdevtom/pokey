@@ -271,6 +271,8 @@ Icon=$icon
 Terminal=false
 Categories=Network;RemoteAccess;
 StartupWMClass=pokey
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input
 EOF
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true

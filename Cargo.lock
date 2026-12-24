@@ -5084,10 +5084,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "wayland-protocols-plasma",
  "wayland-protocols-wlr",
  "windows-sys 0.101.0",
  "winit",
  "winresource",
+ "zbus",
  "zune-jpeg",
 ]
 

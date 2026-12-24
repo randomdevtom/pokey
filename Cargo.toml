@@ -35,8 +35,10 @@ openh264 = "0.9.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.3.8"
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
 smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3"
