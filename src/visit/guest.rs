@@ -445,6 +445,17 @@ pub async fn run(
         if jump.is_some_and(|(_, _, until)| tokio::time::Instant::now() >= until) {
             jump = None;
         }
+        // They closed their door or went away while I was there. (Off my
+        // street, reached by their door, only they can tell.)
+        if let Some(to) = visiting
+            && to.index.is_some()
+            && !street.open(to.peer)
+        {
+            info!("{} closed their door or went away: coming home", to.peer);
+            visiting = None;
+            battle = None;
+            release(&mut capture, &mut armed, guest).await;
+        }
         let cooled = cooldown.map(|(peer, _)| peer);
         let mut wanted: Vec<Edge> = [Edge::Left, Edge::Right]
             .into_iter()
@@ -454,18 +465,14 @@ pub async fn run(
                     .first()
                     .is_some_and(|(peer, open)| *open && Some(*peer) != cooled)
                     || jump.is_some_and(|(_, side, _)| side == *edge)
+                    // The edge holding my mouse now stays, whoever is next
+                    // door there: taking it down mid-visit left the mouse
+                    // neither here nor there.
+                    || visiting.is_some_and(|to| to.side == *edge)
             })
             .collect();
         wanted.sort();
         if wanted != armed {
-            if let Some(to) = visiting
-                && !street.open(to.peer)
-                && jump.is_none_or(|(peer, _, _)| peer != to.peer)
-            {
-                info!("{} closed their door or went away: coming home", to.peer);
-                visiting = None;
-                release(&mut capture, &mut armed, guest).await;
-            }
             if let Some(c) = capture.as_mut() {
                 for edge in armed.iter().filter(|e| !wanted.contains(e)) {
                     let _ = c.destroy(capture_id(*edge)).await;
@@ -566,6 +573,10 @@ pub async fn run(
                 retry_at = None;
                 if capture.is_some() {
                     // An edge failed to arm: start over from scratch.
+                    if let Some(to) = visiting.take() {
+                        battle = None;
+                        let _ = guest.out.try_send((to.peer, Message::Leave));
+                    }
                     release(&mut capture, &mut armed, guest).await;
                     if let Some(mut c) = capture.take() {
                         let _ = c.terminate().await;
@@ -725,7 +736,9 @@ pub async fn run(
                     capture = None;
                     armed.clear();
                     retry_at = Some(tokio::time::Instant::now() + CAPTURE_RETRY);
-                    visiting = None;
+                    if let Some(to) = visiting.take() {
+                        let _ = guest.out.try_send((to.peer, Message::Leave));
+                    }
                     guest.set_visiting(None);
                 }
                 Some(Err(e)) => {
@@ -733,7 +746,9 @@ pub async fn run(
                     capture = None;
                     armed.clear();
                     retry_at = Some(tokio::time::Instant::now() + CAPTURE_RETRY);
-                    visiting = None;
+                    if let Some(to) = visiting.take() {
+                        let _ = guest.out.try_send((to.peer, Message::Leave));
+                    }
                     guest.set_visiting(None);
                 }
                 Some(Ok((_, CaptureEvent::Released))) => {
@@ -745,6 +760,9 @@ pub async fn run(
                 }
                 Some(Ok((id, CaptureEvent::Begin))) => {
                     let Some(edge) = armed.iter().copied().find(|e| capture_id(*e) == id) else {
+                        // The mouse is taken already: give it back.
+                        debug!("crossed an edge that leads nowhere any more");
+                        release(&mut capture, &mut armed, guest).await;
                         continue;
                     };
                     if armed_at.elapsed() < SETTLE && jump.is_none() {
@@ -908,15 +926,25 @@ async fn create_capture() -> anyhow::Result<InputCapture> {
 /// cursor too), and it's made again afterwards: the cursor never stays
 /// stuck.
 async fn release(capture: &mut Option<InputCapture>, armed: &mut Vec<Edge>, guest: &Guest) {
-    guest.set_visiting(None);
-    let Some(c) = capture.as_mut() else { return };
-    match tokio::time::timeout(RELEASE_WAIT, c.release()).await {
-        Ok(Ok(())) => return,
-        Ok(Err(e)) => warn!("could not release the cursor, starting the capture over: {e}"),
-        Err(_) => warn!("releasing the cursor hung, starting the capture over"),
+    // The mouse first: nothing that tells the rest of Pokey may hold it up.
+    if let Some(c) = capture.as_mut() {
+        let released = match tokio::time::timeout(RELEASE_WAIT, c.release()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                warn!("could not release the cursor, starting the capture over: {e}");
+                false
+            }
+            Err(_) => {
+                warn!("releasing the cursor hung, starting the capture over");
+                false
+            }
+        };
+        if !released {
+            *capture = None;
+            armed.clear();
+        }
     }
-    *capture = None;
-    armed.clear();
+    guest.set_visiting(None);
 }
 
 /// How long giving the cursor back may take.

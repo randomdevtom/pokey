@@ -381,6 +381,10 @@ pub mod hyprland {
         socket: PathBuf,
     }
 
+    /// How long Hyprland may take to answer: the thread that asks may be
+    /// holding the mouse.
+    const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
     impl Hyprland {
         pub fn connect() -> Result<Self> {
             let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
@@ -398,6 +402,8 @@ pub mod hyprland {
         pub(crate) fn request(&self, command: &str) -> Result<String> {
             let mut stream = UnixStream::connect(&self.socket)
                 .with_context(|| format!("connecting to Hyprland at {}", self.socket.display()))?;
+            stream.set_read_timeout(Some(ANSWER_WAIT))?;
+            stream.set_write_timeout(Some(ANSWER_WAIT))?;
             stream.write_all(command.as_bytes())?;
             let mut reply = String::new();
             stream.read_to_string(&mut reply)?;
