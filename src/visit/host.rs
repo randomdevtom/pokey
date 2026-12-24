@@ -841,6 +841,9 @@ impl Host {
                     } else {
                         // "Allow effects" may have changed: gun or arrow.
                         self.draw_pointer(false);
+                        // I may have gone to their screen, or come back: they
+                        // see mine again without having to move first.
+                        self.follow();
                     }
                 }
                 _ = tick.tick() => {
@@ -1089,19 +1092,28 @@ impl Host {
                 }
                 if pressed {
                     self.visitor_clicked = Some(Instant::now());
-                    if visit.buttons.is_empty() {
-                        visit.owner_pointer = self.desktop.cursor().ok();
-                    }
+                    let owner = if visit.buttons.is_empty() {
+                        self.desktop.cursor().ok()
+                    } else {
+                        None
+                    };
                     self.desktop.warp(visit.pos.0, visit.pos.1)?;
+                    if owner.is_some() {
+                        visit.owner_pointer = owner;
+                    }
                     visit.last_warp = Instant::now();
                     visit.buttons.insert(button);
                 } else {
                     if !visit.buttons.remove(&button) {
                         return Ok(());
                     }
-                    self.desktop.warp(visit.pos.0, visit.pos.1)?;
+                    // Whatever goes wrong, the button comes up: it would
+                    // stay held down on my computer.
+                    if let Err(e) = self.desktop.warp(visit.pos.0, visit.pos.1) {
+                        warn!("could not move to where the visitor let go: {e:#}");
+                    }
                 }
-                self.emulator.apply(input).await?;
+                let applied = self.emulator.apply(input).await;
                 let visit = self.visit.as_mut().expect("still visiting");
                 if !pressed
                     && visit.buttons.is_empty()
@@ -1109,6 +1121,7 @@ impl Host {
                 {
                     self.desktop.warp(x, y)?;
                 }
+                applied?;
             }
             Input::Scroll { .. } | Input::ScrollDiscrete { .. } => {
                 let owner = if visit.buttons.is_empty() {
@@ -1117,10 +1130,11 @@ impl Host {
                     None
                 };
                 self.desktop.warp(visit.pos.0, visit.pos.1)?;
-                self.emulator.apply(input).await?;
+                let applied = self.emulator.apply(input).await;
                 if let Some((x, y)) = owner {
                     self.desktop.warp(x, y)?;
                 }
+                applied?;
             }
             Input::Key { key, pressed } => {
                 // With the gun out, W, A, S and D walk the gunman instead of
@@ -1416,11 +1430,10 @@ pub async fn route(
             }
         }
         let first = visitors.iter().find_map(|v| v.borrow().clone());
-        here.send_if_modified(|now| {
-            let changed = *now != first;
-            *now = first;
-            changed
-        });
+        // Only locked for writing when it changes, not for every event.
+        if *here.borrow() != first {
+            here.send_replace(first);
+        }
         let event = tokio::select! {
             event = events.recv() => match event {
                 Some(event) => event,

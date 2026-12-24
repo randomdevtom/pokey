@@ -957,6 +957,23 @@ pub async fn run(
         host_settings.send_if_modified(|s| replace(s, settings));
         colors.send_if_modified(|c| replace(c, colors_for(&config, &neighbors)));
         whole_screen_tx.send_if_modified(|w| replace(w, !config.whole_screen_off));
+        // Each `borrow()` holds a read lock until its statement ends, so
+        // these are read one statement at a time. Read inside the big one
+        // below, `visitor_here` was locked twice at once: a write waiting
+        // in between froze this loop for good, still holding
+        // `visiting_now`, and the next crossing hung with the mouse taken.
+        let is_visiting = visiting_now.borrow().is_some();
+        let visitor = visitor_here
+            .borrow()
+            .as_ref()
+            .map(|v| crate::protocol::Guest {
+                name: v.name.clone(),
+                color: v.color,
+            });
+        let is_flicked = *flicked.borrow();
+        let lending = *lending_now.borrow();
+        let files_now = files_state.borrow().clone();
+        let problems_now = problems.borrow_and_update().clone();
         state.send_replace(AppState {
             door_open,
             keep_door_open: config.keep_door_open,
@@ -975,21 +992,15 @@ pub async fn run(
             me: config.me.clone(),
             friends: neighbors.iter().map(|n| n.state.clone()).collect(),
             pairing: pairing.clone(),
-            visiting: visiting_now.borrow().is_some(),
-            visitor_here: visitor_here.borrow().is_some(),
-            visitor: visitor_here
-                .borrow()
-                .as_ref()
-                .map(|v| crate::protocol::Guest {
-                    name: v.name.clone(),
-                    color: v.color,
-                }),
-            flicked: *flicked.borrow(),
-            lending: *lending_now.borrow(),
+            visiting: is_visiting,
+            visitor_here: visitor.is_some(),
+            visitor: visitor.clone(),
+            flicked: is_flicked,
+            lending,
             borrowed: borrowed.count(),
             passing: borrowed.passed.len(),
-            files: files_state.borrow().clone(),
-            problems: problems.borrow_and_update().clone(),
+            files: files_now,
+            problems: problems_now,
         });
         // Each neighbor hears who sits past me on the other side, and my
         // switches.
@@ -1001,13 +1012,7 @@ pub async fn run(
                 token: p.token,
                 members: p.members.len().min(255) as u8,
             }),
-            guest: visitor_here
-                .borrow()
-                .as_ref()
-                .map(|v| crate::protocol::Guest {
-                    name: v.name.clone(),
-                    color: v.color,
-                }),
+            guest: visitor,
         };
         for n in &neighbors {
             let beyond = row_beyond(&neighbors, n, my_bytes);
