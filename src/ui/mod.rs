@@ -2654,33 +2654,37 @@ fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
 /// can.
 fn show_in_folder(path: &std::path::Path) {
     #[cfg(windows)]
-    let spawned = std::process::Command::new("explorer")
-        .arg(format!("/select,{}", path.display()))
-        .spawn();
+    let started =
+        start(std::process::Command::new("explorer").arg(format!("/select,{}", path.display())));
     #[cfg(target_os = "macos")]
-    let spawned = std::process::Command::new("open")
-        .arg("-R")
-        .arg(path)
-        .spawn();
+    let started = start(std::process::Command::new("open").arg("-R").arg(path));
     #[cfg(not(any(windows, target_os = "macos")))]
-    let spawned = std::process::Command::new("xdg-open")
-        .arg(path.parent().unwrap_or(path))
-        .spawn();
-    if let Err(e) = spawned {
+    let started = start(std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)));
+    if let Err(e) = started {
         tracing::warn!("could not open the folder: {e}");
     }
+}
+
+/// Starts a program and doesn't wait for it, but does take note when it
+/// ends: otherwise each one stays in the process list until Pokey quits.
+fn start(command: &mut std::process::Command) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Shows a desktop notification; false if there is no way to.
 fn notify(summary: &str, body: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("notify-send")
-            .args(["--app-name=Pokey", "--icon=pokey", summary, body])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
+        // The texts hold a friend's name: never options.
+        start(
+            std::process::Command::new("notify-send")
+                .args(["--app-name=Pokey", "--icon=pokey", "--", summary, body])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .is_ok()
     }
     #[cfg(target_os = "macos")]
     {
@@ -2691,12 +2695,13 @@ fn notify(summary: &str, body: &str) -> bool {
             quote(body),
             quote(summary)
         );
-        std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
+        start(
+            std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .is_ok()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
