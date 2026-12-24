@@ -51,7 +51,15 @@ type Job = (Input, tokio::sync::oneshot::Sender<Result<()>>);
 /// thread runs everything inside one.
 pub struct EmulatorThread {
     jobs: tokio::sync::mpsc::UnboundedSender<Job>,
+    /// The answer to an input that took longer than [`APPLY_WAIT`], while
+    /// it's still not there.
+    late: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
 }
+
+/// How long to wait for the system to take one input. It can take forever: a
+/// compositor that stopped answering, a permission dialog nobody clicks, a
+/// computer without a keyboard. Whoever waited along froze with it.
+const APPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl EmulatorThread {
     fn spawn() -> Result<EmulatorThread> {
@@ -76,7 +84,7 @@ impl EmulatorThread {
                     }
                 });
             })?;
-        Ok(EmulatorThread { jobs })
+        Ok(EmulatorThread { jobs, late: None })
     }
 }
 
@@ -93,18 +101,34 @@ impl Emulator {
         if thread.is_none() {
             *thread = Some(EmulatorThread::spawn()?);
         }
-        let jobs = &thread.as_ref().expect("just made").jobs;
-        let (reply, answer) = tokio::sync::oneshot::channel();
-        if jobs.send((input, reply)).is_err() {
+        let running = thread.as_mut().expect("just made");
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        if let Some(late) = running.late.as_mut() {
+            if let Err(tokio::sync::oneshot::error::TryRecvError::Empty) = late.try_recv() {
+                // Still busy with an earlier one. Presses and releases line
+                // up behind it, so nothing stays held; moves and scrolls
+                // would only play back later, out of place.
+                if matches!(input, Input::Button { .. } | Input::Key { .. }) {
+                    let _ = running.jobs.send((input, reply));
+                }
+                anyhow::bail!("the system isn't taking any input yet");
+            }
+            running.late = None;
+        }
+        if running.jobs.send((input, reply)).is_err() {
             // The thread is gone (it crashed): start a new one next time.
             *thread = None;
             anyhow::bail!("input emulation stopped");
         }
-        match answer.await {
-            Ok(result) => result,
-            Err(_) => {
+        match tokio::time::timeout(APPLY_WAIT, &mut answer).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => {
                 *thread = None;
                 anyhow::bail!("input emulation stopped")
+            }
+            Err(_) => {
+                running.late = Some(answer);
+                anyhow::bail!("the system takes too long to take input")
             }
         }
     }
@@ -286,4 +310,51 @@ pub async fn go_in(
         tracing::debug!(attempt, "the pointer didn't cross yet, trying again");
     }
     anyhow::bail!("the pointer didn't cross: is their door open, and the edge free?")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEFT: u32 = 0x110;
+
+    fn click(pressed: bool) -> Input {
+        Input::Button {
+            button: LEFT,
+            pressed,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_system_that_takes_no_input_freezes_nobody() {
+        // A thread that takes jobs and never answers, until told to.
+        let (jobs, mut rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
+        let mut emulator = Emulator::Native {
+            thread: Some(EmulatorThread { jobs, late: None }),
+        };
+        assert!(emulator.apply(click(true)).await.is_err(), "it gives up");
+        // The release waits its turn behind the press; the move doesn't.
+        let started = tokio::time::Instant::now();
+        assert!(emulator.apply(click(false)).await.is_err());
+        let moved = Input::Motion { dx: 1.0, dy: 0.0 };
+        assert!(emulator.apply(moved).await.is_err());
+        assert!(started.elapsed() < APPLY_WAIT, "without waiting again");
+        // It wakes up: the press, then the release, and nothing else.
+        for pressed in [true, false] {
+            let (input, reply) = rx.try_recv().expect("in line");
+            assert!(
+                matches!(input, Input::Button { button: LEFT, pressed: p } if p == pressed),
+                "{input:?}"
+            );
+            let _ = reply.send(Ok(()));
+        }
+        assert!(rx.try_recv().is_err());
+        // From here on it works again.
+        let answers = tokio::spawn(async move {
+            let (_, reply) = rx.recv().await.expect("the next one");
+            let _ = reply.send(Ok(()));
+        });
+        emulator.apply(click(true)).await.unwrap();
+        answers.await.unwrap();
+    }
 }
