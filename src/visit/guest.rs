@@ -23,6 +23,7 @@ use crate::{
     config::{Color, Edge},
     desktop::{Desktop, Rect},
     protocol::{HomeReason, Input, Message, Outbox, Peer, Weapon},
+    watchdog::CAPTURE,
 };
 
 /// Gap between the bubble and the edge of the screen.
@@ -410,6 +411,8 @@ pub async fn run(
     way: &mut watch::Receiver<Way>,
     events: &mut mpsc::Receiver<(Peer, GuestEvent)>,
 ) {
+    // Declared first so it's dropped last, after the capture.
+    let _resting = CAPTURE.rest_at_end();
     let mut capture: Option<InputCapture> = None;
     let mut armed: Vec<Edge> = Vec::new();
     let mut armed_at = std::time::Instant::now();
@@ -441,6 +444,12 @@ pub async fn run(
     let mut escapes: Vec<std::time::Instant> = Vec::new();
 
     loop {
+        // Watched only while it holds the mouse.
+        if visiting.is_some() {
+            CAPTURE.beat();
+        } else {
+            CAPTURE.rest();
+        }
         let street = way.borrow_and_update().clone();
         if jump.is_some_and(|(_, _, until)| tokio::time::Instant::now() >= until) {
             jump = None;
@@ -759,6 +768,8 @@ pub async fn run(
                     }
                 }
                 Some(Ok((id, CaptureEvent::Begin))) => {
+                    // From here on Pokey holds the mouse.
+                    CAPTURE.beat();
                     let Some(edge) = armed.iter().copied().find(|e| capture_id(*e) == id) else {
                         // The mouse is taken already: give it back.
                         debug!("crossed an edge that leads nowhere any more");

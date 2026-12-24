@@ -557,6 +557,7 @@ async fn start_core(start: Start, window: bool) -> Result<Core> {
         let commands = commands.clone();
         async move {
             stop_requested().await;
+            leave_within(STOP_AT_MOST);
             let _ = commands.send(Command::Quit);
         }
     });
@@ -598,6 +599,29 @@ async fn start_core(start: Start, window: bool) -> Result<Core> {
         _eject: eject,
         restart,
     })
+}
+
+/// How long quitting may take, windows coming home included.
+const STOP_AT_MOST: Duration = Duration::from_secs(10);
+
+/// Pokey is quitting: if part of it hangs, it's gone after `limit` anyway
+/// (a hung Pokey used to ignore being told to stop, even at logout).
+fn leave_within(limit: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        tracing::warn!("Pokey took too long to stop: leaving now");
+        pokey::visit::range::clean_up();
+        pokey::watchdog::leave_now();
+    });
+}
+
+/// Has a Pokey that hangs start over, which gives the mouse back.
+fn watch_for_hangs(window_in_tray: bool) {
+    pokey::watchdog::start(move |what| {
+        tracing::error!("Pokey hung ({what}): starting over, so the mouse is free again");
+        relaunch(window_in_tray);
+        pokey::watchdog::leave_now();
+    });
 }
 
 /// Waits for Ctrl+C, or (Unix) SIGTERM or SIGHUP.
@@ -663,6 +687,7 @@ fn run_window(runtime: &Runtime, start: Start, hidden: bool) -> Result<()> {
         _eject,
         restart,
     } = runtime.block_on(start_core(start, true))?;
+    watch_for_hangs(has_tray);
 
     let shown = ui::run(ui::Handles {
         commands: commands.clone(),
@@ -675,6 +700,7 @@ fn run_window(runtime: &Runtime, start: Start, hidden: bool) -> Result<()> {
         start_hidden: hidden && (has_tray || cfg!(any(windows, target_os = "macos"))),
     });
 
+    leave_within(STOP_AT_MOST);
     let _ = commands.send(Command::Quit);
     let stopped = runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(5), task).await })
@@ -690,6 +716,7 @@ fn run_window(runtime: &Runtime, start: Start, hidden: bool) -> Result<()> {
 
 async fn run_headless(start: Start) -> Result<()> {
     let core = start_core(start, false).await?;
+    watch_for_hangs(false);
     println!("Type `open`, `close`, `keep`, `forget` or `quit`.");
     tokio::spawn(console(core.commands.clone(), core.state.clone()));
     core.task.await??;

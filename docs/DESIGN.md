@@ -63,6 +63,7 @@ The two peers are **symmetric**: each app is both host and guest, and both peopl
   - On Hyprland, 1-pixel layer-shell surfaces on the edges, plus pointer constraints, relative pointer and keyboard-shortcuts-inhibit.
   - On Windows, `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks.
 - While you are visiting, all local input is captured and forwarded, so detecting the eject key there is trivial.
+- **Safety:** a hung Pokey would keep the mouse, and its own ways home would hang with it. A watchdog thread (`src/watchdog.rs`) restarts Pokey when the capture stops moving for about 10 seconds while it holds the mouse, or the main loop for about 30: the system frees the mouse when the hung process ends. It counts its own looks, not the time, so a computer that slept isn't taken for a hang.
 
 ### Emulation (owner's side)
 

@@ -914,7 +914,9 @@ pub async fn run(
     // Friends whose Pokey turned us away (they unpaired), by name.
     let mut unpaired = std::collections::BTreeSet::<String>::new();
 
+    let resting = crate::watchdog::MAIN_LOOP.rest_at_end();
     loop {
+        crate::watchdog::MAIN_LOOP.beat();
         // The postman delivers to the neighbors as they are now.
         *lock(&mailboxes) = mailboxes_of(&neighbors);
         let hosting = config
@@ -1838,6 +1840,8 @@ pub async fn run(
                         live.door_open = false;
                         live.beyond.clear();
                         live.battle = false;
+                        live.guest = None;
+                        live.party_ad = None;
                     }
                 }
             }
@@ -1858,6 +1862,8 @@ pub async fn run(
             }
         }
     }
+
+    drop(resting);
 
     // Neighbors' windows go back (or on home, if I was passing them).
     borrowed.give_all_back().await;

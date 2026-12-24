@@ -29,3 +29,4 @@ pub mod tray;
 pub mod ui;
 pub mod update;
 pub mod visit;
+pub mod watchdog;
