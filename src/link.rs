@@ -424,7 +424,9 @@ async fn session(
     write_message(&mut send, &Message::Status(sent.status.clone())).await?;
     // Pictures and files go on a stream of their own, below this one: a
     // frame of a screen mustn't hold up the clicks and moves behind it.
-    let (media_tx, mut media_rx) = mpsc::channel::<Message>(8);
+    // With room for several files' worth of chunks (each file has 32 on the
+    // way at most): waiting for room here would hold up the clicks too.
+    let (media_tx, mut media_rx) = mpsc::channel::<Message>(1024);
     let _media_writer = AbortOnDrop(tokio::spawn({
         let conn = conn.clone();
         async move {

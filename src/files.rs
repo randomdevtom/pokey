@@ -893,6 +893,16 @@ async fn send_file(
     }
 }
 
+/// A file on its way in. Removed when dropped (cancelled, too), unless it
+/// got its real name by then.
+struct PartFile(PathBuf);
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Writes a file coming in, acknowledging as it goes, then gives it its
 /// real name.
 async fn write_file(
@@ -904,12 +914,15 @@ async fn write_file(
     out: Outbox,
     progress: mpsc::UnboundedSender<Progress>,
 ) {
-    let part = dir.join(format!(".{name}.pokey-part"));
+    // Two friends may send a file of the same name at once: `local` tells
+    // them apart.
+    let part = PartFile(dir.join(format!(".{name}.{local}.pokey-part")));
+    let part = &part.0;
     let result: Result<PathBuf> = async {
         tokio::fs::create_dir_all(&dir)
             .await
             .with_context(|| format!("cannot create {}", dir.display()))?;
-        let mut file = tokio::fs::File::create(&part)
+        let mut file = tokio::fs::File::create(part)
             .await
             .with_context(|| format!("cannot write {}", part.display()))?;
         let mut received = 0u64;
@@ -946,7 +959,7 @@ async fn write_file(
         file.sync_all().await?;
         drop(file);
         let path = free_path(&dir, &name);
-        tokio::fs::rename(&part, &path).await?;
+        tokio::fs::rename(part, &path).await?;
         // Once more, for empty files (which had no chunks to acknowledge).
         let _ = out
             .send((
@@ -960,9 +973,6 @@ async fn write_file(
         Ok(path)
     }
     .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&part).await;
-    }
     let _ = progress.send(match result {
         Ok(path) => Progress::Saved { id: local, path },
         Err(e) => Progress::SaveFailed {
@@ -1093,6 +1103,73 @@ mod tests {
         std::fs::write(dir.path().join("a (2).txt"), "").unwrap();
         assert_eq!(free_path(dir.path(), "a.txt"), dir.path().join("a (3).txt"));
         assert_eq!(free_path(dir.path(), "b"), dir.path().join("b"));
+    }
+
+    #[tokio::test]
+    async fn two_files_of_one_name_at_once_stay_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, _sent) = mpsc::channel(64);
+        let (progress, mut told) = mpsc::unbounded_channel();
+        let mut chunks = Vec::new();
+        for local in [1u32, 2] {
+            let (tx, rx) = mpsc::channel(8);
+            chunks.push(tx);
+            tokio::spawn(write_file(
+                dir.path().into(),
+                ("photo.png".into(), 6),
+                local,
+                (Peer(local.into()), 1),
+                rx,
+                out.clone(),
+                progress.clone(),
+            ));
+        }
+        // Both at the same time, half and half.
+        for _ in 0..2 {
+            for (tx, byte) in chunks.iter().zip([b'a', b'b']) {
+                tx.send(Chunk::Data(vec![byte; 3])).await.unwrap();
+                // Written before the other one's turn.
+                while !matches!(told.recv().await, Some(Progress::Written { .. })) {}
+            }
+        }
+        for tx in &chunks {
+            tx.send(Chunk::Done).await.unwrap();
+        }
+        let mut saved = Vec::new();
+        while saved.len() < 2 {
+            match told.recv().await.unwrap() {
+                Progress::Saved { id, path } => saved.push((id, std::fs::read(path).unwrap())),
+                Progress::SaveFailed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+        saved.sort();
+        assert_eq!(saved, [(1, b"aaaaaa".to_vec()), (2, b"bbbbbb".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_file_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, _sent) = mpsc::channel(64);
+        let (progress, mut told) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(8);
+        let writing = tokio::spawn(write_file(
+            dir.path().into(),
+            ("photo.png".into(), 6),
+            1,
+            (Peer(1), 1),
+            rx,
+            out,
+            progress,
+        ));
+        tx.send(Chunk::Data(vec![0; 3])).await.unwrap();
+        assert!(matches!(told.recv().await, Some(Progress::Written { .. })));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        writing.abort();
+        assert!(writing.await.unwrap_err().is_cancelled());
+        // Windows only lets go of the file once its last write is over.
+        #[cfg(not(windows))]
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
