@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::Connection};
 
 use crate::{
-    config::{Member, Party, Profile},
+    config::{MAX_PARTY, Member, Party, Profile},
     protocol::{Message, PARTY_ALPN, PartyInfo, PartyMember, read_message, write_message},
 };
 
@@ -119,6 +119,10 @@ pub fn to_wire(party: &Party) -> PartyInfo {
 
 pub fn from_wire(info: &PartyInfo) -> Result<Party> {
     let id = |bytes: &[u8; 32]| EndpointId::from_bytes(bytes).context("a bad id in the party");
+    // Each member is someone I'd connect to.
+    if info.members.len() > MAX_PARTY {
+        bail!("the party has more people than fit in one");
+    }
     Ok(Party {
         host: id(&info.host)?,
         token: info.token,

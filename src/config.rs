@@ -577,12 +577,20 @@ impl Store {
         fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating {}", self.dir.display()))?;
         let tmp = self.dir.join(format!(".{name}.tmp"));
-        fs::write(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        }
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(contents)?;
+            // On the disk before it takes the old one's place: a power cut
+            // right after could leave an empty file, and no friends in it.
+            file.sync_all()
+        };
+        write().with_context(|| format!("writing {}", tmp.display()))?;
         let path = self.dir.join(name);
         fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
         Ok(())

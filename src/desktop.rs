@@ -297,7 +297,9 @@ pub mod wayland {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("poisoned"))?;
             let (queue, state) = &mut *guard;
-            queue.dispatch_pending(state)?;
+            // Reads the socket too: just dispatching what was read before
+            // never saw a monitor come or go.
+            queue.roundtrip(state)?;
             Ok(state
                 .outputs
                 .outputs()
@@ -575,6 +577,9 @@ pub mod sway {
     const RUN_COMMAND: u32 = 0;
     const GET_OUTPUTS: u32 = 3;
     const GET_VERSION: u32 = 7;
+    /// How long Sway may take to answer: the thread that asks may be
+    /// holding the mouse.
+    const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
     pub struct Sway {
         socket: PathBuf,
@@ -593,6 +598,8 @@ pub mod sway {
         fn request(&self, kind: u32, payload: &str) -> Result<serde_json::Value> {
             let mut stream = UnixStream::connect(&self.socket)
                 .with_context(|| format!("connecting to Sway at {}", self.socket.display()))?;
+            stream.set_read_timeout(Some(ANSWER_WAIT))?;
+            stream.set_write_timeout(Some(ANSWER_WAIT))?;
             let mut message = MAGIC.to_vec();
             message.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
             message.extend_from_slice(&kind.to_ne_bytes());

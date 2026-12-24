@@ -70,6 +70,9 @@ fn kwin() -> Option<&'static KWin> {
         .as_ref()
 }
 
+/// How long KWin may take over a picture.
+const GRAB_WAIT: Duration = Duration::from_secs(3);
+
 /// The real pointer position, as KWin last reported it.
 pub fn cursor() -> Result<(f64, f64)> {
     let kwin = kwin().context("not running under KDE")?;
@@ -88,7 +91,7 @@ pub fn grab(rect: Rect) -> Result<Image> {
         .send(Job::Grab(rect, reply))
         .map_err(|_| anyhow::anyhow!("the link to KWin stopped"))?;
     answer
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(GRAB_WAIT)
         .map_err(|_| anyhow::anyhow!("KWin took too long to take a picture"))?
 }
 
@@ -136,7 +139,12 @@ impl KWin {
                     while let Some(job) = rx.recv().await {
                         match job {
                             Job::Grab(rect, reply) => {
-                                let _ = reply.send(capture(&bus, rect).await);
+                                let taken = tokio::time::timeout(GRAB_WAIT, capture(&bus, rect))
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        Err(anyhow::anyhow!("KWin took too long to take a picture"))
+                                    });
+                                let _ = reply.send(taken);
                             }
                         }
                     }
@@ -201,7 +209,11 @@ workspace.cursorPosChanged.connect(report);
 report();
 "#
     );
-    let dir = std::env::temp_dir().join("pokey");
+    // My own runtime folder where there is one: in /tmp another user of this
+    // computer could put a script of theirs in its place.
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("pokey");
     std::fs::create_dir_all(&dir)?;
     let file = dir.join("kwin-pointer.js");
     std::fs::write(&file, script)?;

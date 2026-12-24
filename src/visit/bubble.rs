@@ -385,7 +385,14 @@ fn frame(
         if encoder.as_ref().map(VideoEncoder::size) != Some(size) {
             *encoder = Some(VideoEncoder::new(size.0, size.1, VIDEO_FPS as f32)?);
         }
-        encoder.as_mut().expect("just made").encode(&image)?
+        let data = encoder.as_mut().expect("just made").encode(&image)?;
+        if data.is_empty() {
+            // The encoder skipped this one to hold its bitrate. Try again
+            // next time even if nothing moves until then, or the visitor
+            // is left looking at the picture before it.
+            *last = None;
+        }
+        data
     };
     Ok(Some(Message::Video {
         along: target.along,

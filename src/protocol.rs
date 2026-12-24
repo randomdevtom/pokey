@@ -440,6 +440,24 @@ fn tidy(message: Message) -> Message {
             color: p.color,
         })
     };
+    let guest = |guest: Option<Guest>| {
+        guest.map(|g| Guest {
+            name: tidy_name(&g.name),
+            color: g.color,
+        })
+    };
+    let number = |n: f64| if n.is_finite() { n } else { 0.0 };
+    let finite = |input: Input| match input {
+        Input::Motion { dx, dy } => Input::Motion {
+            dx: number(dx),
+            dy: number(dy),
+        },
+        Input::Scroll { axis, value } => Input::Scroll {
+            axis,
+            value: number(value),
+        },
+        other => other,
+    };
     match message {
         Message::Hello {
             version,
@@ -479,9 +497,28 @@ fn tidy(message: Message) -> Message {
                 .take(16)
                 .map(|p| Person {
                     name: tidy_name(&p.name),
+                    guest: guest(p.guest),
                     ..p
                 })
                 .collect(),
+        },
+        Message::Status(status) => Message::Status(Status {
+            guest: guest(status.guest),
+            ..status
+        }),
+        // No number at all would send the pointer who knows where.
+        Message::Input(input) => Message::Input(finite(input)),
+        Message::LendInput { id, at, input } => Message::LendInput {
+            id,
+            at: (number(at.0), number(at.1)),
+            input: finite(input),
+        },
+        Message::Enter { along, side } => Message::Enter {
+            along: number(along),
+            side,
+        },
+        Message::Onward { along } => Message::Onward {
+            along: number(along),
         },
         other => other,
     }
@@ -499,8 +536,28 @@ mod tests {
             name: format!("Person {n}\u{7}"),
             color: Color::DEFAULT,
             open: false,
-            guest: None,
+            guest: Some(Guest {
+                name: "\u{1b}Guest\n".into(),
+                color: Color::DEFAULT,
+            }),
         };
+        write_message(
+            &mut a,
+            &Message::Input(Input::Motion {
+                dx: f64::NAN,
+                dy: 3.0,
+            }),
+        )
+        .await
+        .unwrap();
+        let moved = read_message(&mut b).await.unwrap();
+        assert!(
+            matches!(
+                moved,
+                Some(Message::Input(Input::Motion { dx: 0.0, dy: 3.0 }))
+            ),
+            "{moved:?}"
+        );
         write_message(
             &mut a,
             &Message::Beyond {
@@ -528,6 +585,7 @@ mod tests {
         };
         assert_eq!(people.len(), 16);
         assert_eq!(people[3].name, "Person 3");
+        assert_eq!(people[3].guest.as_ref().unwrap().name, "Guest");
         let Some(Message::Lend { title, by, .. }) = read_message(&mut b).await.unwrap() else {
             panic!("expected a lent window");
         };
