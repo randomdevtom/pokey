@@ -46,6 +46,8 @@ pub struct Proxy {
     /// Where on the picture the pointer last was (fractions).
     last_at: (f64, f64),
     buttons: Vec<u32>,
+    /// Keys held down in this window.
+    keys: Vec<u32>,
     /// The picture area size last reported to the owner.
     reported: Option<(u32, u32)>,
 }
@@ -71,6 +73,7 @@ impl Proxy {
             cursor: None,
             last_at: (0.5, 0.5),
             buttons: Vec::new(),
+            keys: Vec::new(),
             reported: Some(size),
         }
     }
@@ -297,22 +300,47 @@ impl Proxy {
                 commands
             }
             Event::Keyboard(keyboard::Event::KeyPressed { physical_key, .. }) => {
-                key(physical_key, true)
-                    .map(|k| input(self.last_at, k))
-                    .into_iter()
-                    .collect()
+                let Some(down) = key(physical_key, true) else {
+                    return Vec::new();
+                };
+                if let Input::Key { key, .. } = down
+                    && !self.keys.contains(&key)
+                {
+                    self.keys.push(key);
+                }
+                vec![input(self.last_at, down)]
             }
             Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) => {
-                key(physical_key, false)
-                    .map(|k| input(self.last_at, k))
-                    .into_iter()
-                    .collect()
+                let Some(up) = key(physical_key, false) else {
+                    return Vec::new();
+                };
+                if let Input::Key { key, .. } = up {
+                    self.keys.retain(|held| *held != key);
+                }
+                vec![input(self.last_at, up)]
             }
             Event::Window(window::Event::Focused) => {
                 vec![Command::BorrowedFocus { id, focused: true }]
             }
             Event::Window(window::Event::Unfocused) => {
-                vec![Command::BorrowedFocus { id, focused: false }]
+                // Releases go to the window in use from here on (Super+2
+                // leaves with Super down): let go of everything now.
+                let at = self.last_at;
+                let mut commands: Vec<Command> = self
+                    .keys
+                    .drain(..)
+                    .map(|key| {
+                        input(
+                            at,
+                            Input::Key {
+                                key,
+                                pressed: false,
+                            },
+                        )
+                    })
+                    .collect();
+                commands.push(Command::BorrowedFocus { id, focused: false });
+                commands
             }
             Event::Window(window::Event::Resized(size)) => {
                 self.size = *size;
@@ -466,5 +494,42 @@ mod tests {
             }]
         ));
         assert!(proxy.on_event(&resized).is_empty());
+    }
+
+    #[test]
+    fn keys_held_when_the_window_loses_focus_are_released() {
+        use keyboard::key::{Code, Key, Physical};
+        let mut proxy = proxy_with_frame(Size::new(806.0, 438.0), (800, 400));
+        let physical_key = Physical::Code(Code::SuperLeft);
+        let Some(Input::Key { key: code, .. }) = key(&physical_key, true) else {
+            panic!("Super has a key code");
+        };
+        let down = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Unidentified,
+            modified_key: Key::Unidentified,
+            physical_key,
+            location: keyboard::Location::Left,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        assert_eq!(proxy.on_event(&down).len(), 1);
+        let left = Event::Window(window::Event::Unfocused);
+        let sent = proxy.on_event(&left);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [
+                    Command::BorrowedInput {
+                        input: Input::Key { key, pressed: false },
+                        ..
+                    },
+                    Command::BorrowedFocus { focused: false, .. }
+                ] if *key == code
+            ),
+            "{sent:?}"
+        );
+        // Once is enough.
+        assert_eq!(proxy.on_event(&left).len(), 1);
     }
 }

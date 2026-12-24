@@ -5,8 +5,8 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 use pokey::{
     config::Edge,
-    desktop::FakeDesktop,
-    lend::{FakeParking, Lender, LenderEvent},
+    desktop::{FakeDesktop, Rect},
+    lend::{FakeParking, Lender, LenderEvent, Parking, WindowInfo},
     protocol::{Input, Message, Peer},
     visit::{
         Emulator,
@@ -33,11 +33,15 @@ struct Harness {
 }
 
 fn lender() -> Harness {
+    lender_with(Box::new(FakeParking::default()))
+}
+
+fn lender_with(parking: Box<dyn Parking>) -> Harness {
     let (out_tx, out) = mpsc::channel(64);
     let (lending_tx, lending) = watch::channel(0);
     let (events, events_rx) = mpsc::channel(64);
     let lender = Lender::new(
-        Box::new(FakeParking::default()),
+        parking,
         Arc::new(FakeDesktop::default()),
         Emulator::Fake,
         fake_screen,
@@ -230,4 +234,80 @@ async fn a_visitor_takes_the_window_under_their_pointer() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// Hands clicks straight to the window, like on Windows and macOS.
+struct DirectParking {
+    window: FakeParking,
+    got: mpsc::UnboundedSender<Input>,
+}
+
+impl Parking for DirectParking {
+    fn focused(&mut self) -> Result<Option<WindowInfo>> {
+        self.window.focused()
+    }
+
+    fn park(&mut self, window: &WindowInfo, size: (u32, u32)) -> Result<Rect> {
+        self.window.park(window, size)
+    }
+
+    fn window(&mut self, address: &str) -> Result<Option<WindowInfo>> {
+        self.window.window(address)
+    }
+
+    fn resize(&mut self, address: &str, size: (u32, u32)) -> Result<Rect> {
+        self.window.resize(address, size)
+    }
+
+    fn unpark(&mut self, window: &WindowInfo) -> Result<()> {
+        self.window.unpark(window)
+    }
+
+    fn pointer(&mut self, _address: &str, _at: (f64, f64), input: &Input) -> Result<bool> {
+        let _ = self.got.send(*input);
+        Ok(true)
+    }
+
+    fn send_key(&mut self, address: &str, mods: &[&str], key: u32) -> Result<()> {
+        self.window.send_key(address, mods, key)
+    }
+
+    fn close(&mut self) {}
+}
+
+#[tokio::test]
+async fn a_button_held_when_the_friend_goes_away_is_released_in_the_window() {
+    let (got, mut clicks) = mpsc::unbounded_channel();
+    let mut h = lender_with(Box::new(DirectParking {
+        window: FakeParking::default(),
+        got,
+    }));
+    h.events
+        .send(LenderEvent::LendFocused(vec![(Edge::Right, RIGHT)]))
+        .await
+        .unwrap();
+    let Message::Lend { id, .. } = h.next().await else {
+        panic!("expected Lend");
+    };
+    let button = |pressed| Input::Button {
+        button: 0x110,
+        pressed,
+    };
+    let press = Message::LendInput {
+        id,
+        at: (0.5, 0.5),
+        input: button(true),
+    };
+    h.events
+        .send(LenderEvent::FromFriend(RIGHT, press))
+        .await
+        .unwrap();
+    // The connection drops before the release.
+    h.events.send(LenderEvent::ReturnFrom(RIGHT)).await.unwrap();
+    for expected in [button(true), button(false)] {
+        let got = timeout(Duration::from_secs(3), clicks.recv())
+            .await
+            .expect("in time");
+        assert_eq!(got, Some(expected));
+    }
 }

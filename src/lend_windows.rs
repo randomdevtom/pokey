@@ -280,10 +280,11 @@ impl Parking for WindowsParking {
             Some(last) => last + SLOT,
             None => start,
         };
-        place(handle, x, y, size.0 as i32, size.1 as i32, 0)?;
+        // Listed first: if it only gets halfway, `unpark` knows its home.
         self.parked.insert(window.address.clone(), home);
         self.slots.insert(window.address.clone(), x);
         self.save();
+        place(handle, x, y, size.0 as i32, size.1 as i32, 0)?;
         rect_of(handle).ok_or_else(|| anyhow!("the window closed"))
     }
 
@@ -320,6 +321,19 @@ impl Parking for WindowsParking {
     }
 
     fn pointer(&mut self, address: &str, at: (f64, f64), input: &Input) -> Result<bool> {
+        // Even if the window is gone, or the next one gets a drag.
+        if let Input::Button { button, pressed } = *input {
+            let flag = match button {
+                0x111 => 0x2,
+                0x112 => 0x10,
+                _ => 0x1,
+            };
+            if pressed {
+                self.held |= flag;
+            } else {
+                self.held &= !flag;
+            }
+        }
         let Some(handle) = hwnd(address) else {
             return Ok(true);
         };
@@ -331,16 +345,11 @@ impl Parking for WindowsParking {
         match *input {
             Input::Motion { .. } => post(WM_MOUSEMOVE, self.held, point_lparam(local)),
             Input::Button { button, pressed } => {
-                let (down, flag) = match button {
-                    0x111 => (WM_RBUTTONDOWN, 0x2),
-                    0x112 => (WM_MBUTTONDOWN, 0x10),
-                    _ => (WM_LBUTTONDOWN, 0x1),
+                let down = match button {
+                    0x111 => WM_RBUTTONDOWN,
+                    0x112 => WM_MBUTTONDOWN,
+                    _ => WM_LBUTTONDOWN,
                 };
-                if pressed {
-                    self.held |= flag;
-                } else {
-                    self.held &= !flag;
-                }
                 // Each *BUTTONUP is its *BUTTONDOWN + 1.
                 let message = if pressed { down } else { down + 1 };
                 post(message, self.held, point_lparam(local));

@@ -138,6 +138,8 @@ struct Lent {
     rect: Rect,
     streamer: Streamer,
     buttons: HashSet<u32>,
+    /// Where on my desktop my friend last pointed.
+    point: (f64, f64),
     mods: Vec<u32>,
     owner_pointer: Option<(f64, f64)>,
     /// The window I was using when my friend's click began.
@@ -309,6 +311,7 @@ impl Lender {
                 rect,
                 streamer,
                 buttons: HashSet::new(),
+                point: (rect.x, rect.y),
                 mods: Vec::new(),
                 owner_pointer: None,
                 owner_focus: None,
@@ -368,8 +371,22 @@ impl Lender {
             lent.rect.y + (at.1.clamp(0.0, 1.0) * lent.rect.h).min(lent.rect.h - 1.0),
         );
         if !matches!(input, Input::Key { .. }) {
-            let address = lent.window.address.clone();
-            if self.parking.pointer(&address, point, &input)? {
+            lent.point = point;
+            if self.parking.pointer(&lent.window.address, point, &input)? {
+                // Noted here too, so that it's let go of if the release
+                // never comes.
+                match input {
+                    Input::Button {
+                        button,
+                        pressed: true,
+                    } => {
+                        lent.buttons.insert(button);
+                    }
+                    Input::Button { button, .. } => {
+                        lent.buttons.remove(&button);
+                    }
+                    _ => {}
+                }
                 return Ok(());
             }
         }
@@ -537,18 +554,25 @@ impl Lender {
             return;
         };
         let buttons: Vec<u32> = lent.buttons.drain().collect();
+        let (address, point) = (lent.window.address.clone(), lent.point);
         let owner = lent.owner_pointer.take();
         let focus = lent.owner_focus.take();
-        for button in buttons {
-            let _ = self
-                .emulator
-                .apply(Input::Button {
-                    button,
-                    pressed: false,
-                })
-                .await;
-        }
+        self.release(&address, point, buttons).await;
         self.back_to_owner(owner, focus);
+    }
+
+    /// Releases `buttons` the way they were pressed: in the window itself,
+    /// or with my pointer.
+    async fn release(&mut self, address: &str, point: (f64, f64), buttons: Vec<u32>) {
+        for button in buttons {
+            let up = Input::Button {
+                button,
+                pressed: false,
+            };
+            if !matches!(self.parking.pointer(address, point, &up), Ok(true)) {
+                let _ = self.emulator.apply(up).await;
+            }
+        }
     }
 
     async fn check(&mut self) {
@@ -605,15 +629,9 @@ impl Lender {
             return;
         };
         lent.streamer.follow(None);
-        for button in lent.buttons.drain() {
-            let _ = self
-                .emulator
-                .apply(Input::Button {
-                    button,
-                    pressed: false,
-                })
-                .await;
-        }
+        let buttons = lent.buttons.drain().collect();
+        self.release(&lent.window.address, lent.point, buttons)
+            .await;
         self.back_to_owner(lent.owner_pointer.take(), lent.owner_focus.take());
         match self.parking.unpark(&lent.window) {
             Ok(()) => info!(title = %lent.window.title, "a lent window came home"),

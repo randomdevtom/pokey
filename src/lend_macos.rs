@@ -490,16 +490,17 @@ impl Parking for MacParking {
             Some(last) => last + SLOT,
             None => start,
         };
+        // Listed first: if it only gets halfway, `unpark` knows its home.
+        self.parked
+            .insert(window.address.clone(), (element.clone(), window.rect));
+        self.slots.insert(window.address.clone(), x);
+        self.save();
         resize_to(&element, f64::from(size.0), f64::from(size.1))?;
         move_to(&element, x, y)?;
         let rect = rect_of(&element).ok_or_else(|| anyhow!("the window closed"))?;
         if let Some((_, number)) = parse_address(&window.address) {
             note_parked(number, Some(rect));
         }
-        self.parked
-            .insert(window.address.clone(), (element, window.rect));
-        self.slots.insert(window.address.clone(), x);
-        self.save();
         Ok(rect)
     }
 
