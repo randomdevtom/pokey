@@ -33,6 +33,8 @@ Also (2026-12-24), after mice that stayed stuck at the edge:
   there stops the mouse everywhere); a crossing nobody can hear of doesn't take
   the mouse; room for 4096 events instead of 10, as a dropped release left a
   button or key held on the other side.
+- `libei.rs`: a capture dropped without `terminate` (it hung or broke) closes its
+  session, which frees the mouse, instead of panicking.
 - `macos.rs`: the desktop's bounds shrink again when a display goes away.
 - `lib.rs`: an event for a position without clients is skipped instead of
   returning `Pending` without a wake-up.

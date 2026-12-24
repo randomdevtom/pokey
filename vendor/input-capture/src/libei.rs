@@ -19,6 +19,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     io,
+    mem::ManuallyDrop,
     num::NonZeroU32,
     os::unix::net::UnixStream,
     pin::Pin,
@@ -59,7 +60,7 @@ enum LibeiNotifyEvent {
 
 #[allow(dead_code)]
 pub struct LibeiInputCapture {
-    input_capture: Pin<Box<InputCapture>>,
+    input_capture: ManuallyDrop<Pin<Box<InputCapture>>>,
     capture_task: JoinHandle<Result<(), CaptureError>>,
     event_rx: Receiver<(Position, CaptureEvent)>,
     notify_capture: Sender<LibeiNotifyEvent>,
@@ -213,7 +214,7 @@ async fn libei_event_handler(
 
 impl LibeiInputCapture {
     pub async fn new() -> std::result::Result<Self, LibeiCaptureCreationError> {
-        let input_capture = Box::pin(InputCapture::new().await?);
+        let input_capture = ManuallyDrop::new(Box::pin(InputCapture::new().await?));
         let input_capture_ptr = input_capture.as_ref().get_ref() as *const InputCapture;
         let first_session = Some(create_session(unsafe { &*input_capture_ptr }).await?);
 
@@ -417,7 +418,9 @@ async fn do_capture_session(
                     current_pos.replace(Some(pos));
 
                     // client entered => send event
-                    event_tx.send((pos, CaptureEvent::Begin)).await.expect("no channel");
+                    // Pokey: no panic when nobody listens any more: the
+                    // session is being cancelled then, and has to be closed.
+                    let _ = event_tx.send((pos, CaptureEvent::Begin)).await;
 
                     tokio::select! {
                         _ = notify_release.notified() => { /* capture release */
@@ -563,7 +566,7 @@ async fn handle_ei_event(
         _ => {
             if let Some(pos) = current_client {
                 for event in Event::from_ei_event(ei_event) {
-                    event_tx.send((pos, CaptureEvent::Input(event))).await.expect("no channel");
+                    let _ = event_tx.send((pos, CaptureEvent::Input(event))).await;
                 }
             }
         }
@@ -611,9 +614,17 @@ impl LanMouseInputCapture for LibeiInputCapture {
 
 impl Drop for LibeiInputCapture {
     fn drop(&mut self) {
-        if !self.terminated {
-            /* this workaround is needed until async drop is stabilized */
-            panic!("LibeiInputCapture dropped without being terminated!");
+        if self.terminated {
+            /* safety: the capture task, which points into it, is over, and it
+             * is not used again after this */
+            unsafe { ManuallyDrop::drop(&mut self.input_capture) }
+        } else {
+            /* Pokey: upstream panicked here, with the mouse still taken.
+             * Told to stop, the task closes its session on its own, which
+             * frees the mouse; the portal connection it points into is left
+             * alive for it. */
+            log::warn!("input capture dropped without being terminated");
+            self.cancellation_token.cancel();
         }
     }
 }
