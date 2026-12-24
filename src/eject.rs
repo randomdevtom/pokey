@@ -215,6 +215,9 @@ mod platform {
 
     use super::*;
 
+    /// How long a client may take to say its command.
+    const LINE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
     /// Removes the socket (and the Hyprland bind) when dropped.
     pub struct Guard {
         path: PathBuf,
@@ -256,11 +259,21 @@ mod platform {
         let keys = commands.clone();
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        // Out of files, say: the keys must work again after.
+                        warn!("a `pokey` command didn't get through: {e}");
+                        tokio::time::sleep(LINE_WAIT).await;
+                        continue;
+                    }
                 };
+                // One at a time, so a press comes before its release; but a
+                // client that says nothing doesn't hold up the keys.
                 let mut line = String::new();
-                if BufReader::new(stream).read_line(&mut line).await.is_ok() {
+                let mut reader = BufReader::new(stream);
+                let read = tokio::time::timeout(LINE_WAIT, reader.read_line(&mut line)).await;
+                if matches!(read, Ok(Ok(_))) {
                     handle_line(&line, &commands, &open_window);
                 }
             }
@@ -471,8 +484,15 @@ mod platform {
             .create(&name)?;
         let task = tokio::spawn(async move {
             loop {
-                if server.connect().await.is_err() {
-                    break;
+                if let Err(e) = server.connect().await {
+                    // A client that left at once: listen for the next one.
+                    debug!("a `pokey` command didn't get through: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    match ServerOptions::new().create(&name) {
+                        Ok(next) => server = next,
+                        Err(e) => warn!("cannot renew the command pipe: {e}"),
+                    }
+                    continue;
                 }
                 // The next one waits for the next client while this is read.
                 let next = match ServerOptions::new().create(&name) {
@@ -533,9 +553,6 @@ mod platform {
                         'G' as u32,
                     );
                     let _ = ready_tx.send(ok);
-                    if !ok {
-                        return;
-                    }
                     let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                         if msg.message == WM_HOTKEY {

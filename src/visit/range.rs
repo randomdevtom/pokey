@@ -46,7 +46,9 @@ mod platform {
     const BUTTON: &str = "mouse:272";
     const DESCRIPTION: &str = "Pokey: fire your gun (battle mode)";
 
-    pub struct Inner;
+    pub struct Inner {
+        hyprland: Hyprland,
+    }
 
     impl Inner {
         pub fn start(_trigger: Trigger) -> Result<Inner> {
@@ -61,13 +63,16 @@ mod platform {
                     lua_string(&format!("{exe} trigger {action}")),
                     lua_string(DESCRIPTION),
                 );
-                let reply = hyprland.request(&format!("eval {lua}"))?;
-                if reply.trim() != "ok" {
-                    unbind(&hyprland);
-                    anyhow::bail!("Hyprland refused the gun's button: {reply}");
-                }
+                let refused = match hyprland.request(&format!("eval {lua}")) {
+                    Ok(reply) if reply.trim() == "ok" => continue,
+                    Ok(reply) => reply,
+                    Err(e) => format!("{e:#}"),
+                };
+                // Never half bound: the press alone would eat every click.
+                unbind(&hyprland);
+                anyhow::bail!("Hyprland refused the gun's button: {refused}");
             }
-            Ok(Inner)
+            Ok(Inner { hyprland })
         }
     }
 
@@ -86,16 +91,28 @@ mod platform {
         }
     }
 
+    /// Left bound, the left button is dead everywhere: a few tries.
+    const TRIES: u32 = 3;
+
     fn unbind(hyprland: &Hyprland) {
-        let _ = hyprland.request(&format!("eval hl.unbind({})", lua_string(BUTTON)));
+        for attempt in 1..=TRIES {
+            let error = match hyprland.request(&format!("eval hl.unbind({})", lua_string(BUTTON))) {
+                Ok(reply) if reply.trim() == "ok" => return,
+                Ok(reply) => reply.trim().to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            tracing::warn!(attempt, "could not give the left button back: {error}");
+            if attempt < TRIES {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
     }
 
     impl Drop for Inner {
         fn drop(&mut self) {
-            match Hyprland::connect() {
-                Ok(hyprland) => unbind(&hyprland),
-                Err(e) => tracing::warn!("could not give the left button back: {e:#}"),
-            }
+            // Not `connect`, which asks Hyprland something first and gives
+            // up if that one question fails.
+            unbind(&self.hyprland);
         }
     }
 }

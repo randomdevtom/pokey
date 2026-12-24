@@ -270,7 +270,20 @@ impl Lender {
             return Ok(());
         }
         let size = (window.rect.w.round() as u32, window.rect.h.round() as u32);
-        let rect = self.parking.park(&window, size)?;
+        let rect = match self.parking.park(&window, size) {
+            Ok(rect) => rect,
+            Err(e) => {
+                // Halfway there it would be out of sight, and not listed as
+                // lent: put it back.
+                if let Err(e) = self.parking.unpark(&window) {
+                    warn!("could not put the window back: {e:#}");
+                }
+                if self.lent.is_empty() {
+                    self.parking.close();
+                }
+                return Err(e);
+            }
+        };
         let id = self.next_id;
         self.next_id += 1;
         info!(title = %window.title, %to, "lending a window");
@@ -377,31 +390,36 @@ impl Lender {
                 } else if !lent.buttons.remove(&button) {
                     return Ok(());
                 }
-                self.desktop.warp(point.0, point.1)?;
-                self.emulator.apply(input).await?;
+                // Whatever fails, a release still lets go and my pointer
+                // still comes back from the hidden monitor.
+                let there = self.desktop.warp(point.0, point.1);
+                let done = if there.is_ok() || !pressed {
+                    self.emulator.apply(input).await
+                } else {
+                    Ok(())
+                };
                 let lent = self.lent.get_mut(&id).expect("still lent");
+                if pressed && (there.is_err() || done.is_err()) {
+                    lent.buttons.remove(&button);
+                }
                 if lent.buttons.is_empty() {
                     let (pointer, focus) = (lent.owner_pointer.take(), lent.owner_focus.take());
-                    if let Some((x, y)) = pointer {
-                        self.desktop.warp(x, y)?;
-                    }
-                    if let Some(focus) = focus {
-                        self.parking.refocus(&focus);
-                    }
+                    self.back_to_owner(pointer, focus);
                 }
+                there.and(done)?;
             }
             Input::Scroll { .. } | Input::ScrollDiscrete { .. } => {
                 let held = !lent.buttons.is_empty();
                 let owner = (!held).then(|| self.desktop.cursor().ok()).flatten();
                 let focus = if held { None } else { self.parking.active() };
-                self.desktop.warp(point.0, point.1)?;
-                self.emulator.apply(input).await?;
-                if let Some((x, y)) = owner {
-                    self.desktop.warp(x, y)?;
-                }
-                if let Some(focus) = focus {
-                    self.parking.refocus(&focus);
-                }
+                let there = self.desktop.warp(point.0, point.1);
+                let done = if there.is_ok() {
+                    self.emulator.apply(input).await
+                } else {
+                    Ok(())
+                };
+                self.back_to_owner(owner, focus);
+                there.and(done)?;
             }
             Input::Key { key, pressed } => {
                 if let Some(modifier) = modifier_name(key) {
@@ -498,6 +516,19 @@ impl Lender {
         let _ = self.desktop.warp(x, y);
     }
 
+    /// My pointer and focus go back to where I had them before my friend's
+    /// click on a lent window borrowed them.
+    fn back_to_owner(&mut self, pointer: Option<(f64, f64)>, focus: Option<String>) {
+        if let Some((x, y)) = pointer
+            && let Err(e) = self.desktop.warp(x, y)
+        {
+            warn!("could not put your pointer back: {e:#}");
+        }
+        if let Some(focus) = focus {
+            self.parking.refocus(&focus);
+        }
+    }
+
     /// Lets go of buttons my friend holds on `lent` and gives my pointer
     /// back: they borrow my real pointer for clicks, so a lost release must
     /// never leave it stuck on the hidden monitor.
@@ -517,12 +548,7 @@ impl Lender {
                 })
                 .await;
         }
-        if let Some((x, y)) = owner {
-            let _ = self.desktop.warp(x, y);
-        }
-        if let Some(focus) = focus {
-            self.parking.refocus(&focus);
-        }
+        self.back_to_owner(owner, focus);
     }
 
     async fn check(&mut self) {
@@ -588,9 +614,7 @@ impl Lender {
                 })
                 .await;
         }
-        if let Some((x, y)) = lent.owner_pointer.take() {
-            let _ = self.desktop.warp(x, y);
-        }
+        self.back_to_owner(lent.owner_pointer.take(), lent.owner_focus.take());
         match self.parking.unpark(&lent.window) {
             Ok(()) => info!(title = %lent.window.title, "a lent window came home"),
             Err(e) => warn!("could not bring a lent window home: {e:#}"),
