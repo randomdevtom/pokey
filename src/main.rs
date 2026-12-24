@@ -203,7 +203,7 @@ fn main() -> Result<()> {
         replace: cli.replace,
         show_existing: cli.command.is_none() && !cli.headless && !cli.hidden,
     };
-    match cli.command {
+    let done = match cli.command {
         None if cli.headless => runtime.block_on(run_headless(start)),
         None => run_window(&runtime, start, cli.hidden),
         Some(Cmd::Update { test }) => update_now(test),
@@ -248,7 +248,11 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-    }
+    };
+    // Not by dropping it, which waits for reads and downloads still going
+    // on: the terminal's next line, with --headless, or an update.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    done
 }
 
 /// Logs to the terminal, and for the app itself also to `pokey.log` next to
