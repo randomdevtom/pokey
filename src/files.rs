@@ -958,8 +958,13 @@ async fn write_file(
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
+        // One at a time: two files of the same name that finish together
+        // would both find it free, and the second would replace the first.
+        static NAMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let naming = NAMING.lock().await;
         let path = free_path(&dir, &name);
         tokio::fs::rename(part, &path).await?;
+        drop(naming);
         // Once more, for empty files (which had no chunks to acknowledge).
         let _ = out
             .send((
@@ -1145,6 +1150,43 @@ mod tests {
         }
         saved.sort();
         assert_eq!(saved, [(1, b"aaaaaa".to_vec()), (2, b"bbbbbb".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn files_of_one_name_finishing_together_are_all_kept() {
+        const FILES: u32 = 32;
+        let dir = tempfile::tempdir().unwrap();
+        let (out, _sent) = mpsc::channel(256);
+        let (progress, mut told) = mpsc::unbounded_channel();
+        let mut chunks = Vec::new();
+        for local in 0..FILES {
+            let (tx, rx) = mpsc::channel(8);
+            tx.send(Chunk::Data(vec![local as u8])).await.unwrap();
+            chunks.push(tx);
+            tokio::spawn(write_file(
+                dir.path().into(),
+                ("photo.png".into(), 1),
+                local,
+                (Peer(local.into()), 1),
+                rx,
+                out.clone(),
+                progress.clone(),
+            ));
+        }
+        for tx in &chunks {
+            tx.send(Chunk::Done).await.unwrap();
+        }
+        let mut saved = Vec::new();
+        while saved.len() < FILES as usize {
+            match told.recv().await.unwrap() {
+                Progress::Saved { id, path } => saved.push((id, path)),
+                Progress::SaveFailed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+        for (id, path) in saved {
+            assert_eq!(std::fs::read(&path).unwrap(), [id as u8], "{path:?}");
+        }
     }
 
     #[tokio::test]
