@@ -29,5 +29,10 @@ Also (2026-12-24), after mice that stayed stuck at the edge:
   surface ends its grab. Late news of a removed output no longer panics.
 - `layer_shell.rs`: one pointer and one keyboard per seat, kept when a device
   is plugged in.
+- `windows.rs`, `windows/event_thread.rs`: the mouse hook never waits (waiting
+  there stops the mouse everywhere); a crossing nobody can hear of doesn't take
+  the mouse; room for 4096 events instead of 10, as a dropped release left a
+  button or key held on the other side.
+- `macos.rs`: the desktop's bounds shrink again when a display goes away.
 - `lib.rs`: an event for a position without clients is skipped instead of
   returning `Pending` without a wake-up.

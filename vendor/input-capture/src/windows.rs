@@ -41,7 +41,10 @@ impl Capture for WindowsInputCapture {
 
 impl WindowsInputCapture {
     pub(crate) fn new() -> Self {
-        let (event_tx, event_rx) = channel(10);
+        // Pokey: events that don't fit are dropped, and a dropped release
+        // leaves a button or key held at the neighbor's: plenty of room (it
+        // was 10, a few milliseconds of mouse).
+        let (event_tx, event_rx) = channel(4096);
         let event_thread = EventThread::new(event_tx);
         Self {
             event_thread,

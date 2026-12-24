@@ -120,10 +120,6 @@ enum ClientUpdate {
     Destroy(Position),
 }
 
-fn blocking_send_event(pos: Position, event: CaptureEvent) {
-    EVENT_TX.with_borrow_mut(|tx| tx.as_mut().unwrap().blocking_send((pos, event)).unwrap())
-}
-
 fn try_send_event(
     pos: Position,
     event: CaptureEvent,
@@ -405,6 +401,14 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
+    /* Pokey: tell the main thread first, without waiting: this is the mouse
+     * hook, and waiting in it stops the mouse everywhere. With nobody there
+     * to hear of it, the mouse isn't taken. */
+    if let Err(e) = try_send_event(pos, CaptureEvent::Begin) {
+        log::warn!("not crossing: {e}");
+        return ret;
+    }
+
     /* update active client and entry point */
     ACTIVE_CLIENT.replace(Some(pos));
     let entry_point = DISPLAYS.with_borrow(|(displays, _)| {
@@ -412,10 +416,7 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     });
     ENTRY_POINT.replace(entry_point);
 
-    /* notify main thread */
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
-    let active = ACTIVE_CLIENT.get().expect("active client");
-    blocking_send_event(active, CaptureEvent::Begin);
 
     /* Pokey: fresh hooks for the visit, once this event is answered */
     KEY_CAPTURED.set(false);
