@@ -571,6 +571,19 @@ pub async fn run(
                     battle = None;
                     let _ = guest.out.try_send((to.peer, Message::Leave));
                     release(&mut capture, &mut armed, guest).await;
+                    // A link that died under me gets no trust: drop the whole
+                    // capture (the compositor frees all it held), put the
+                    // cursor where it can be seen, and leave that edge alone
+                    // for a while, or the next nudge takes the mouse again.
+                    capture = None;
+                    armed.clear();
+                    if let Ok(b) = guest.desktop.bounds() {
+                        let (x, y) = ((b.x + b.right()) / 2.0, (b.y + b.bottom()) / 2.0);
+                        if let Err(e) = guest.desktop.warp(x, y) {
+                            warn!("could not move the cursor back: {e}");
+                        }
+                    }
+                    cooldown = Some((to.peer, tokio::time::Instant::now() + LOST_COOLDOWN));
                 }
             }
             changed = way.changed() => {
@@ -963,6 +976,8 @@ const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// With no word from the neighbor I'm visiting for this long (they ping
 /// twice a second), the link is gone: come home.
 const LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
+/// After losing them like that, how long their edge stays off.
+const LOST_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
 /// Escape pressed this many times, quickly, always brings me home.
 const ESCAPES: usize = 3;
 const ESCAPE_WINDOW: std::time::Duration = std::time::Duration::from_millis(1500);
